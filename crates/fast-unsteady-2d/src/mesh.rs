@@ -62,7 +62,27 @@ pub struct OrientedFace {
 
 impl Mesh {
     /// Build a mesh and its precomputed oriented edge vectors.
+    #[cfg(test)]
     pub(crate) fn with_edge_vectors(
+        cells: Vec<Cell>,
+        faces: Vec<Face>,
+        face_points: Vec<[f64; 2]>,
+        physical_cell_count: usize,
+        cell_faces: Vec<OrientedFace>,
+    ) -> Self {
+        Self::with_edge_vectors_on(
+            None,
+            cells,
+            faces,
+            face_points,
+            physical_cell_count,
+            cell_faces,
+        )
+    }
+
+    /// [`Self::with_edge_vectors`], the vectors computed on `pool`.
+    pub(crate) fn with_edge_vectors_on(
+        pool: Option<&rayon::ThreadPool>,
         cells: Vec<Cell>,
         faces: Vec<Face>,
         face_points: Vec<[f64; 2]>,
@@ -79,11 +99,11 @@ impl Mesh {
             cell_faces,
             cell_edge_vectors: Vec::new(),
         };
-        mesh.cell_edge_vectors = mesh
-            .cell_faces
-            .iter()
-            .map(|oriented| mesh.oriented_edge_vector(oriented))
-            .collect();
+        let mut vectors = vec![[0.0; 2]; mesh.cell_faces.len()];
+        crate::par::each_mut(pool, crate::par::Cost::Light, &mut vectors, |i, vector| {
+            *vector = mesh.oriented_edge_vector(&mesh.cell_faces[i]);
+        });
+        mesh.cell_edge_vectors = vectors;
         mesh
     }
 

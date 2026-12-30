@@ -53,7 +53,7 @@ impl Storm {
         bundle: &Bundle,
         geometry: &Geometry,
         window_seconds: i64,
-        base_step_seconds: i64,
+        base_step_seconds: f64,
     ) -> Result<Option<Self>, String> {
         let start = parse_datetime(&bundle.summary.plan.simulation_start)?;
         // The cumulative mean rain, inches, at the end of each record period.
@@ -101,7 +101,7 @@ impl Storm {
             .map(|cell| f64::from(cell.surface_area))
             .sum();
         // A whole number of base steps, so a start taken from the storm keeps the plan's clock.
-        let base = base_step_seconds as f64;
+        let base = base_step_seconds;
         let stride = (window_seconds as f64 / POINTS / base).ceil().max(1.0) * base;
         let points = (window_seconds as f64 / stride).ceil() as usize + 1;
         let (mut water_ft, mut inflow_ft) = (Vec::with_capacity(points), 0.0);

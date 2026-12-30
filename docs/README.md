@@ -105,7 +105,7 @@ tested or timed on real multi-card hardware:
 
 *Large regional plans and opt-in GPU runs are benchmarks, not qualified parity rows. Always grade
 your own model with the exact solver configuration you plan to use: `RasValidate.compare_engines()`
-grades the default oneMKL solver, while non-default `--solver faer` and GPU (`--solver gpu-amg`,
+grades the oneMKL solver, while `--solver faer` (the default on the diffusion wave) and GPU (`--solver gpu-amg`,
 `--solver gpu-amg-vram`) runs should be graded by running `fast-unsteady solve` with those flags
 and comparing the output HDF directly against one-core native HEC-RAS with
 `harness/compare.py --baseline <native.p##.hdf> --candidate <rust.p##.hdf> --out-dir <dir>`.*
@@ -129,12 +129,15 @@ copies of your project and grades the comparison on a transparent parity ladder:
 | Page | Covers |
 |---|---|
 | [Known Gaps](known-gaps.md) | Refused features, scope-guard keys, solver/platform limits, and open work. |
+| [HEC-RAS 2025 Explicit Scheme](ras2025-explicit.md) | Opt-in `--physics ras2025-explicit`: the scheme, what it refuses, and how close it comes to HEC-RAS 2025. |
 | [Shared warm-up](warmup-fork.md) | `solve-ensemble --warmup-fork`: when storms share an SWE-ELM warm-up, and what the receipt records. |
 | [Omitted Outputs](omitted-outputs.md) | Exit code 4 behavior and `<RESULT_HDF>.omitted_outputs.json` contract. |
+| [Project DSS File](dss-output.md) | The HEC-DSS 7 file of a plan with `Write DSS File = T`: records, rules, and what is not written. |
 | [Results Schema](results-schema.md) | Output datasets and attributes written under `Results/Unsteady`. |
 | [Rulesets (HEC-RAS 7.0 & 6.6)](rulesets.md) | HEC-RAS 7.0.2 vs. 6.6 ruleset selection and oneMKL runtime requirements. |
 | [Argmin-Threshold L2 Rule](argmin-threshold-rule.md) | Membership-based L2 grading for 2D `Min`/`Max Water Surface` dry-threshold tie cells. |
 | [Settled-Cell Parity](settled-parity.md) | Grading 2D plans on the cells that settle in a converged HEC-RAS run. |
+| [Steps That Do Not Converge](converged-steps.md) | What the engine does with a 2D step HEC-RAS accepts over its tolerance, and `--follow-ras-exactly`. |
 | [Q019 L1 Gate](q019-l1-gate.md) | Bitwise L1 qualification gate notes. |
 | [Intel libm Parity](libm.md) | Optional `libmmd.dll` transcendental parity mode. |
 | [Volume Balance](volume-balance.md) | Opt-in step-by-step water balance of every 2D cell, and the strict volume test. |

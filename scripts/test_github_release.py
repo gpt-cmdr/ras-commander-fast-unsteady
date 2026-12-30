@@ -93,6 +93,10 @@ class ReleaseNotes(unittest.TestCase):
         notes = github_release.release_notes(CHANGELOG, "9.9.8")
         self.assertEqual(notes, "## 9.9.8\n\n- older\n")
 
+    def test_a_bracketed_version_with_a_date(self):
+        notes = "## [0.7.0] - 2026-12-29\n\n- entry\n"
+        self.assertEqual(github_release.release_notes(notes + "\n## 0.6.0\n", "0.7.0"), notes)
+
     def test_a_version_prefix_is_not_a_match(self):
         with self.assertRaises(SystemExit):
             github_release.release_notes("## 9.9.90\n\n- other\n", "9.9.9")

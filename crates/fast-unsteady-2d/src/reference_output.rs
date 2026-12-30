@@ -427,17 +427,6 @@ impl Line {
         initial_elevation: Option<f64>,
         volume: f64,
     ) -> LineSample {
-        self.sample_with_minimum(state, initial, initial_elevation, volume, false)
-    }
-
-    fn sample_with_minimum(
-        &self,
-        state: impl Fn(usize) -> FaceState,
-        initial: bool,
-        initial_elevation: Option<f64>,
-        volume: f64,
-        include_dry_minimum: bool,
-    ) -> LineSample {
         let faces: Vec<FaceState> = self
             .faces
             .iter()
@@ -462,24 +451,17 @@ impl Line {
         if initial {
             return row;
         }
-        // A dry high bank cannot set the maximum. In SWE-ELM the minimum
-        // includes a dry low face even when a higher face carries water.
-        // DW takes both extremes from faces with a section.
-        let stages = || {
-            faces
-                .iter()
-                .filter(|face| face.area > 0.0)
-                .map(|face| face.stage)
-        };
-        if let Some(highest) = stages().reduce(f64::max) {
+        // A dry high bank cannot set the maximum, but a dry low face sets the minimum even while
+        // a higher face carries water (HEC-RAS 7.0.2, diffusion wave and SWE-ELM).
+        if let Some(highest) = faces
+            .iter()
+            .filter(|face| face.area > 0.0)
+            .map(|face| face.stage)
+            .reduce(f64::max)
+        {
             set(LineColumn::WaterSurfaceMax, highest);
         }
-        let minimum = if include_dry_minimum {
-            faces.iter().map(|face| face.stage).reduce(f64::min)
-        } else {
-            stages().reduce(f64::min)
-        };
-        if let Some(lowest) = minimum {
+        if let Some(lowest) = faces.iter().map(|face| face.stage).reduce(f64::min) {
             set(LineColumn::WaterSurfaceMin, lowest);
         }
         let mut depth = 0.0_f64;
@@ -867,12 +849,11 @@ impl Samples {
             .zip(&self.volumes)
         {
             let discharge = engine.output_discharge();
-            let sample = line.sample_with_minimum(
+            let sample = line.sample(
                 |face| FaceState::new(area, face, discharge[face], engine.reference_stage(face)),
                 initial,
                 starting,
                 volume / SQUARE_FEET_PER_ACRE,
-                true,
             );
             series.push(sample, base, hydrograph);
         }
@@ -1188,18 +1169,48 @@ mod tests {
     }
 
     #[test]
-    fn swe_line_can_have_a_dry_minimum_below_a_wet_section() {
+    fn a_dry_low_face_sets_the_minimum_below_a_wet_section() {
         let line = line(&[(0, 1.0), (1, 1.0), (2, 1.0)]);
         let states = [dry(0.0, 40.0), wet(1.0, 2.0), dry(0.0, 90.0)];
-        let sample =
-            |initial| line.sample_with_minimum(|face| states[face], initial, Some(44.0), 0.0, true);
+        let sample = |initial| line.sample(|face| states[face], initial, Some(44.0), 0.0);
         assert_eq!(at(&sample(true), LineColumn::WaterSurfaceMin), 44.0);
         let row = sample(false);
         assert_eq!(at(&row, LineColumn::WaterSurfaceMin), 40.0);
         assert_eq!(at(&row, LineColumn::WaterSurfaceMax), 52.0);
         assert_eq!(at(&row, LineColumn::WaterSurface), 52.0);
-        let dw = line.sample(|face| states[face], false, None, 0.0);
-        assert_eq!(at(&dw, LineColumn::WaterSurfaceMin), 52.0);
+    }
+
+    #[test]
+    fn the_line_minimum_is_the_native_one_over_dry_low_ground() {
+        // Derived Chippewa_2D p02 on diffusion wave, line "Valley low" (28 faces) at 10 minutes:
+        // three of its faces with their cells' stages and minimum elevations as HEC-RAS 7.0.2
+        // stored them. It reports the dry face 508 as the minimum, 0.36 ft below the lowest
+        // wet one.
+        const NATIVE_MINIMUM: f32 = 679.857_24;
+        let faces = [
+            // Face 508: both cells dry at their minimum elevations.
+            ([679.7224, 679.85724], [679.7224, 679.85724], 679.85724),
+            // Face 529: the lowest one with water.
+            ([680.21375, 679.7169], [680.16675, 679.71686], 680.16675),
+            // Face 473: in the channel.
+            ([681.1644, 681.2222], [671.7632, 671.96735], 672.59766),
+        ];
+        let states = faces.map(|(stage, invert, bed)| {
+            let stage = crate::forcing::swe_interior_face_stage(stage, invert, bed);
+            if stage > bed {
+                FaceState {
+                    stage,
+                    ..wet(1.0, stage - bed)
+                }
+            } else {
+                dry(0.0, stage)
+            }
+        });
+        assert_eq!(states.map(|state| state.area > 0.0), [false, true, true]);
+        let row =
+            line(&[(0, 1.0), (1, 1.0), (2, 1.0)]).sample(|face| states[face], false, None, 0.0);
+        assert_eq!(at(&row, LineColumn::WaterSurfaceMin), NATIVE_MINIMUM);
+        assert_eq!(at(&row, LineColumn::WaterSurfaceMax), 681.2222);
     }
 
     #[test]

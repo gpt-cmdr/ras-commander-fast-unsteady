@@ -1,4 +1,4 @@
-//! The same-mesh connections of a resident fixed-step run.
+//! The same-mesh connections of a resident run.
 //!
 //! The device solves the mesh, the host evaluates the structures: gates, culverts, pipes of a
 //! breach and weir equations go through the host driver's own [`StructureFlux`], at the stages of
@@ -136,6 +136,16 @@ impl<'a> VramConnections<'a> {
             .map_err(|e| format!("same-mesh connection watch: {e}"))
     }
 
+    pub(super) fn breaches(&self) -> Vec<BreachState> {
+        self.breaches.clone()
+    }
+
+    /// Take back the breaches of before a step that is not accepted; [`Self::finish_step`] had
+    /// not seen it.
+    pub(super) fn set_breaches(&mut self, breaches: Vec<BreachState>) {
+        self.breaches = breaches;
+    }
+
     /// The beds as the last step left them.
     pub(super) fn beds(&self) -> &CellBeds {
         &self.beds
@@ -222,6 +232,24 @@ impl<'a> VramConnections<'a> {
         gridded: bool,
         sample_time: f64,
     ) -> Result<CudaDwStepOutput, String> {
+        let mut sources = Vec::new();
+        for (cell, rate) in (self.step_beds).missing_water(self.area, &self.stage, input.dt) {
+            if sources.is_empty() {
+                let none = || vec![0.0; self.area.mesh.physical_cell_count];
+                sources = input.source_rates.map_or_else(none, <[f64]>::to_vec);
+            }
+            sources[cell] += rate;
+        }
+        let with_sources;
+        let input = if sources.is_empty() {
+            input
+        } else {
+            with_sources = DwVramStepInput {
+                source_rates: Some(&sources),
+                ..*input
+            };
+            &with_sources
+        };
         if self.capacity == 0 {
             return session.step(input, gridded, None);
         }
@@ -316,12 +344,16 @@ impl<'a> VramConnections<'a> {
         if !self.weir_areas.is_empty() {
             session.set_face_areas(&self.weir_areas)?;
         }
-        for (link, breach) in self.links.iter().zip(&self.breaches) {
-            link.check_gate_state(&self.stage, hour)?;
-            link.check_breach(breach, &self.step_beds, &self.stage)?;
+        for (group, (link, breach)) in self.links.iter().zip(&self.breaches).enumerate() {
+            let (beds, stage) = (&self.step_beds, &self.stage);
+            link.check_gate_state(stage, hour)?;
+            link.check_breach(breach, beds, stage)?;
+            link.check_outlet_source(&self.gate_applied, group, beds, stage, hour)?;
         }
         let cut = self.breaches.iter().flat_map(BreachState::new_cut);
-        if let Some(lowered) = self.beds.cut_beside(&self.area.mesh, cut) {
+        // The device does not say which cells its last local grid held: all of them count as solved.
+        let after = (self.beds).after_step(&self.area.mesh, cut, &self.stage, None);
+        if let Some(lowered) = after {
             self.beds = Arc::new(lowered);
         }
         Ok(())

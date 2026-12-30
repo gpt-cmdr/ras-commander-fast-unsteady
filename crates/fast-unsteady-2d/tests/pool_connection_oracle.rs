@@ -36,7 +36,7 @@ fn bald_eagle_p19_no_breach() {
         other => panic!("unsupported p19 oracle backend {other:?}"),
     };
     let start = Instant::now();
-    let dss = DssIntervals::read(&bundle, model.base_step_seconds).unwrap();
+    let dss = DssIntervals::read(&bundle, model.base_step_seconds()).unwrap();
     let threads = std::env::var("FAST_UNSTEADY_DW_TRIAL_THREADS")
         .map_or(Ok(1), |value| value.parse())
         .unwrap();
@@ -113,7 +113,7 @@ fn bald_eagle_p19_no_breach() {
                 "{hydrograph}/SA 2D Area Conn/Dam/Gate Groups/Gate #1"
             ))
             .unwrap();
-        let stride = (dss.hydrograph_seconds / model.base_step_seconds) as usize;
+        let stride = (dss.hydrograph_seconds / model.base_step_seconds()) as usize;
         let samples = &out.pool_results.as_ref().unwrap().samples;
         let pairs = samples
             .iter()
@@ -145,7 +145,7 @@ fn bald_eagle_p19_no_breach() {
                     "Results/Unsteady/Output/Output Blocks/{block}/Unsteady Time Series/2D Flow Areas/BaldEagleCr/Computations/Percent Active Cells"
                 ))
                 .unwrap();
-            let stride = (interval / model.base_step_seconds) as usize;
+            let stride = (interval / model.base_step_seconds()) as usize;
             let actual = area.iterations.iter().step_by(stride);
             assert!(native_active.len() >= actual.len());
             for (row, (actual, expected)) in actual.zip(native_active).enumerate() {

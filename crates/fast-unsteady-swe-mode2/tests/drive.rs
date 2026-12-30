@@ -180,7 +180,8 @@ fn piping(station: f64) -> BreachSpec {
         pipe_center: Some(3.0),
         final_width: 24.0,
         final_invert: 0.3,
-        side_slope: 0.7,
+        left_slope: 0.7,
+        right_slope: 0.7,
         trigger: 7.02,
         formation_s: 40.0,
         table: vec![[0.0, 0.0], [0.4, 0.3], [1.0, 1.0]],
@@ -406,11 +407,15 @@ fn a_breaching_dam_loses_no_water_on_local_steps() {
     let mut ends = Vec::new();
     for (l_max, mixing) in [(0, false), (3, false), (5, false), (5, true)] {
         let mut cfg = local(l_max);
+        cfg.accept_unstable_levels = l_max == 3;
         cfg.eddy = if mixing { eddy() } else { None };
         if l_max == 0 {
             cfg.stepping = Stepping::Global;
         }
-        let e = march(&LtsOnCpu, &d, &cfg, &st, &rain, 150.0);
+        // Late enough for the front to have crossed the area. While it moves, the largest gap is that
+        // of one cell which is wet in one run and not yet in the other: 0.06 to 0.13 ft between 120
+        // and 160 s, whenever the breach starts.
+        let e = march(&LtsOnCpu, &d, &cfg, &st, &rain, 200.0);
         // The pool fell below the bottom of the notch: the breach did it.
         assert!(e.state.eta[wide] < 4.0, "pool at {}", e.state.eta[wide]);
         assert!(e.tallies.boundary_in < 0.0, "nothing left at normal depth");
@@ -423,6 +428,147 @@ fn a_breaching_dam_loses_no_water_on_local_steps() {
     assert!(gap(&ends[0], &ends[2]) < 0.1, "{}", gap(&ends[0], &ends[2]));
     assert!(ends[2].totals.cell_updates < ends[0].totals.cell_updates);
     assert!(gap(&ends[2], &ends[3]) > 0.0, "eddies changed nothing");
+}
+
+/// The stages of a run at every one of `times`.
+fn series(d: &Driven, cfg: &LtsConfig, st: &State, rain: &[f64], times: &[f64]) -> Vec<Vec<f64>> {
+    let mut run = LtsOnCpu
+        .launch(
+            &token(),
+            d.mesh.clone(),
+            cfg.clone(),
+            std::slice::from_ref(st),
+        )
+        .unwrap();
+    run.attach(d.control(5.0).unwrap()).unwrap();
+    let mut from = 0.0;
+    let mut rows = Vec::new();
+    for &stop in times {
+        set_window(&mut run, d, from, stop, rain);
+        run.march().unwrap();
+        from = stop;
+        rows.push(run.state(0).unwrap().eta);
+    }
+    rows
+}
+
+/// The front of the breach crosses the area between 120 and 200 s. A single instant can pass or fail
+/// by where the front happens to stand, so the whole passage is held: the largest gap to global steps
+/// at any time, the level of the pool, and in every cell the highest water and when it comes.
+#[test]
+fn the_passage_of_the_breach_front_is_the_one_of_global_steps() {
+    let (d, st, rain) = busy();
+    let times: Vec<f64> = (1..=40).map(|k| 5.0 * f64::from(k)).collect();
+    let mut global = local(0);
+    global.stepping = Stepping::Global;
+    let theirs = series(&d, &global, &st, &rain, &times);
+    let mine = series(&d, &local(5), &st, &rain, &times);
+    let late = times.iter().position(|t| *t >= 140.0).unwrap();
+    let cells = 0..d.cells;
+    // Largest gap of any cell at each time. Measured: 0.1133 ft at 150 s, 0.0502 ft at 200 s.
+    let gaps: Vec<f64> = (late..times.len())
+        .map(|k| {
+            let gap = |c: usize| (mine[k][c] - theirs[k][c]).abs();
+            cells.clone().map(gap).fold(0.0, f64::max)
+        })
+        .collect();
+    let peak = (0..gaps.len())
+        .max_by(|a, b| gaps[*a].total_cmp(&gaps[*b]))
+        .unwrap();
+    assert!(gaps[peak] < 0.15, "{} s: {gaps:?}", times[late + peak]);
+    assert!(times[late + peak] <= 165.0, "the gap grows: {gaps:?}");
+    assert!(gaps[gaps.len() - 1] < 0.08, "{gaps:?}");
+    // The highest water of every cell over the passage. Measured: 0.1025 ft.
+    let highest = |rows: &[Vec<f64>], c: usize| {
+        let over = rows[late..].iter().map(|r| r[c]);
+        over.fold(f64::MIN, f64::max)
+    };
+    let crest = |c: usize| (highest(&mine, c) - highest(&theirs, c)).abs();
+    let worst = cells.clone().map(crest).fold(0.0, f64::max);
+    assert!(worst < 0.15, "highest water {worst} ft apart");
+    // Phase: the water reaches every cell, and the pool falls past 5 ft, within one sample (5 s).
+    let sample = |rows: &[Vec<f64>], is: &dyn Fn(&[f64]) -> bool| {
+        rows.iter().position(|r| is(r)).unwrap_or(rows.len())
+    };
+    for c in cells {
+        let wet = |r: &[f64]| r[c] > d.mesh.bed[c] + 0.05;
+        let (a, b) = (sample(&mine, &wet), sample(&theirs, &wet));
+        assert!(
+            a.abs_diff(b) <= 1,
+            "cell {c}: sample {a}, {b} on global steps"
+        );
+    }
+    let pool = d.pool_cell(0);
+    let fallen = |r: &[f64]| r[pool] < 5.0;
+    let (a, b) = (sample(&mine, &fallen), sample(&theirs, &fallen));
+    assert!(b < times.len() && a.abs_diff(b) <= 1, "pool: {a}, {b}");
+    for k in late..times.len() {
+        let gap = (mine[k][pool] - theirs[k][pool]).abs();
+        assert!(gap < 0.04, "pool {gap} ft apart at {} s", times[k]);
+    }
+}
+
+/// The operating point that went unstable on BaldEagle p01 is refused where a structure or a breach
+/// drives the area, and only there. The defaults are the ones the command line runs.
+#[test]
+fn few_levels_at_a_long_step_are_refused_on_a_breaching_area() {
+    let defaults = LtsConfig::new(G);
+    assert_eq!((defaults.l_max, defaults.f_cfl), (5, 0.7));
+    defaults.check_driven().unwrap();
+    let (d, st, _) = busy();
+    let attach = |tune: &dyn Fn(&mut LtsConfig)| {
+        let mut cfg = local(3);
+        tune(&mut cfg);
+        let mut run = LtsOnCpu
+            .launch(&token(), d.mesh.clone(), cfg, std::slice::from_ref(&st))
+            .unwrap();
+        run.attach(d.control(5.0).unwrap())
+    };
+    for f_cfl in [0.7, 0.85, 1.0] {
+        let e = attach(&|c| c.f_cfl = f_cfl).unwrap_err();
+        assert_eq!(e.exit_code(), 3);
+        assert!(e.to_string().contains("BaldEagle p01"), "{e}");
+    }
+    attach(&|c| c.f_cfl = 0.5).unwrap();
+    attach(&|c| c.l_max = 4).unwrap();
+    attach(&|c| c.stepping = Stepping::Global).unwrap();
+    attach(&|c| c.accept_unstable_levels = true).unwrap();
+}
+
+/// Breaches of one dam share the pool, and a mesh can have fewer cells than twice its breaches: the
+/// driver asks for every head-water cell once, never for more cells than there are.
+#[test]
+fn the_head_cells_of_many_breaches_are_asked_for_once() {
+    let a = rough(2, 1);
+    let end = a.ys[a.ny()];
+    let opening = |share: f64, trigger: f64| {
+        a.dam(Some(BreachSpec {
+            final_width: 1.0,
+            left_slope: 0.0,
+            right_slope: 0.0,
+            trigger,
+            ..piping(share * end)
+        }))
+    };
+    // The one in the middle never starts.
+    let links = vec![opening(0.4, 6.0), opening(0.6, 99.0), opening(0.8, 6.0)];
+    let drive = Drive {
+        lines: vec![],
+        pools: vec![pool(7.2, 0.0)],
+        links,
+        mesh_links: vec![],
+    };
+    let d = drive.install(a.mesh.clone()).unwrap();
+    assert!(2 * 3 > d.mesh.nc, "{} cells", d.mesh.nc);
+    let mut c = d.control(5.0).unwrap();
+    assert_eq!(c.head_cells(), [d.pool_cell(0) as u32]);
+    let none = vec![0.0; a.mesh.nf];
+    let st = d.state(0.0, &a.bed, &none, &[7.2]).unwrap();
+    c.start_s = 10.0;
+    c.try_period(0, 1_000_000, &[[st.vol[d.pool_cell(0)], 0.0]]);
+    c.accept();
+    let started: Vec<_> = c.growth().iter().map(|g| g.1.started).collect();
+    assert_eq!(started, [Some(10.0), None, Some(10.0)]);
 }
 
 #[test]
@@ -649,6 +795,7 @@ fn the_cuda_library_gives_the_bits_of_the_cpu_engine_on_driven_areas() {
         ("rounds of one list", |c| {
             c.reuse = 3;
             c.l_max = 2;
+            c.accept_unstable_levels = true;
         }),
     ];
     let mut rolled = 0;

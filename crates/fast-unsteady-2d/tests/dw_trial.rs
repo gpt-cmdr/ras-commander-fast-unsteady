@@ -51,7 +51,7 @@ fn chippewa_prototype_comparison() {
         .unwrap();
     assert!(hours > 0);
     model.end = model.end.min(model.start + 3600 * hours);
-    let dss = DssIntervals::read(&bundle, model.base_step_seconds).unwrap();
+    let dss = DssIntervals::read(&bundle, model.base_step_seconds()).unwrap();
     let start = Instant::now();
     let solver = match std::env::var("FAST_UNSTEADY_DW_TRIAL_BACKEND").as_deref() {
         #[cfg(feature = "mkl-link")]
@@ -214,8 +214,8 @@ fn chippewa_prototype_comparison() {
         add_iterations(
             &mut tree,
             &iterations,
-            (model.output_seconds / model.base_step_seconds) as usize,
-            (dss.hydrograph_seconds / model.base_step_seconds) as usize,
+            (model.output_seconds / model.base_step_seconds()) as usize,
+            (dss.hydrograph_seconds / model.base_step_seconds()) as usize,
         )
         .unwrap();
         let io_start = std::time::Instant::now();

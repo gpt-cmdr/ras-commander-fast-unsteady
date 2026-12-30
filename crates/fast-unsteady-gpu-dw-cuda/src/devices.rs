@@ -85,6 +85,33 @@ fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The CUDA driver starting on a thread of its own ([`start_early`]). Dropping it waits for the
+/// thread, so that a process never ends inside the driver's start.
+#[derive(Debug, Default)]
+pub struct EarlyStart(Option<std::thread::JoinHandle<()>>);
+
+impl Drop for EarlyStart {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Loads the plugin and creates the context of the configured device while the caller reads its
+/// model: the first use of a device takes some tenths of a second, which its session then does
+/// not wait for. It decides nothing. An error is dropped here and met again, with its message, by
+/// the session. Call it after the solver options are configured.
+pub fn start_early() -> EarlyStart {
+    let start = || {
+        if let Ok(lib) = AgmgLibrary::global() {
+            let _ = lib.probe(crate::solver::options().device_id);
+        }
+    };
+    let thread = std::thread::Builder::new().name("cuda-start".into());
+    EarlyStart(thread.spawn(start).ok())
+}
+
 /// Chooses the devices of the sessions created from now on. Nothing is probed until then.
 pub fn set_session_devices(choice: SessionDevices) {
     *state() = State {

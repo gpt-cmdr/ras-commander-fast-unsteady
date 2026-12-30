@@ -7,9 +7,7 @@
 //! blocks are those of the same plan with the flag off (BaldEagleDamBrk p18, 20 steps).
 //!
 //! An area without a connection takes the combined steps too: a Chippewa_2D plan with four steps
-//! moves by about 0.0005 ft in each of them, on both equation sets. This engine takes them there
-//! only when it writes their rows; without the flag such a plan keeps its earlier start
-//! (`docs/known-gaps.md`).
+//! moves by about 0.0005 ft in each of them, on both equation sets, with the flag on or off.
 
 use super::{
     AreaOutput, AreaRun, Model, Output, StartRow, add_base_computations, add_boundary_lines,
@@ -147,7 +145,7 @@ impl Model {
             (
                 self.areas
                     .iter()
-                    .any(|area| area.warm_step_seconds != self.base_step_seconds as f64),
+                    .any(|area| area.warm_step_seconds != self.base_step_seconds() as f64),
                 "a warm-up step shorter than the computation step",
             ),
             (
@@ -229,7 +227,7 @@ impl Model {
     /// not used.
     fn warmup_tree(&self, output: &Output, rows: &WarmupRows) -> Result<ResultsTree, String> {
         let count = self.plan_warmup_count;
-        let step = self.base_step_seconds;
+        let step = self.base_step_seconds();
         let areas: Vec<_> = self
             .geometry
             .areas

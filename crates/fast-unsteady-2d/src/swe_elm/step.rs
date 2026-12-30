@@ -108,6 +108,13 @@ pub(super) struct WarmState {
     reference_stages: std::collections::BTreeMap<usize, f64>,
 }
 
+/// The state a step starts from ([`SweElm::step_start`]).
+pub(super) enum StepStart {
+    Host(Box<WarmState>),
+    #[cfg(feature = "gpu-amg")]
+    Device(vram::DeviceStart),
+}
+
 impl WarmState {
     /// Every value with its exact bits, for comparison and checksums.
     pub(super) fn encode(&self) -> Vec<u8> {
@@ -187,13 +194,13 @@ impl SweepFace {
         friction: [0.0; 3],
     };
 
-    /// The velocity a face carries to the next step (and reports) with theta below one.
+    /// The velocity used for the terminal field with theta below one.
     ///
     /// The stages are solved with the theta mean of the old and new gradients, but HEC-RAS 7.0.2
     /// carries the velocity of the whole new gradient and no old one. Chippewa_2D p02 at theta
     /// 0.6 and 30 s steps: the native run grows an alternating stage error 1.77-fold a step,
-    /// which this velocity reproduces and the theta mean does not. A stage boundary is the
-    /// exception: it carries the velocity its stage was solved with.
+    /// which this velocity reproduces. A stage boundary also uses this velocity for
+    /// the fit, then takes the continuity mean for its reported flux and its carry.
     fn whole_gradient_velocity(&self, stage: [f64; 2], gravity_step: f64) -> f64 {
         FrozenFaceMomentum {
             b: self.departure,
@@ -358,9 +365,9 @@ pub struct SweElm<'a> {
     carry_velocity: Vec<f64>,
     reported_velocity: Vec<f64>,
     output_discharge: Vec<f64>,
-    /// With theta below one, the discharge each stage-boundary face moved over the accepted step
-    /// ([`Self::booked_discharge`]); empty at theta one.
-    stage_transport: std::collections::BTreeMap<usize, f64>,
+    /// Stage-line velocity used for transport, saved until after the terminal fit.
+    /// Keep a face's last value when a later sweep no longer selects it.
+    stage_mean: std::collections::BTreeMap<usize, f64>,
     outer_reference_stage: Vec<f64>,
     /// Accepted section areas, retained only for reference and region output.
     output_sections: Option<Vec<f64>>,
@@ -692,7 +699,7 @@ impl<'a> SweElm<'a> {
             carry_velocity: velocity.clone(),
             reported_velocity: velocity,
             output_discharge: vec![0.0; mesh.faces.len()],
-            stage_transport: Default::default(),
+            stage_mean: Default::default(),
             outer_reference_stage: Vec::new(),
             output_sections: None,
             output_face_stage: None,
@@ -878,6 +885,24 @@ impl<'a> SweElm<'a> {
         Ok(())
     }
 
+    /// What a step changes, to be given to [`Self::undo_step`] when it is not accepted.
+    pub(super) fn step_start(&self) -> StepStart {
+        #[cfg(feature = "gpu-amg")]
+        if let Some(start) = self.device_start() {
+            return StepStart::Device(start);
+        }
+        StepStart::Host(Box::new(self.warm_state()))
+    }
+
+    /// Forget the last step, which `start` was taken before.
+    pub(super) fn undo_step(&mut self, start: StepStart) -> Result<(), String> {
+        match start {
+            StepStart::Host(state) => self.adopt_warm_state(&state),
+            #[cfg(feature = "gpu-amg")]
+            StepStart::Device(start) => self.undo_device_step(start),
+        }
+    }
+
     pub(crate) fn output_velocity(&self) -> &[f64] {
         &self.reported_velocity
     }
@@ -1025,14 +1050,19 @@ impl<'a> SweElm<'a> {
         &self.output_discharge
     }
 
-    /// The mean discharge a perimeter face moved over the accepted step, for volume accounting.
-    /// It is the reported discharge except on a stage boundary with theta below one, where
-    /// continuity takes `theta` of the new velocity and `1 - theta` of the old one.
-    pub(crate) fn booked_discharge(&self, face: usize) -> f64 {
-        self.stage_transport
-            .get(&face)
-            .copied()
-            .unwrap_or(self.output_discharge[face])
+    /// Update the implicit weighting factor (for example when transitioning from warm-up steps
+    /// at `warm_theta` to the main run at `run_theta`). On a CUDA session, forwards the new
+    /// value via `fu_gpu_swe_set_theta`, refusing cleanly if an older plugin lacks that export.
+    pub(crate) fn set_theta(&mut self, theta: f64) -> Result<(), String> {
+        if !(0.5..=1.0).contains(&theta) {
+            return Err(format!("SWE-ELM theta {theta} is outside [0.5, 1]"));
+        }
+        #[cfg(feature = "gpu-amg")]
+        if self.theta != theta {
+            self.set_device_theta(theta)?;
+        }
+        self.theta = theta;
+        Ok(())
     }
 
     pub(crate) fn outer_reference_stage(&self) -> &[f64] {
@@ -1332,7 +1362,7 @@ impl<'a> SweElm<'a> {
             .map(|w| w.kinematic_stress(sample_seconds));
         let gravity_step = self.gravity * seconds;
         let theta = self.theta;
-        self.stage_transport.clear();
+        self.stage_mean.clear();
         let implicit = theta * seconds;
         let explicit = (1.0 - theta) * seconds;
         let implicit_gravity = self.gravity * implicit;
@@ -1996,9 +2026,6 @@ impl<'a> SweElm<'a> {
                         {
                             term.momentum.b * 0.0
                         }
-                        Some(Prescription::Stage) => {
-                            term.momentum.velocity(stage, implicit_gravity)
-                        }
                         _ if theta == 1.0 => term.momentum.velocity(stage, implicit_gravity),
                         _ => term.whole_gradient_velocity(stage, gravity_step),
                     }
@@ -2015,9 +2042,12 @@ impl<'a> SweElm<'a> {
                         continue;
                     };
                     let term = &pressure_faces[i];
-                    let new = iterate.normal_velocity[face.index];
+                    let [a, b] = self.face_meta[face.index].cells;
+                    let new = term
+                        .momentum
+                        .velocity([stages[a as usize], stages[b as usize]], implicit_gravity);
                     let mean = mean_velocity(theta, new, self.carry_velocity[face.index]);
-                    self.stage_transport.insert(face.index, mean * term.area);
+                    self.stage_mean.insert(face.index, mean);
                 }
             }
             drop(p_velocity);
@@ -2091,6 +2121,11 @@ impl<'a> SweElm<'a> {
                     if held {
                         iterate.normal_velocity[face] = 0.0;
                     }
+                }
+                // The next departure samples the full-gradient terminal field.
+                // The stage line itself reports the velocity that moved the water.
+                for (&face, &mean) in &self.stage_mean {
+                    iterate.normal_velocity[face] = mean;
                 }
                 copy_slice_par(workers, &mut self.carry_velocity, &iterate.normal_velocity);
                 if (self.output_sections.is_some() || track_faces)
@@ -2260,14 +2295,14 @@ impl<'a> SweElm<'a> {
 }
 
 /// The start of a run with theta below one, `None` at theta one
-/// ([`crate::boundary::whole_line_initial_stage`]).
+/// ([`crate::boundary::initial_stage`]).
 pub(super) fn off_centred_start(
     theta: f64,
     area: &FlowArea,
     lines: &[BoundaryLine],
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     (theta != 1.0).then(|| {
-        let stage = crate::boundary::whole_line_initial_stage(&area.mesh, lines);
+        let stage = crate::boundary::initial_stage(&area.mesh, lines);
         (stage, vec![0.0; area.mesh.faces.len()])
     })
 }
@@ -2422,6 +2457,52 @@ mod tests {
         for radius in [3.0, 3.5, 4.0, 2.0] {
             assert_eq!(memo.friction_power(radius, true), power(radius));
             assert_eq!(memo.radius_pow, power(2.0));
+        }
+    }
+
+    // EastGalvBay p08, Coast13: the first reported velocity out of rest
+    // is theta times the solved velocity. Check the old carry on step two.
+    #[cfg(feature = "faer")]
+    #[test]
+    fn a_stage_line_reports_the_transport_mean_after_the_terminal_fit() {
+        use crate::boundary::{BoundaryFace, BoundaryKind, BoundaryLine, Hydrograph};
+        use crate::swe_elm::test_strip::{EAST, FACES, Plan, strip};
+        let (plan, area) = (Plan::new("stage-transport"), strip());
+        let lines = [BoundaryLine {
+            name: "Tide".into(),
+            kind: BoundaryKind::Stage {
+                series: Hydrograph::from_points(vec![0.0, 1.0], vec![2.0, 1.0]),
+                use_initial_stage: false,
+            },
+            faces: vec![BoundaryFace {
+                index: EAST,
+                fraction: 1.0,
+            }],
+        }];
+        let mut engine = plan.engine_with(&area, &lines);
+        let controls = super::StepControls {
+            seconds: 0.25,
+            stage_tolerance: 1e-7,
+            volume_tolerance: 1e-7,
+            maximum_sweeps: 20,
+        };
+        engine.theta = 0.6;
+        for sample in [0.25, 0.5] {
+            let old = engine.carry_velocity[EAST];
+            engine.step(sample, None, controls).unwrap();
+            // All cells of this small strip are selected on every sweep.
+            assert_eq!(engine.scratch.pressure_faces.len(), FACES);
+            let term = &engine.scratch.pressure_faces[EAST];
+            let stages = engine.face_meta[EAST]
+                .cells
+                .map(|i| engine.state.stage[i as usize]);
+            let solved = term
+                .momentum
+                .velocity(stages, engine.gravity * (0.6 * controls.seconds));
+            let mean = 0.6 * solved + 0.4 * old;
+            assert!((mean - solved).abs() > 1e-8);
+            assert_eq!(engine.state.normal_velocity[EAST], mean);
+            assert_eq!(engine.output_discharge()[EAST], mean * term.area);
         }
     }
 

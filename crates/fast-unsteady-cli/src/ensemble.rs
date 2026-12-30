@@ -3,11 +3,9 @@
 //! hyetograph (`--bundles`, `--manifest`), all at once in one process (`concurrent`, the
 //! default) or one after another (`sequential`).
 //!
-//! Plans of a multi-plan ensemble must have identical `Geometry` groups (compared byte for byte
-//! before any storm starts, apart from the times at which HEC-RAS compiled the geometry; the
-//! ensemble refuses otherwise). Their storms share one read of the
-//! mesh and its property and loss tables ([`Pool::sharing_geometry`]); everything else a plan
-//! holds, its rain and boundary forcing included, stays with that plan's storms.
+//! Plans must agree on mesh topology, terrain, structures and face hydraulics. Compiled
+//! Manning's n and loss parameters may vary. Only plans with identical geometry also share
+//! those inputs and derived uploads ([`Pool::sharing_geometry`]).
 //!
 //! Each concurrent storm runs the ordinary `solve` command on its own thread with its own
 //! `--rain-scale`; with `--solver gpu-amg-vram` every storm owns a VRAM-resident session and
@@ -24,20 +22,23 @@
 //! no device waits there until another storm ends (`fast_unsteady_gpu_dw_cuda::devices`). The
 //! storms of all devices share the one host copy of the plan.
 
+mod checkpoint;
 pub(crate) mod cpu;
 use crate::provenance::{self, RunProvenance};
 use crate::solver_env::SettingRefusal;
 use fast_unsteady_2d::{step_stats, volume_balance};
-use fast_unsteady_bundle::{Bundle, RUN_PRODUCT_GROUPS, pool::Pool};
+use fast_unsteady_bundle::{Bundle, pool::Pool};
 #[cfg(feature = "gpu-amg")]
 use fast_unsteady_gpu_dw_cuda::SessionDevices;
-use fast_unsteady_h5::campaign::{AreaPeakRow, CampaignPack, PackGeometry, StormMeta};
+use fast_unsteady_h5::campaign::{AreaPeakRow, CampaignPack, StormMeta};
 use fast_unsteady_h5::flush::{AsyncFlusher, allocate_stage_path, flush_staged_file};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
+
+use checkpoint::Checkpoints;
 
 /// Stack of each storm thread: the solve runs as it does on the main thread.
 pub(crate) const STORM_STACK_BYTES: usize = 64 << 20;
@@ -62,6 +63,8 @@ pub struct Request {
     pub(crate) cpu: Option<cpu::Packing>,
     /// Optional single-file multi-storm campaign pack (`--campaign-pack` / `--envelope-pack`).
     pub campaign_pack: Option<PathBuf>,
+    /// Completed storms between two checkpoints of a pack-only ensemble; 0 writes none.
+    pub campaign_checkpoint: usize,
     /// Optional override for the async writer thread pool (`--writer-threads N`).
     pub writer_threads: Option<usize>,
     /// Optional local NVMe staging directory for async 16 MiB contiguous flush (`--stage-dir`).
@@ -152,6 +155,7 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
     let mut fork_request = None;
     let mut gpu_devices = None;
     let mut campaign_pack = None;
+    let mut campaign_checkpoint = None;
     let mut writer_threads = None;
     let mut stage_dir = None;
     let mut cpu = cpu::Options::default();
@@ -220,6 +224,11 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
                 campaign_pack = Some(PathBuf::from(
                     it.next().ok_or(format!("{a} needs a file path"))?,
                 ));
+            }
+            "--campaign-checkpoint" => {
+                let storms = it.next().and_then(|v| v.parse::<usize>().ok());
+                campaign_checkpoint =
+                    Some(storms.ok_or("--campaign-checkpoint needs a number of storms, or 0")?);
             }
             "--writer-threads" => {
                 let n: usize = it
@@ -337,6 +346,7 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
         #[cfg(feature = "gpu-amg")]
         warmup_fork,
         campaign_pack,
+        campaign_checkpoint: campaign_checkpoint.unwrap_or(1),
         writer_threads,
         stage_dir,
         rest,
@@ -658,15 +668,15 @@ fn preflight(req: &Request, pool: &Arc<Pool>) -> Result<(), String> {
         return Ok(());
     };
     for (plan, bundle) in &opened[1..] {
-        if !bundle.shares_geometry_with(mesh) {
-            let why = match mesh.h5.mesh_difference(&bundle.h5, "Geometry") {
+        if !bundle.shares_topology_with(mesh) {
+            let why = match mesh.h5.topology_difference(&bundle.h5, "Geometry") {
                 Ok(Some(d)) => d,
-                Ok(None) => "not shared".to_owned(),
+                Ok(None) => "unit system or solver ruleset differs".to_owned(),
                 Err(e) => e,
             };
             return Err(format!(
                 "{plan} is not on the mesh of {first} ({why}); \
-                 the plans of one ensemble must have identical Geometry groups"
+                 the plans of one ensemble must have identical topology and terrain"
             ));
         }
     }
@@ -755,12 +765,20 @@ pub struct CampaignCollector {
     /// When true, storms skip writing per-storm `.hdf` files and only populate the pack.
     pub pack_only: bool,
     pub path: PathBuf,
+    /// The checkpoints of a pack-only ensemble.
+    checkpoints: Option<Arc<Checkpoints>>,
 }
 
 impl CampaignCollector {
     pub fn record_storm(&self, meta: StormMeta, areas: Vec<AreaPeakRow>) -> Result<(), String> {
-        let mut pack = self.pack.lock().unwrap_or_else(|e| e.into_inner());
-        pack.push_storm(meta, areas).map_err(|e| e.to_string())
+        let plan = PathBuf::from(&meta.plan);
+        (self.pack.lock().unwrap_or_else(|e| e.into_inner()))
+            .push_storm(meta, areas)
+            .map_err(|e| e.to_string())?;
+        if let Some(checkpoints) = &self.checkpoints {
+            checkpoints.storm_joined(&self.pack, &plan);
+        }
+        Ok(())
     }
 }
 
@@ -916,6 +934,16 @@ pub fn run(
             );
             return ExitCode::from(1);
         }
+        // An earlier run of the same pack may have been killed and left its storms there.
+        let checkpoint = checkpoint::path_beside(pack_path);
+        if req.pack_only() && req.campaign_checkpoint > 0 && checkpoint.exists() {
+            eprintln!(
+                "fast-unsteady: refusing to overwrite {}, the completed storms of an earlier run; \
+                 move or remove it",
+                checkpoint.display()
+            );
+            return ExitCode::from(1);
+        }
         if let Some(parent) = pack_path.parent()
             && !parent.as_os_str().is_empty()
             && let Err(e) = std::fs::create_dir_all(parent)
@@ -934,6 +962,11 @@ pub fn run(
     let quantize_ft = req
         .flag_value("--slim-quantize")
         .and_then(|v| v.parse::<f32>().ok());
+    let effective_stage_dir = req.stage_dir.clone().or_else(|| {
+        std::env::var_os("FAST_UNSTEADY_STAGE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
     let collector = req.campaign_pack.as_ref().map(|path| CampaignCollector {
         path: path.clone(),
         pack: Arc::new(Mutex::new(
@@ -942,11 +975,15 @@ pub fn run(
                 .with_quantize_ft(quantize_ft),
         )),
         pack_only: req.pack_only(),
-    });
-    let effective_stage_dir = req.stage_dir.clone().or_else(|| {
-        std::env::var_os("FAST_UNSTEADY_STAGE_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+        checkpoints: (req.pack_only() && req.campaign_checkpoint > 0).then(|| {
+            Arc::new(Checkpoints::new(
+                path,
+                req.campaign_checkpoint,
+                effective_stage_dir.clone(),
+                req.geometry_token().map(str::to_owned),
+                req.flag_value("--shared-geometry").map(str::to_owned),
+            ))
+        }),
     });
     // No extra compressor pool per storm. Cap simultaneous final images
     // even on large hosts, where each may contain gigabytes of series.
@@ -1123,33 +1160,15 @@ pub fn run(
     {
         let t_pack = Instant::now();
         let write_res = (|| -> fast_unsteady_h5::Result<_> {
-            use fast_unsteady_h5::Error;
             let mut pack = collector.pack.lock().unwrap_or_else(|e| e.into_inner());
             pack.retain_storms(|meta| ok(&results[meta.storm_index as usize].code));
             let _entered = pool.enter();
-            let b = Bundle::open_shared(Path::new(&req.plans[first]), req.geometry_token())
-                .map_err(|e| Error::new(e.to_string()))?;
-            pack.root_attrs = fast_unsteady_h5::image::read_open_root_attributes(&b.h5.file)?;
-            pack.geometry = if let Some(shared) = req.flag_value("--shared-geometry") {
-                PackGeometry::ExternalLink(shared.to_owned())
-            } else {
-                let image = b.shared_geometry("h5.minimal_geometry", || {
-                    fast_unsteady_h5::image::read_open_minimal_geometry(
-                        &b.h5.file,
-                        RUN_PRODUCT_GROUPS,
-                    )
-                })?;
-                PackGeometry::Embedded(image.as_ref().clone())
-            };
-            // Attach bed elevations for lossless dry canonicalization.
-            let (meshes, _) = b.h5.members("Geometry/2D Flow Areas").map_err(Error::new)?;
-            for m in meshes {
-                let p = format!("Geometry/2D Flow Areas/{m}/Cells Minimum Elevation");
-                if let Ok((_, v)) = b.h5.f32_array(&p) {
-                    pack.bed_elevations.insert(m, v);
-                }
-            }
-            b.h5.verify_source().map_err(Error::new)?;
+            checkpoint::describe(
+                &mut pack,
+                Path::new(&req.plans[first]),
+                req.geometry_token(),
+                req.flag_value("--shared-geometry"),
+            )?;
             if let Some(ref sdir) = effective_stage_dir {
                 let staged_pack = allocate_stage_path(sdir, pack_path)?;
                 let stats = pack.write_to(&staged_pack)?;
@@ -1182,6 +1201,9 @@ pub fn run(
         })();
         match write_res {
             Ok(stats) => {
+                if let Some(checkpoints) = &collector.checkpoints {
+                    checkpoints.superseded();
+                }
                 if collector.pack_only {
                     for receipt in &mut receipts {
                         if matches!(receipt["verdict"].as_str(), Some("collected" | "staged")) {
@@ -1215,6 +1237,11 @@ pub fn run(
                 all_ok = false;
             }
         }
+    }
+    if let Some(checkpoints) = collector.as_ref().and_then(|c| c.checkpoints.as_ref())
+        && campaign_pack_report.is_object()
+    {
+        campaign_pack_report["checkpoints"] = checkpoints.report();
     }
     // Existing bundle/manifest clients correlate top-level solve documents by
     // output path. Emit the final receipts in input order, after publication.
@@ -1271,7 +1298,7 @@ pub fn run(
                     "plans_reused": host.bundles_reused,
                     "values_built": host.values_built,
                     "values_reused": host.values_reused,
-                    "meshes": if req.several_plans() { json!(host.geometries) } else { json!(1) },
+                    "meshes": if req.several_plans() { json!(host.topologies) } else { json!(1) },
                 },
                 "writer_threads": workers,
                 "writer_budget_bytes": budget.limit,

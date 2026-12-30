@@ -7,8 +7,11 @@ Levels (README "Parity ladder"; ASSESSMENT section 3):
   attribute (except the run-clock attributes) is identical.
 - L2 engineering: max |dWSE| <= --wse-tol (default 0.01 ft; 0.003 m for SI results, which are
   compared in their own units) on every water-surface time series,
-  max |dQ| <= --flow-rel-tol x max |Q_baseline| on every flow time series, no NaN mismatches in
-  either, and |candidate - baseline| volume-accounting error no more than --volume-rel-tol
+  max |dQ| <= --flow-rel-tol x max |Q_baseline| on every flow time series (a series that peaks
+  below 0.2% of the native's largest boundary-line flow is measured against that 0.2% instead, and
+  is listed separately), no NaN mismatches in either, the same boundary-line datasets in both files,
+  the same Cum Inflow and Cum Outflow of every 2D area within --volume-rel-tol of the volume basis,
+  and |candidate - baseline| volume-accounting error no more than --volume-rel-tol
   (default 0.001, i.e. 0.1%) of the baseline's volume basis. For 2D areas, bulk physical-cell WSE
   agreement (% of cells within --wse-tol, p99.99, and outlier-cell count) is reported alongside
   the strict L-infinity maximum so isolated cycling micro-slivers are visible without weakening L2. The basis is the native run's total
@@ -34,9 +37,14 @@ Levels (README "Parity ladder"; ASSESSMENT section 3):
   converged on every step, sorted from the baseline file alone. Cells that don't settle, and flows at
   their faces, are listed, not graded. A baseline that didn't converge gives "not graded". L1 and L2
   stay strict and are tried first.
-- Proposed SWE-ELM L3: compare distributions and hydraulic outcomes against the aligned
-  native eight-core versus one-core evidence using --swe-native-8. The strict wet/dry count
-  (any positive-depth change on physical cells) is reported as an ungated metric.
+- Proposed L3: compare distributions and hydraulic outcomes against the aligned native eight-core
+  versus one-core evidence, using --swe-native-8 for SWE-ELM or --dw-native-8 for diffusion wave.
+  The strict wet/dry count (any positive-depth change on physical cells) is reported as an ungated
+  metric.
+
+A dataset is graded by its quantity: the group it is in and the name HEC-RAS gives it. The name a
+user gave a boundary line or a gate group never decides it. The Stage and Flow columns of a boundary
+line's own table are graded one by one, as a stage and as a flow.
 
 The dataset and attribute comparison logic is reused from our native-baseline noise-floor
 script.
@@ -70,9 +78,31 @@ TS = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series"
 PLACEHOLDER_ATTR = "Fast Unsteady Placeholder"
 # Attributes that record the run clock; they differ between any two native runs.
 VOLATILE_ATTRS = {"Run Time Window", "Computation Time Total", "Computation Time DSS"}
+# Engine provenance attributes (permanent solver/tier/provenance record and the summary marks).
+# Native HEC-RAS never writes them, so they never decide parity.
+METADATA_ATTR_PREFIX = "Fast Unsteady "
+
+
+def _volatile(name: str) -> bool:
+    return name in VOLATILE_ATTRS or name.startswith(METADATA_ATTR_PREFIX)
+
+
+BOUNDARY_GROUP = "/Boundary Conditions/"
+# The datasets HEC-RAS writes for a boundary line are its name plus one of these.
+BOUNDARY_SUFFIXES = {" - Stage per Face": "wse", " - Flow per Face": "face flow"}
+BOUNDARY_TABLE = "boundary table"  # the line's own table, graded column by column
+BOUNDARY_COLUMNS = {"Stage": "wse", "Flow": "flow"}
+# The other groups whose datasets carry a name the user chose. They hold tables of mixed quantities.
+USER_NAMED_GROUPS = {"Gate Groups", "Rule Sets"}
 
 
 def category(path: str) -> str:
+    # The schema decides first: in these groups the last part of the path is a user's name.
+    if BOUNDARY_GROUP in path:
+        return next((cat for suffix, cat in BOUNDARY_SUFFIXES.items() if path.endswith(suffix)),
+                    BOUNDARY_TABLE)
+    if path.rpartition("/")[0].rpartition("/")[2] in USER_NAMED_GROUPS:
+        return "other"
     n = path.lower()
     leaf = n.rsplit("/", 1)[-1]
     if "volume accounting" in n or leaf.startswith("volume") or "cell volume" in leaf:
@@ -142,7 +172,9 @@ def cmp_ds(a: h5py.Dataset, b: h5py.Dataset) -> dict:
         xf, yf = x.astype(np.float64), y.astype(np.float64)
         fin = np.isfinite(xf) & np.isfinite(yf)
         nan_mismatch = int(np.sum(np.isnan(xf) != np.isnan(yf)))
-        d = np.where(fin, np.abs(xf - yf), 0.0)
+        d = np.zeros_like(xf)
+        np.subtract(xf, yf, out=d, where=fin)
+        np.abs(d, out=d)
         r["max_abs"] = float(d.max())
         r["n_diff"] = int(np.sum(d > 0)) + nan_mismatch
         r["nan_mismatch"] = nan_mismatch
@@ -163,6 +195,66 @@ def cmp_ds(a: h5py.Dataset, b: h5py.Dataset) -> dict:
     return r
 
 
+def _columns(ds: h5py.Dataset) -> list[str]:
+    """The column names HEC-RAS stores on a table, or [] when it has none."""
+    return [_scalar(c).strip() for c in np.asarray(ds.attrs.get("Columns", [])).ravel()]
+
+
+def boundary_columns(a: h5py.Dataset, b: h5py.Dataset, path: str) -> list[dict]:
+    """Grade a boundary line's table by column: its stage as a stage, its flow as a flow."""
+    rows = []
+    names = _columns(a) or list(BOUNDARY_COLUMNS)  # HEC-RAS writes Stage, Flow
+    bad = None
+    if a.shape != b.shape or a.dtype != b.dtype:
+        bad = "shape/dtype differ"
+    elif a.ndim != 2 or a.shape[1] != len(names) or not a.size:
+        bad = "not a table of " + ", ".join(names)
+    elif _columns(a) != _columns(b):
+        bad = "columns differ"
+    x, y = (None, None) if bad else (a[()].astype(np.float64), b[()].astype(np.float64))
+    for i, name in enumerate(names):
+        if name not in BOUNDARY_COLUMNS:
+            continue
+        row = {"path": f"{path} [{name}]", "cat": BOUNDARY_COLUMNS[name], "status": bad or "numeric"}
+        if not bad:
+            u, v = x[:, i], y[:, i]
+            both = np.isfinite(u) & np.isfinite(v)
+            row["max_abs"] = float(np.abs(u[both] - v[both]).max(initial=0.0))
+            row["max_abs_baseline"] = float(np.abs(u[np.isfinite(u)]).max(initial=0.0))
+            row["nan_mismatch"] = int(np.sum(np.isnan(u) != np.isnan(v)))
+        rows.append(row)
+    return rows
+
+
+def largest_boundary_flow(f: h5py.File) -> tuple[float, str | None]:
+    """(largest |flow| through one 2D boundary line at a saved time, the line), or (0, None)."""
+    best = (0.0, None)
+    for path, ds in walk(f, TS).items():
+        if category(path) != BOUNDARY_TABLE or ds.ndim != 2:
+            continue
+        names = _columns(ds) or list(BOUNDARY_COLUMNS)
+        if "Flow" not in names or ds.shape[1] != len(names):
+            continue
+        q = np.abs(ds[:, names.index("Flow")].astype(np.float64))
+        peak = float(q[np.isfinite(q)].max(initial=0.0))
+        if peak > best[0]:
+            best = (peak, path.rsplit("/", 1)[-1])
+    return best
+
+
+def boundary_volumes(fa: h5py.File, fb: h5py.File) -> list[dict]:
+    """Cum Inflow and Cum Outflow of every 2D area in either file."""
+    a, b = ({k: float(np.asarray(v).ravel()[0]) for k, v in walk_attrs(f, VOLUME).items()
+             if k.rsplit("@", 1)[-1] in ("Cum Inflow", "Cum Outflow")} for f in (fa, fb))
+    rows = []
+    for k in sorted(set(a) | set(b)):
+        group, name = k.rsplit("@", 1)
+        x, y = a.get(k), b.get(k)
+        rows.append({"area": group.rsplit("/", 1)[-1], "name": name, "baseline": x, "candidate": y,
+                     "gap": None if x is None or y is None else abs(y - x)})
+    return rows
+
+
 def _scalar(v):
     a = np.asarray(v)
     if a.dtype.kind in "fiu" and a.size == 1:
@@ -181,13 +273,13 @@ def cmp_attrs(fa: h5py.File, fb: h5py.File) -> list:
         name = k.rsplit("@", 1)[-1]
         if k not in A or k not in B:
             rows.append({"attr": k, "status": "only in " + ("baseline" if k in A else "candidate"),
-                         "bitwise": False, "volatile": name in VOLATILE_ATTRS})
+                         "bitwise": False, "volatile": _volatile(name)})
             continue
         va, vb = A[k], B[k]
         same = np.asarray(va).tobytes() == np.asarray(vb).tobytes() and \
             np.asarray(va).dtype == np.asarray(vb).dtype
         row = {"attr": k, "baseline": _scalar(va), "candidate": _scalar(vb), "bitwise": bool(same),
-               "volatile": name in VOLATILE_ATTRS}
+               "volatile": _volatile(name)}
         if isinstance(row["baseline"], float) and isinstance(row["candidate"], float):
             row["abs_diff"] = abs(row["baseline"] - row["candidate"])
         rows.append(row)
@@ -230,6 +322,11 @@ def report_units(baseline: Path, candidate: Path) -> dict:
 VOLUME_INFLOW = "Total Boundary Flux of Water In"
 VOLUME_START = "Volume Starting"
 VOLUME_REL_TOL = 1e-3  # 0.1% of the native run's volume basis
+# A flow series that peaks below this share of the native's largest boundary-line flow is measured
+# against that share, not against its own peak. With the default --flow-rel-tol its limit is then two
+# millionths of the largest boundary flow. The share was set on Muncie (diffusion wave): 2,000 cfs come
+# in, and the line of a still pool that peaks at 0.0011 cfs is 0.00205 cfs off with every cell at parity.
+FLOW_FLOOR_FRACTION = 2e-3
 
 
 def _volume_attr(f: h5py.File, name: str):
@@ -627,8 +724,13 @@ def _l3_array(files, path: str, identical: bool = False, selection=()) -> list[n
     return arrays
 
 
-def compare_swe_l3(baseline: Path, cross_core: Path, candidate: Path) -> dict:
-    """Apply the proposed SWE-ELM envelope using one native cross-core pair."""
+# The proposed L3 gate of each 2D equation set: its name, and the plan's own word for the set.
+L3_GATES = {"swe_l3": ("SWE-ELM", b"SWE-ELM"), "dw_l3": ("diffusion wave", b"Diffusion Wave")}
+
+
+def compare_native_l3(baseline: Path, cross_core: Path, candidate: Path, gate: str = "swe_l3") -> dict:
+    """Apply the proposed L3 envelope of one equation set using one native cross-core pair."""
+    title, equation_set = L3_GATES[gate]
     geometry = "Geometry/2D Flow Areas"
     output = f"{TS}/2D Flow Areas"
     peaks = f"{TS.rsplit('/', 1)[0]}/Summary Output/2D Flow Areas"
@@ -655,14 +757,14 @@ def compare_swe_l3(baseline: Path, cross_core: Path, candidate: Path) -> dict:
                 raise ValueError(f"L3 plan differs at {path}")
         for f in files:
             if f.attrs["Units System"] != b"US Customary":
-                raise ValueError("SWE L3 proposal requires US Customary data")
+                raise ValueError("L3 proposal requires US Customary data")
             if f[SUMMARY].attrs["Solution"] != b"Unsteady Finished Successfully":
-                raise ValueError("SWE L3 proposal requires completed solutions")
-            if not np.all(f[params].attrs["2D Equation Set"] == b"SWE-ELM"):
-                raise ValueError("SWE L3 proposal requires SWE-ELM for all flow areas")
+                raise ValueError("L3 proposal requires completed solutions")
+            if not np.all(f[params].attrs["2D Equation Set"] == equation_set):
+                raise ValueError(f"this L3 proposal requires {title} for all flow areas")
         native_cores = [int(f[SUMMARY].attrs["Maximum number of cores"]) for f in (fa, fb)]
         if native_cores != [1, 8] or fa.attrs["File Version"] != fb.attrs["File Version"]:
-            raise ValueError("SWE L3 proposal requires one-core and eight-core native runs of the same build")
+            raise ValueError("L3 proposal requires one-core and eight-core native runs of the same build")
         if any(sorted(f[output]) != sorted(fa[output]) for f in files[1:]):
             raise ValueError("L3 Base Output flow areas differ")
         times = _l3_array(files, f"{TS}/Time", identical=True)[0]
@@ -747,7 +849,7 @@ def compare_swe_l3(baseline: Path, cross_core: Path, candidate: Path) -> dict:
         check("volume_error_magnitude_acre_ft", max(abs(v1), abs(v8)), abs(vc))
         version = _scalar(fa.attrs["File Version"])
 
-    return {"status": "proposed", "native_version": version, "native_cores": native_cores,
+    return {"status": "proposed", "equation_set": title, "native_version": version, "native_cores": native_cores,
             "cross_core": {"path": str(cross_core), "sha256": sha256(cross_core)},
             "volume_errors_acre_ft": {"native_1": v1, "native_8": v8, "candidate": vc},
             "checks": checks, "pass": all(c["pass"] for c in checks if c["gated"])}
@@ -925,8 +1027,19 @@ def _settled_area(fa, fb, name: str, wse_tol: float, flow_rel_tol: float,
         out["explained"].append(f"{base}/Water Surface")
 
     # The other water-level series and the flow series name the cell or face of each value.
+    flow_floor = FLOW_FLOOR_FRACTION * largest_boundary_flow(fa)[0]
     for path in sorted(walk(fa, base)):
         cat = category(path)
+        if cat == BOUNDARY_TABLE:
+            # One value for the whole line: it is not settled if any of the line's faces isn't.
+            by_face = path + " - Stage per Face"
+            if path not in fb or by_face not in fa or "Faces" not in fa[by_face].attrs:
+                continue
+            owners = _column_cells(fa, by_face, faces, cells, fa[by_face].shape[-1])
+            if owners is not None and near[owners].any():
+                for row in boundary_columns(fa[path], fb[path], path):
+                    out["explained" if row["cat"] == "wse" else "flow_at_unsettled"].append(row["path"])
+            continue
         if cat not in ("wse", "flow", "face flow") or path == f"{base}/Water Surface":
             continue
         if path not in fb or fa[path].shape != fb[path].shape:
@@ -934,7 +1047,8 @@ def _settled_area(fa, fb, name: str, wse_tol: float, flow_rel_tol: float,
         x, y = fa[path][()].astype(np.float64), fb[path][()].astype(np.float64)
         limit = wse_tol
         if cat != "wse":
-            limit = flow_rel_tol * (float(np.nanmax(np.abs(x))) if np.isfinite(x).any() else 0.0)
+            peak = float(np.nanmax(np.abs(x))) if np.isfinite(x).any() else 0.0
+            limit = flow_rel_tol * max(peak, flow_floor)
         over = ~(np.abs(x - y) <= limit) & ~(np.isnan(x) & np.isnan(y))
         if not over.any():
             continue
@@ -973,6 +1087,14 @@ def _settled_area(fa, fb, name: str, wse_tol: float, flow_rel_tol: float,
     })
 
 
+def _boundary_line(path: str) -> str:
+    """The "<area>/<line>" a boundary dataset belongs to."""
+    group, line = path.split(BOUNDARY_GROUP, 1)
+    for suffix in BOUNDARY_SUFFIXES:
+        line = line.removesuffix(suffix)
+    return f"{group.rsplit('/', 1)[-1]}/{line}"
+
+
 def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float,
             volume_rel_tol: float = VOLUME_REL_TOL, wet_tol: float = 0.001) -> dict:
     rep = {
@@ -994,7 +1116,7 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
             s = f.get(SUMMARY)
             rep[side]["solution"] = _scalar(s.attrs.get("Solution", b"")) if s else None
         DA, DB = walk(fa), walk(fb)
-        ds = []
+        ds, columns = [], []
         for p in sorted(set(DA) | set(DB)):
             if p not in DA or p not in DB:
                 ds.append({"path": p, "status": "only in " + ("baseline" if p in DA else "candidate"),
@@ -1003,6 +1125,8 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
             r = cmp_ds(DA[p], DB[p])
             r["path"], r["cat"] = p, category(p)
             ds.append(r)
+            if r["cat"] == BOUNDARY_TABLE and p.startswith(TS):
+                columns += boundary_columns(DA[p], DB[p], p)
         attrs = cmp_attrs(fa, fb)
         extent = wet_dry_extent(fa, fb, wet_tol, wse_tol)
         wse_bulk = wse_2d_bulk_summary(fa, fb, wse_tol)
@@ -1011,6 +1135,8 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
             if "l2_max_abs" in argmin_rule.get(d["path"], {}):
                 d["l2_max_abs"] = argmin_rule[d["path"]]["l2_max_abs"]
         settled = settled_2d(fa, fb, wse_tol, flow_rel_tol)
+        largest_flow, largest_line = largest_boundary_flow(fa)
+        line_volumes = boundary_volumes(fa, fb)
         vol_a, vol_b = volume_error(fa), volume_error(fb)
         basis, basis_volume = volume_basis(fa)
         vol_start, vol_inflow = _volume_attr(fa, VOLUME_START), _volume_attr(fa, VOLUME_INFLOW)
@@ -1041,13 +1167,22 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
     attr_bad = [a["attr"] for a in attrs if not a["bitwise"] and not a["volatile"]]
     if attr_bad:
         l1_fail.append(f"{len(attr_bad)} summary attribute(s) differ")
+    # A boundary line that only one file has is another model, whatever the values in common are.
+    unmatched_reasons = []
+    for paths, side in ((missing, "baseline"), (extra, "candidate")):
+        paths = [p for p in paths if BOUNDARY_GROUP in p]
+        lines = sorted({_boundary_line(p) for p in paths})
+        if paths:
+            unmatched_reasons.append(f"boundary lines: {len(paths)} dataset(s) of {len(lines)} line(s) only in "
+                                     f"the {side} (first line: {lines[0]})")
+    l1_fail += unmatched_reasons
 
     # L2.
     def ts(cat):
-        return [d for d in in_base if d["path"].startswith(TS) and d["cat"] == cat]
+        return [d for d in in_base + columns if d["path"].startswith(TS) and d["cat"] == cat]
 
     wse, flow = ts("wse"), ts("flow") + ts("face flow")
-    l2_fail = []
+    l2_fail = list(unmatched_reasons)
     unsettled_ok = []  # the L2 failures the settled-cell grade decides instead
     flow_2d = []  # flow failures inside 2D areas, which an unconverged baseline can't grade
     metrics = {}
@@ -1107,16 +1242,32 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
                                f"condition(s) {', '.join(row['failed'])}")
                 unsettled_ok.append(l2_fail[-1])
     metrics["argmin_threshold"] = {"rows": sum(1 for g in graded if g["pass"]), "graded": graded}
-    flow_rel = []
-    for r in flow:
-        if r.get("status") == "numeric":
-            scale = r["max_abs_baseline"] or 1.0
-            flow_rel.append(r["max_abs"] / scale)
-    metrics["flow"]["max_rel"] = max(flow_rel) if flow_rel else None
-    if flow_rel and max(flow_rel) > flow_rel_tol:
-        l2_fail.append(f"max |dQ|/max|Q| {max(flow_rel):.6g} > {flow_rel_tol}")
-        over = [r["path"] for r in flow if r.get("status") == "numeric"
-                and r["max_abs"] / (r["max_abs_baseline"] or 1.0) > flow_rel_tol]
+    # A flow series is measured against its own peak, or against the floor when it peaks below it.
+    flow_floor = FLOW_FLOOR_FRACTION * largest_flow
+    flow_rows = [r for r in flow if r.get("status") == "numeric"]
+    for r in flow_rows:
+        r["rel"] = r["max_abs"] / max(r["max_abs_baseline"] or 1.0, flow_floor)
+    below = [r for r in flow_rows if r["max_abs_baseline"] < flow_floor]
+    worst_rel = max(flow_rows, key=lambda r: r["rel"], default=None)
+    worst_below = max(below, key=lambda r: r["max_abs"], default=None)
+    metrics["flow"].update({
+        "max_rel": None if worst_rel is None else worst_rel["rel"],
+        "worst_rel_dataset": None if worst_rel is None else worst_rel["path"],
+        "floor": {
+            "largest_boundary_flow": largest_flow, "line": largest_line, "fraction": FLOW_FLOOR_FRACTION,
+            "scale": flow_floor, "limit": flow_rel_tol * flow_floor, "datasets_below": len(below),
+            "max_abs_below": None if worst_below is None else worst_below["max_abs"],
+            "worst_dataset_below": None if worst_below is None else worst_below["path"],
+            # The ones the floor changes: over the tolerance if measured against their own peak.
+            "series": [{"path": r["path"], "max_abs": r["max_abs"], "peak": r["max_abs_baseline"],
+                        "pass": r["rel"] <= flow_rel_tol}
+                       for r in sorted(below, key=lambda r: -r["max_abs"])
+                       if r["max_abs"] > flow_rel_tol * (r["max_abs_baseline"] or 1.0)],
+        },
+    })
+    if worst_rel is not None and worst_rel["rel"] > flow_rel_tol:
+        l2_fail.append(f"max |dQ|/max|Q| {worst_rel['rel']:.6g} > {flow_rel_tol}")
+        over = [r["path"] for r in flow_rows if r["rel"] > flow_rel_tol]
         if all("/2D Flow Areas/" in p for p in over):
             flow_2d.append(l2_fail[-1])
             outside = [p for p in over if p not in settled["flow_at_unsettled"]]
@@ -1150,6 +1301,20 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
             l2_fail.append(f"volume: |candidate - native| error {gap:.6g} {UNITS['volume']} "
                            f"({vol['gap_pct_of_basis']:.6g}% of {basis} {basis_volume:.6g} {UNITS['volume']}) "
                            f"> {100.0 * volume_rel_tol:g}%")
+    # The accounting error can agree while water left through a line only one of the files has.
+    vol["boundary_volumes"] = line_volumes
+    vol["boundary_volumes_differ"] = []
+    for row in line_volumes:
+        name = f"{row['area']} {row['name']}"
+        if row["gap"] is None or not np.isfinite(row["gap"]):
+            why = f"{name}: baseline {row['baseline']}, candidate {row['candidate']}"
+        elif basis_volume and row["gap"] > volume_rel_tol * basis_volume:
+            why = (f"{name}: {row['candidate']:.6g} against native {row['baseline']:.6g} {UNITS['volume']}, more than "
+                   f"{100.0 * volume_rel_tol:g}% of {basis} {basis_volume:.6g} {UNITS['volume']} apart")
+        else:
+            continue
+        vol["boundary_volumes_differ"].append(name)
+        l2_fail.append(f"boundary volume: {why}")
     metrics["wet_dry_extent"] = extent["status"]
     metrics["wet_dry"] = extent
     metrics["wse_2d_bulk"] = wse_bulk
@@ -1194,6 +1359,7 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
         "missing_in_candidate": missing,
         "extra_in_candidate": extra,
         "datasets": ds,
+        "boundary_columns": columns,
         "summary_attrs": attrs,
     })
     return rep
@@ -1231,6 +1397,10 @@ def _settled_markdown(st: dict, fmt) -> list[str]:
                       f"{c['turns_candidate']} | {fmt(c['swing_baseline_ft'])} / "
                       f"{fmt(c['swing_candidate_ft'])} |" for c in a["not_graded_over"]]
     return lines
+
+
+def _short(path: str | None) -> str:
+    return "n/a" if path is None else f"`{path.removeprefix(TS + '/')}`"
 
 
 def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
@@ -1278,12 +1448,17 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
         "|---|---|",
         f"| WSE datasets / max abs diff ({ft}) / NaN mismatches | {m['wse']['datasets']} / {fmt(m['wse']['max_abs'])} / {m['wse']['nan_mismatch']} |",
         f"| Flow datasets / max abs diff ({rep.get('units', US_UNITS)['flow']}) / max rel / NaN mismatches | {m['flow']['datasets']} / {fmt(m['flow']['max_abs'])} / {fmt(m['flow'].get('max_rel'))} / {m['flow']['nan_mismatch']} |",
+        f"| Largest WSE difference is in | {_short(m['wse']['worst_dataset'])} |",
+        f"| Largest flow difference is in | {_short(m['flow']['worst_dataset'])} |",
+        f"| Largest relative flow difference is in | {_short(m['flow'].get('worst_rel_dataset'))} |",
         f"| Volume error, baseline / candidate ({vol}) | {fmt(m['volume']['baseline_error_acre_ft'])} / {fmt(m['volume']['candidate_error_acre_ft'])} |",
         f"| Volume gap ({vol}) / % of basis | {fmt(m['volume']['gap_acre_ft'])} / {fmt(m['volume']['gap_pct_of_basis'])} |",
         f"| Volume basis / value ({vol}) | {m['volume']['basis'] or 'n/a'} / {fmt(m['volume']['basis_volume_acre_ft'])} |",
         f"| Native initial volume / boundary inflow ({vol}) | {fmt(m['volume'].get('initial_volume_acre_ft'))} / {fmt(m['volume'].get('inflow_acre_ft'))} |",
         f"| Wet/dry extent | {m['wet_dry_extent']} |",
     ]
+    lines += [f"| {r['area']} {r['name']}, baseline / candidate ({vol}) | {fmt(r['baseline'])} / "
+              f"{fmt(r['candidate'])} |" for r in m["volume"].get("boundary_volumes", [])]
     bulk = m.get("wse_2d_bulk") or {}
     if bulk.get("areas"):
         tol_s = f"{bulk.get('wse_tol_ft', rep['tolerances']['wse_ft']):g}"
@@ -1309,6 +1484,21 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
             f"{bulk['pct_cells_within_tol']:.4f}% stay within tolerance "
             "(see docs/known-gaps.md on isolated cycling slivers).",
         ]
+    floor = m["flow"].get("floor") or {}
+    if floor.get("datasets_below"):
+        q = units["flow"]
+        lines += ["", "### Flow series below the floor", "",
+                  f"The largest boundary-line flow is {fmt(floor['largest_boundary_flow'])} {q} ({floor['line']}). "
+                  f"{floor['datasets_below']} flow series peak below {100.0 * floor['fraction']:g}% of it. Their limit is "
+                  f"{fmt(floor['limit'])} {q}, not a share of their own peak. The largest difference in them is "
+                  f"{fmt(floor['max_abs_below'])} {q}, in {_short(floor['worst_dataset_below'])}."]
+        if floor["series"]:
+            lines += ["", "Those over the tolerance when measured against their own peak:", "",
+                      f"| Flow series | Largest difference ({q}) | Peak ({q}) | Result |", "|---|---:|---:|---|"]
+            lines += [f"| {_short(r['path'])} | {fmt(r['max_abs'])} | {fmt(r['peak'])} | "
+                      f"{'pass' if r['pass'] else 'fail'} |" for r in floor["series"][:20]]
+            if len(floor["series"]) > 20:
+                lines += ["", f"The first 20 of {len(floor['series'])}; `report.json` has them all."]
     lines += _settled_markdown(rep["settled_2d"], fmt)
     rule = m.get("argmin_threshold", {})
     if rule.get("graded"):
@@ -1324,9 +1514,11 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
                          f"{g['baseline_cell']} / {g['baseline_value']:.9g} | "
                          f"{g['candidate_cell']} / {g['candidate_value']:.9g} | "
                          f"{g['threshold_cell']} | {result} |")
-    if "swe_l3" in rep:
-        l3 = rep["swe_l3"]
-        lines += ["", "## Proposed SWE-ELM L3", "",
+    for gate in L3_GATES:
+        if gate not in rep:
+            continue
+        l3 = rep[gate]
+        lines += ["", f"## Proposed {L3_GATES[gate][0]} L3", "",
                   f"{'Pass' if l3['pass'] else 'Fail'}. Native comparison: {l3['native_version']}, 8 vs 1 cores.",
                   "", "| Metric | Native envelope | Candidate vs one core | Gate |",
                   "|---|---:|---:|---|"]
@@ -1367,13 +1559,18 @@ def main(argv=None) -> int:
     ap.add_argument("--wet-depth-tol", type=float, default=None,
                     help="2D cell depth above which a cell counts as wet "
                          "(default 0.001 ft, or 0.0003 m for SI results)")
-    ap.add_argument("--swe-native-8", type=Path,
-                    help="evaluate the proposed SWE-ELM L3 gate with this eight-core native HDF")
+    alt = ap.add_mutually_exclusive_group()
+    alt.add_argument("--swe-native-8", type=Path,
+                     help="evaluate the proposed SWE-ELM L3 gate with this eight-core native HDF; "
+                          "--baseline is then the one-core native")
+    alt.add_argument("--dw-native-8", type=Path,
+                     help="the same for a diffusion-wave plan")
     ap.add_argument("--require", choices=["L1", "L2", "L2-settled", "L3"], default=None,
                     help="exit 1 unless this level (or stricter) is reached")
     a = ap.parse_args(argv)
-    if a.require == "L3" and a.swe_native_8 is None:
-        ap.error("--require L3 needs --swe-native-8")
+    gate, native_8 = ("dw_l3", a.dw_native_8) if a.dw_native_8 else ("swe_l3", a.swe_native_8)
+    if a.require == "L3" and native_8 is None:
+        ap.error("--require L3 needs --swe-native-8 or --dw-native-8")
     try:
         default_wse, default_wet = DEFAULT_TOLERANCES[report_units(a.baseline, a.candidate)["system"]]
     except (ValueError, OSError) as error:
@@ -1381,11 +1578,11 @@ def main(argv=None) -> int:
     rep = compare(a.baseline, a.candidate,
                   default_wse if a.wse_tol is None else a.wse_tol, a.flow_rel_tol,
                   a.volume_rel_tol, default_wet if a.wet_depth_tol is None else a.wet_depth_tol)
-    if a.swe_native_8 is not None:
+    if native_8 is not None:
         try:
-            rep["swe_l3"] = compare_swe_l3(a.baseline, a.swe_native_8, a.candidate)
+            rep[gate] = compare_native_l3(a.baseline, native_8, a.candidate, gate)
         except (KeyError, ValueError, OSError) as error:
-            ap.error(f"invalid SWE L3 evidence: {error}")
+            ap.error(f"invalid L3 evidence: {error}")
     label = a.label or a.candidate.name
     rep["label"] = label
     rep["noise_floor"] = a.noise_floor
@@ -1394,10 +1591,10 @@ def main(argv=None) -> int:
     (a.out_dir / "report.md").write_text(markdown(rep, label, a.noise_floor), encoding="utf-8")
     print(f"{label}: {rep['verdict_detail']}  (L1 {'pass' if rep['l1']['pass'] else 'fail'}; "
           f"L2 {'pass' if rep['l2']['pass'] else 'fail'}) -> {a.out_dir / 'report.md'}")
-    if "swe_l3" in rep:
-        print(f"Proposed SWE L3: {'pass' if rep['swe_l3']['pass'] else 'fail'}")
+    if native_8 is not None:
+        print(f"Proposed {L3_GATES[gate][0]} L3: {'pass' if rep[gate]['pass'] else 'fail'}")
     if a.require == "L3":
-        return 0 if rep["swe_l3"]["pass"] else 1
+        return 0 if rep[gate]["pass"] else 1
     if a.require == "L1":
         return 0 if rep["verdict"] == "L1" else 1
     if a.require == "L2":

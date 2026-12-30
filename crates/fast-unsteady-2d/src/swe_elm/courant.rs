@@ -12,21 +12,24 @@
 //! no calibration regions. Rain may pass through a curve-number layer, and reference lines and
 //! points follow the output rows of the face and cell series.
 
-use super::model::{RainRun, VolumeTally, record, record_summary_at, total_storage};
+use super::model::{
+    LineRules, RainRun, VolumeTally, first_step_theta, record, record_summary_at, total_storage,
+    unconnected_warmup,
+};
 use super::step::{StepControls, SweElm};
 use crate::adaptive::NativeStepController;
 use crate::model::adaptive_run::{
-    AdaptiveSchedule, CourantOutput, FixedSource, HYDROGRAPH_SNAP_SECONDS, StepCourant, clock_step,
-    copy_adaptive_row_to_fixed, fixed_source, instants_in_step, interpolate_adaptive_rows_to_fixed,
-    keep_written_rows, move_hydrograph_row_to_adaptive, push_adaptive_row, push_profile_row,
-    short_step_check, writes_start_row,
+    AdaptiveSchedule, BaseClock, CourantOutput, FixedSource, HYDROGRAPH_SNAP_SECONDS, StepCourant,
+    clock_step, copy_adaptive_row_to_fixed, fixed_source, instants_in_step,
+    interpolate_adaptive_rows_to_fixed, keep_written_rows, move_hydrograph_row_to_adaptive,
+    output_instants, push_adaptive_row, push_profile_row, short_step_check, writes_start_row,
 };
 use crate::model::{AreaOutput, Model};
+use crate::pieces::Pieces;
 use crate::reference_output::Samples;
 use crate::volume_balance::VolumeBalance;
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_linalg::LinearSolver;
-use fast_unsteady_results::time::axis;
 use fast_unsteady_results::twod::{AreaIteration, DssIntervals};
 use rayon::ThreadPool;
 use std::sync::Arc;
@@ -91,6 +94,11 @@ fn record_adaptive(
         true,
         initial,
         None,
+        if initial {
+            LineRules::courant_start(model)
+        } else {
+            LineRules::default()
+        },
     );
     record_reference(output, model, engine, initial, false, true);
     move_hydrograph_row_to_adaptive(output, courant)
@@ -134,35 +142,18 @@ pub(crate) fn run(
     let courant_scale = crate::model::adaptive_run::courant_scale(model.ruleset);
     let mut clock = NativeStepController::with_ladder(
         settings,
-        model.base_step_seconds,
+        model.base_step_seconds(),
         model.output_seconds,
         model.rules,
         accept_native,
     )?;
     let span = model.end - model.start;
-    let end_ticks = clock
-        .ticks(span)
-        .ok_or("the simulation window is off the Courant step grid")?;
+    let base_clock = BaseClock::of(&clock, model.start, model.end, model.output_seconds)?;
+    let end_ticks = base_clock.end_ticks;
     let hydrograph_seconds = intervals.hydrograph_seconds;
     let profile_interval = intervals.profile_seconds;
-    if hydrograph_seconds <= 0 || span % hydrograph_seconds != 0 {
-        return Err("the hydrograph interval must divide the simulation window".into());
-    }
-    if profile_interval <= 0 || span % profile_interval != 0 {
-        return Err("the instantaneous profile interval must divide the simulation window".into());
-    }
-    let times = axis(model.start, model.end, model.output_seconds)?;
-    let base_ticks = times
-        .iter()
-        .map(|&t| clock.ticks(t - model.start))
-        .collect::<Option<Vec<_>>>()
-        .ok_or("base output instants are off the Courant step grid")?;
-    let instants: Vec<i64> = (0..=span / hydrograph_seconds)
-        .map(|k| k * hydrograph_seconds)
-        .collect();
-    let profile_instants: Vec<i64> = (0..=span / profile_interval)
-        .map(|k| k * profile_interval)
-        .collect();
+    let instants = output_instants(span, hydrograph_seconds, profile_interval)?;
+    let times = &base_clock.times;
     let mut hydrograph_rows = AdaptiveSchedule::new(hydrograph_seconds);
     let mut profile_rows = AdaptiveSchedule::new(profile_interval);
 
@@ -175,14 +166,14 @@ pub(crate) fn run(
         boundaries,
         make_solver(false),
         make_solver(true),
-        super::step::off_centred_start(setup.step.theta, area, boundaries),
-        setup.step.theta != 1.0,
+        super::step::off_centred_start(first_step_theta(model), area, boundaries),
+        setup.step.theta != 1.0 || unconnected_warmup(model),
     )?;
     if model.corrections.si_swe_gravity {
         engine.solve_with_plan_gravity();
     }
     engine.set_workers(workers.clone());
-    engine.theta = model.areas[0].step.theta;
+    engine.theta = first_step_theta(model);
     if model.additional.needs_swe_face_tracking() {
         engine.track_face_outputs();
     }
@@ -209,27 +200,36 @@ pub(crate) fn run(
     // Warmup, as on a fixed step. Rule (assumption, the diffusion-wave one): the warmup step is
     // capped at the starting step. The count is the diffusion-wave one too, which is one step
     // short of the quotient when the step divides the ramp (Kalamazoo River p52, 6 h at 10 s).
-    let warm = controls(setup.warm_step_seconds.min(clock.next_seconds()));
-    let warm_steps = crate::model::area_warmup_steps(setup.warm_seconds, warm.seconds);
-    let step_hours = (warm.seconds / 3600.0) as f32;
-    let ramp_hours = (setup.warm_seconds as f64 * setup.ramp_fraction / 3600.0) as f32;
+    let warm = controls(setup.warm_step_seconds.min(clock.ramp_step_seconds()));
+    // The combined warm-up steps follow, under an area rain record, as on a fixed step.
+    let area_warmup = crate::model::area_warmup_steps(setup.warm_seconds, warm.seconds);
+    let warm_steps = area_warmup + model.connection_warmup_steps;
+    let ramp_hours = crate::model::ramp_hours(setup.warm_seconds, setup.ramp_fraction);
     let mut diagnostic = AreaIteration::default();
-    for step in
-        crate::step_stats::first_warmup_step(warm_steps, engine.state().stage.len())..=warm_steps
-    {
-        let weight = if ramp_hours > 0.0 {
-            (step as f32 * step_hours / ramp_hours).min(1.0)
-        } else {
-            1.0
-        };
-        diagnostic = engine.step(0.0, Some(weight), warm)?.diagnostic;
-    }
-
     let mut rain = model.precipitation.as_ref().map(|forcing| {
         let mut r = RainRun::new(area, forcing, model.infiltration[0].as_deref());
         r.set_workers(workers.clone());
         r
     });
+    let warm_rain = model
+        .precipitation
+        .as_ref()
+        .and_then(crate::precipitation::GriddedRain::warmup_rate);
+    for step in
+        crate::step_stats::first_warmup_step(area_warmup, engine.state().stage.len())..=warm_steps
+    {
+        let weight = crate::model::ramp_weight(step, warm.seconds, ramp_hours);
+        let result = if step > area_warmup
+            && let Some((rain, rate)) = rain.as_mut().zip(warm_rain)
+        {
+            rain.warm_step(rate, warm.seconds)?;
+            engine.warm_step_with_rain(weight, warm, &rain.volumes)?
+        } else {
+            engine.step(0.0, Some(weight), warm)?
+        };
+        diagnostic = result.diagnostic;
+    }
+    engine.set_theta(setup.step.theta)?;
     let mut volume = VolumeTally {
         start: total_storage(area, &engine.state().stage),
         rain_area: rain.as_ref().map(|rain| rain.cell_areas.iter().sum()),
@@ -246,8 +246,8 @@ pub(crate) fn run(
         computation_seconds: vec![0.0],
         computation_days: vec![start_day],
         courant: vec![(0.0, 0, -1)],
-        hydrograph_times: Vec::with_capacity(instants.len()),
-        hydrograph_rows: Vec::with_capacity(instants.len()),
+        hydrograph_times: Vec::with_capacity(instants.hydrograph.len()),
+        hydrograph_rows: Vec::with_capacity(instants.hydrograph.len()),
         adaptive_rows: Vec::new(),
         adaptive_seconds: Vec::new(),
         adaptive_days: Vec::new(),
@@ -314,7 +314,7 @@ pub(crate) fn run(
     crate::hydro::publish(&area.name, &output, locations)?;
 
     crate::step_stats::start()?;
-    for (&output_time, &target) in times.iter().zip(&base_ticks) {
+    for (output_time, target) in base_clock.targets() {
         while ticks < target {
             if accept_native && let Err(stop) = short_step_check(hours, clock.next_seconds()) {
                 if !switches.allow_short_step {
@@ -330,9 +330,10 @@ pub(crate) fn run(
             }
             let t0 = hours * 3600.0;
             let t1 = step.end_hours * 3600.0;
-            let (inside, on_end) = instants_in_step(&clock, &instants, &mut next_instant, next);
+            let (inside, on_end) =
+                instants_in_step(&clock, &instants.hydrograph, &mut next_instant, next);
             let (profile_inside, profile_on_end) =
-                instants_in_step(&clock, &profile_instants, &mut next_profile, next);
+                instants_in_step(&clock, &instants.profile, &mut next_profile, next);
             if accept_native {
                 let needs_start = inside.iter().any(|&instant| {
                     let at = instant as f64;
@@ -376,76 +377,101 @@ pub(crate) fn run(
                 last_adaptive
             };
 
-            // The hydraulic step.
-            let step_controls = controls(step.seconds);
-            if mean_velocity {
-                prior_velocity.clone_from_slice(engine.output_velocity());
-            }
-            let result = if let Some(rain) = &mut rain {
-                rain.sample_to(engine.workers(), step.end_hours, step.seconds)
-                    .map_err(|e| format!("SWE-ELM rainfall at t={t1} s: {e}"))?;
-                let result = engine
-                    .step_with_rain(t1, step_controls, &rain.volumes)
-                    .map_err(|e| format!("SWE-ELM at t={t1} s: {e}"))?;
-                volume.rain += rain.accept(engine.workers());
-                result
-            } else {
-                engine
-                    .step(t1, None, step_controls)
-                    .map_err(|e| format!("SWE-ELM at t={t1} s: {e}"))?
-            };
-            diagnostic = result.diagnostic;
-            volume.accept(area, boundaries, &engine, t1, step.seconds);
-            if let Some(balance) = &mut balance {
-                let storage = total_storage(area, &engine.state().stage);
-                balance.step(t1, storage, volume.net_in())?;
-            }
-
-            // The face Courant numbers of the accepted state, the summary record and the ladder.
-            let day = (step.end_hours as f32) / 24.0;
-            if mean_velocity {
-                for (velocity, &new) in prior_velocity.iter_mut().zip(engine.output_velocity()) {
-                    *velocity = super::step::mean_velocity(0.5, new, *velocity);
-                }
-            }
-            let (values, days) = &mut out.face_courant[0];
-            let (value, face) = visit_face_courants(
+            let mut pieces = Pieces::new(model.redo_halvings);
+            let step_courant = loop {
+                let span = pieces.span(hours, step.end_hours, step.seconds);
+                let t1 = span.end * 3600.0;
+                let start = pieces
+                    .may_split()
+                    .then(|| (engine.step_start(), rain.as_ref().map(RainRun::before_step)));
+                // The hydraulic step.
+                let step_controls = controls(span.seconds);
                 if mean_velocity {
-                    &prior_velocity
+                    prior_velocity.clone_from_slice(engine.output_velocity());
+                }
+                let result = if let Some(rain) = &mut rain {
+                    rain.sample_to(engine.workers(), span.end, span.seconds)
+                        .map_err(|e| format!("SWE-ELM rainfall at t={t1} s: {e}"))?;
+                    engine
+                        .step_with_rain(t1, step_controls, &rain.volumes)
+                        .map_err(|e| format!("SWE-ELM at t={t1} s: {e}"))?
                 } else {
-                    engine.output_velocity()
-                },
-                engine.courant_inverse_distance(),
-                step.seconds,
-                courant_scale,
-                |face, courant| {
-                    crate::corrections::update_face_courant(
-                        &mut values[face],
-                        &mut days[face],
-                        courant as f32,
-                        day,
-                        model.corrections,
-                    );
-                },
-            );
-            area_courant = (value as f32, face.map_or(0, |f| f as i32));
-            let step_courant: StepCourant = match face {
-                Some(face) => (value as f32, 1, face as i32),
-                None => (0.0, 0, -1),
+                    engine
+                        .step(t1, None, step_controls)
+                        .map_err(|e| format!("SWE-ELM at t={t1} s: {e}"))?
+                };
+                let converged = pieces.settles(result.converged);
+                if let Some((state, rain_start)) = start.filter(|_| !converged) {
+                    pieces.split();
+                    engine.undo_step(state)?;
+                    if let Some((rain, start)) = rain.as_mut().zip(rain_start) {
+                        rain.redo_step(start);
+                    }
+                    continue;
+                }
+                if let Some(rain) = &mut rain {
+                    volume.rain += rain.accept(engine.workers());
+                }
+                diagnostic = result.diagnostic;
+                volume.accept(area, boundaries, &engine, t1, span.seconds);
+                if let Some(balance) = &mut balance {
+                    let storage = total_storage(area, &engine.state().stage);
+                    balance.step(t1, storage, volume.net_in())?;
+                }
+
+                // The face Courant numbers of the accepted state, the summary record and the ladder.
+                let day = (span.end as f32) / 24.0;
+                if mean_velocity {
+                    for (velocity, &new) in prior_velocity.iter_mut().zip(engine.output_velocity())
+                    {
+                        *velocity = super::step::mean_velocity(0.5, new, *velocity);
+                    }
+                }
+                let (values, days) = &mut out.face_courant[0];
+                let (value, face) = visit_face_courants(
+                    if mean_velocity {
+                        &prior_velocity
+                    } else {
+                        engine.output_velocity()
+                    },
+                    engine.courant_inverse_distance(),
+                    span.seconds,
+                    courant_scale,
+                    |face, courant| {
+                        crate::corrections::update_face_courant(
+                            &mut values[face],
+                            &mut days[face],
+                            courant as f32,
+                            day,
+                            model.corrections,
+                        );
+                    },
+                );
+                // The ladder and the row take it over the whole step.
+                let value = value as f32 * pieces.count() as f32;
+                area_courant = (value, face.map_or(0, |f| f as i32));
+                let step_courant: StepCourant = match face {
+                    Some(face) => (value, 1, face as i32),
+                    None => (0.0, 0, -1),
+                };
+                pieces.record(&mut output, diagnostic);
+                record_summary_at(
+                    output.summary.as_mut().expect("requested area summary"),
+                    area,
+                    &engine,
+                    t1,
+                    diagnostic,
+                    &mut velocity_started,
+                );
+                if let Some((locations, samples)) = locations.zip(output.reference.as_mut()) {
+                    samples.advance(locations, engine.output_discharge(), span.seconds);
+                }
+                if pieces.accept(converged) {
+                    break step_courant;
+                }
             };
             clock.accept(step.end, f64::from(step_courant.0));
-            output.iterations.push(diagnostic);
-            record_summary_at(
-                output.summary.as_mut().expect("requested area summary"),
-                area,
-                &engine,
-                t1,
-                diagnostic,
-                &mut velocity_started,
-            );
-            if let Some((locations, samples)) = locations.zip(output.reference.as_mut()) {
-                samples.advance(locations, engine.output_discharge(), step.seconds);
-            }
+            pieces.finish(&mut output, step.seconds, step.end_hours);
             ticks = next;
             hours = step.end_hours;
             accepted_step = step.seconds as f32;
@@ -518,6 +544,9 @@ pub(crate) fn run(
             }
             crate::hydro::publish(&area.name, &output, locations)?;
         }
+        let Some(output_time) = output_time else {
+            break;
+        };
         record(
             &mut output,
             area,
@@ -528,6 +557,11 @@ pub(crate) fn run(
             false,
             row == 0,
             None,
+            if row == 0 {
+                LineRules::courant_start(model)
+            } else {
+                LineRules::default()
+            },
         );
         record_reference(&mut output, model, &engine, row == 0, true, false);
         if let Some(last) = output.computations.last_mut() {
@@ -544,6 +578,9 @@ pub(crate) fn run(
     if adaptive_written.contains(&false) {
         keep_written_rows(&mut output, &adaptive_written)?;
     }
+    instants.push_row_past_window(&mut out, model.start, |weight| {
+        interpolate_adaptive_rows_to_fixed(&mut output, weight)
+    })?;
     if let Some(balance) = &balance {
         balance.report(0.0);
     }

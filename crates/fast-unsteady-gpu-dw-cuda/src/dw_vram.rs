@@ -30,6 +30,9 @@ pub const DRY_STEP_REFRESH_KIND: i32 = -1;
 /// Process-wide telemetry for the Full VRAM-Resident 2D DW engine (exposed in `engine_report.gpu_amg.vram_dw`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuVramDwStats {
+    pub coarse_full: u64,
+    pub coarse_skipped: u64,
+    pub coarse_retries: u64,
     pub vram_dw_steps: u64,
     pub gpu_forcing_s: f64,
     pub gpu_assemble_s: f64,
@@ -91,6 +94,9 @@ static STAT_ACCEPT_CERT_ONLY: AtomicU64 = AtomicU64::new(0);
 static STAT_ACCEPT_BOTH: AtomicU64 = AtomicU64::new(0);
 static STAT_ACCEPT_NONE: AtomicU64 = AtomicU64::new(0);
 static STAT_SLIVER_CELLS: AtomicU64 = AtomicU64::new(0);
+static STAT_COARSE_FULL: AtomicU64 = AtomicU64::new(0);
+static STAT_COARSE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static STAT_COARSE_RETRIES: AtomicU64 = AtomicU64::new(0);
 static STAT_ENCLOSURE_SHOWN: AtomicU64 = AtomicU64::new(0);
 static STAT_ENCLOSURE_NOT_SHOWN: AtomicU64 = AtomicU64::new(0);
 static STAT_ENCLOSURE_EXTRA_ITERS: AtomicU64 = AtomicU64::new(0);
@@ -164,6 +170,9 @@ pub fn vram_dw_stats() -> GpuVramDwStats {
         cert_accept_both: STAT_ACCEPT_BOTH.load(Ordering::Relaxed),
         cert_accept_none: STAT_ACCEPT_NONE.load(Ordering::Relaxed),
         cert_sliver_cells: STAT_SLIVER_CELLS.load(Ordering::Relaxed),
+        coarse_full: STAT_COARSE_FULL.load(Ordering::Relaxed),
+        coarse_skipped: STAT_COARSE_SKIPPED.load(Ordering::Relaxed),
+        coarse_retries: STAT_COARSE_RETRIES.load(Ordering::Relaxed),
         enclosure_shown: STAT_ENCLOSURE_SHOWN.load(Ordering::Relaxed),
         enclosure_not_shown: STAT_ENCLOSURE_NOT_SHOWN.load(Ordering::Relaxed),
         enclosure_extra_iters: STAT_ENCLOSURE_EXTRA_ITERS.load(Ordering::Relaxed),
@@ -371,6 +380,7 @@ pub struct GpuVramDwSession {
     /// Last cumulative solver-policy counters folded into the process totals.
     policy_seen: CudaDwSolverStats,
     enclosure_seen: CudaEnclosureStats,
+    refresh_seen: [u64; 3],
     num_cells: usize,
     num_faces: usize,
     device: DeviceCapabilities,
@@ -483,6 +493,13 @@ impl GpuVramDwSession {
 
         crate::solver::settings_usable().map_err(AccelError::Unavailable)?;
         let lib = AgmgLibrary::global()?;
+        if fast_unsteady_linalg::settings::switch("FAST_UNSTEADY_GPU_AMG_SELECTIVE_REFRESH", false)
+            && !lib.has_refresh_stats()
+        {
+            return Err(AccelError::Unavailable(
+                "loaded CUDA plugin lacks selective AMG refresh".into(),
+            ));
+        }
         if !lib.has_vram_dw() {
             return Err(AccelError::Unavailable(
                 "loaded CUDA AGMG plugin does not export fu_gpu_dw_*".into(),
@@ -579,6 +596,7 @@ impl GpuVramDwSession {
             handle,
             policy_seen: CudaDwSolverStats::default(),
             enclosure_seen: CudaEnclosureStats::default(),
+            refresh_seen: [0; 3],
             num_cells: n,
             num_faces: nf,
             device,
@@ -608,6 +626,13 @@ impl GpuVramDwSession {
     /// that count.
     pub fn set_iteration_cap(&mut self, on: bool) -> Result<(), AccelError> {
         self.handle.set_iteration_cap(on).map_err(map_dw_err)
+    }
+
+    /// Turn the HEC-RAS 6.6 empty-grid rule on or off for later steps: from the third outer
+    /// iteration of a step with structure flows on, a local grid that no cell seeds ends the step.
+    /// `false` when the plugin has no such entry point; the rule is then off.
+    pub fn set_empty_grid_rule(&mut self, on: bool) -> Result<bool, AccelError> {
+        self.handle.set_empty_grid_rule(on).map_err(map_dw_err)
     }
 
     /// Choose the step-start active grid of later steps as the host does, from the wet cells,
@@ -793,6 +818,21 @@ impl GpuVramDwSession {
         Ok(())
     }
 
+    /// Whether the plugin can take a step back.
+    pub fn can_undo(&self) -> bool {
+        self.handle.can_undo()
+    }
+
+    /// Keep what every later step changes, so that [`Self::undo_step`] can put it back.
+    pub fn keep_start(&mut self) -> Result<(), AccelError> {
+        self.handle.keep_start().map_err(map_dw_err)
+    }
+
+    /// Take the session back to the start of its last step.
+    pub fn undo_step(&mut self) -> Result<(), AccelError> {
+        self.handle.undo_step().map_err(map_dw_err)
+    }
+
     /// Read back the cell stages at the start of the last accepted outer iteration (`len == num_cells`).
     pub fn read_outer_stage(&mut self, out_stage: &mut [f64]) -> Result<(), AccelError> {
         if out_stage.len() != self.num_cells {
@@ -974,6 +1014,12 @@ impl GpuVramDwSession {
         if let Some(p) = self.handle.solver_stats() {
             record_solver_policy(&self.policy_seen, &p);
             self.policy_seen = p;
+        }
+        if let Some(counts) = self.handle.refresh_stats() {
+            let prev = std::mem::replace(&mut self.refresh_seen, counts);
+            STAT_COARSE_FULL.fetch_add(counts[0] - prev[0], Ordering::Relaxed);
+            STAT_COARSE_SKIPPED.fetch_add(counts[1] - prev[1], Ordering::Relaxed);
+            STAT_COARSE_RETRIES.fetch_add(counts[2] - prev[2], Ordering::Relaxed);
         }
         if let Some(e) = self.handle.enclosure_stats() {
             let seen = std::mem::replace(&mut self.enclosure_seen, e);

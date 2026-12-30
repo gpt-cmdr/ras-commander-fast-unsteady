@@ -15,17 +15,23 @@ use fast_unsteady_h5::{Attr, H5Type, Values};
 
 /// The process exit code of a Mode 2 refusal (the same code the solver uses for its refusals).
 pub const REFUSAL_EXIT_CODE: i32 = 3;
-/// The opt-in key that admits either Mode 2 physics.
+/// The opt-in key that admits `swe-hll-tsg` and `swe-sx`. `ras2025-explicit` needs its own.
 pub const FEATURE_KEY: &str = "physics.mode2";
 /// The parity tier written with every Mode 2 result.
 pub const NATIVE_702_PARITY_TIER: &str = "NON_PARITY_CONSERVATIVE_SWE";
-/// The formal packs behind the arithmetic kernels of Mode 2.
-pub const FORMAL_PROOF_PACKS: &str =
-    "floodproofs:PR#58,PR#59,PR#60;rattle:fdonor,fjury,fsecant,fhll,fktab,fcharge";
+/// The formal packs behind `swe-hll-tsg`: the exact-arithmetic results on its scheme (FloodProofs)
+/// and the kernels its steps call ([`crate::proved`]). A pack is named only where it is used.
+pub const HLL_PROOF_PACKS: &str = "floodproofs:PR#58,PR#60;rattle:fdonor,fsecant,fhll,fktab";
+/// The packs behind `swe-sx` with global steps: the edge charge and the islands' reduction too.
+pub const SX_PROOF_PACKS: &str = "floodproofs:PR#58,PR#59;rattle:fdonor,fktab,fcharge";
+/// The packs behind local time steps, which have no implicit cells. The command line runs these.
+pub const LTS_PROOF_PACKS: &str = "floodproofs:PR#58;rattle:fdonor,fktab";
+/// What stands there for `ras2025-explicit`, whose kernels have no proof packs.
+pub const NO_PROOF_PACKS: &str = "none";
 /// Where the provenance attributes go in a result file.
 pub const HDF_GROUP: &str = "Results/Unsteady/FastUnsteady/Mode2";
 
-/// The two Mode 2 physics. Neither is graded against native SWE-ELM.
+/// The Mode 2 physics. None is graded against native SWE-ELM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhysicsMode {
     /// Shock-accurate explicit scheme: thrust-form pressure on the face tables, HLL donor split,
@@ -34,14 +40,20 @@ pub enum PhysicsMode {
     /// Semi-explicit scheme on the HEC-RAS face rule: explicit almost everywhere, with a few
     /// cells at wetting fronts solved implicitly as micro-islands.
     SweSx,
+    /// The explicit scheme of HEC-RAS 2025 (a development release), graded against that solver
+    /// and not against HEC-RAS 7.0.2.
+    Ras2025Explicit,
 }
 
 impl PhysicsMode {
+    pub const ALL: [Self; 3] = [Self::SweHllTsg, Self::SweSx, Self::Ras2025Explicit];
+
     /// The value of `--physics`.
     pub fn cli_name(self) -> &'static str {
         match self {
             Self::SweHllTsg => "swe-hll-tsg",
             Self::SweSx => "swe-sx",
+            Self::Ras2025Explicit => "ras2025-explicit",
         }
     }
 
@@ -50,15 +62,17 @@ impl PhysicsMode {
         match self {
             Self::SweHllTsg => "physics.swe_hll_tsg",
             Self::SweSx => "physics.swe_sx",
+            Self::Ras2025Explicit => "physics.ras2025_explicit",
         }
     }
 
+    /// The key that admits this physics along with others, if there is one.
+    pub fn shared_key(self) -> Option<&'static str> {
+        (self != Self::Ras2025Explicit).then_some(FEATURE_KEY)
+    }
+
     pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "swe-hll-tsg" => Some(Self::SweHllTsg),
-            "swe-sx" => Some(Self::SweSx),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|mode| mode.cli_name() == name)
     }
 }
 
@@ -108,14 +122,17 @@ impl Mode2Error {
 impl std::fmt::Display for Mode2Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotOptedIn { mode } => write!(
-                f,
-                "--physics {} is unqualified, non-parity physics: it needs \
-                 --allow-unqualified-feature {} (or {})",
-                mode.cli_name(),
-                mode.feature_key(),
-                FEATURE_KEY
-            ),
+            Self::NotOptedIn { mode } => {
+                write!(
+                    f,
+                    "--physics {} is unqualified, non-parity physics: it needs \
+                     --allow-unqualified-feature {}",
+                    mode.cli_name(),
+                    mode.feature_key()
+                )?;
+                mode.shared_key()
+                    .map_or(Ok(()), |key| write!(f, " (or {key})"))
+            }
             Self::Percolation {
                 implicit_cells,
                 wet_cells,
@@ -151,14 +168,14 @@ pub struct UnqualifiedMode2Token {
 
 impl UnqualifiedMode2Token {
     /// From the keys of `--allow-unqualified-feature`. Refuses (exit code 3) unless the list
-    /// names this physics or [`FEATURE_KEY`].
+    /// names this physics or the key it shares with others.
     pub fn from_allowed_features<'a>(
         mode: PhysicsMode,
         allowed: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, Mode2Error> {
         let named = allowed
             .into_iter()
-            .any(|key| key == FEATURE_KEY || key == mode.feature_key());
+            .any(|key| Some(key) == mode.shared_key() || key == mode.feature_key());
         if named {
             Ok(Self { mode })
         } else {
@@ -247,8 +264,54 @@ impl Mode2Provenance {
         NATIVE_702_PARITY_TIER
     }
 
+    /// The formal packs behind what this engine runs, not all that the crate carries.
     pub fn formal_proof_packs(&self) -> &'static str {
-        FORMAL_PROOF_PACKS
+        match self.physics_mode {
+            PhysicsMode::Ras2025Explicit => NO_PROOF_PACKS,
+            _ if self.local_steps() => LTS_PROOF_PACKS,
+            PhysicsMode::SweSx => SX_PROOF_PACKS,
+            PhysicsMode::SweHllTsg => HLL_PROOF_PACKS,
+        }
+    }
+
+    /// `cpu-lts`, `cuda-lts` and `cuda-lts-host-reference` step each cell by itself.
+    fn local_steps(&self) -> bool {
+        self.engine.split('-').any(|part| part == "lts")
+    }
+
+    /// Refuses to let this provenance stand in a new result file. A writer calls it before it makes
+    /// anything, with the physics whose results it writes and the engines that make them, so a file
+    /// cannot say it came from another physics or another kind of machine, and no file is replaced.
+    pub(crate) fn admit(
+        &self,
+        path: &std::path::Path,
+        physics: &[PhysicsMode],
+        engines: &[&str],
+    ) -> Result<(), Mode2Error> {
+        let name = self.physics_mode.cli_name();
+        if !physics.contains(&self.physics_mode) {
+            let made: Vec<_> = physics.iter().map(|p| p.cli_name()).collect();
+            return Err(Mode2Error::Input(format!(
+                "the provenance says {name}, and this is a result of {}",
+                made.join(" or ")
+            )));
+        }
+        if !engines.contains(&self.engine.as_str()) {
+            return Err(Mode2Error::Input(format!(
+                "the provenance names the engine {:?}; a {name} result comes from {}",
+                self.engine,
+                engines.join(", ")
+            )));
+        }
+        // A link that leads nowhere is in the way too.
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Mode2Error::Input(format!("{}: {e}", path.display()))),
+            Ok(_) => Err(Mode2Error::Input(format!(
+                "refusing to overwrite {}",
+                path.display()
+            ))),
+        }
     }
 
     /// The attributes of the [`HDF_GROUP`] group. `RegulatoryParityQualified` is an unsigned
@@ -325,11 +388,14 @@ mod tests {
 
     #[test]
     fn an_opt_in_names_the_physics() {
-        for mode in [PhysicsMode::SweHllTsg, PhysicsMode::SweSx] {
+        for mode in PhysicsMode::ALL {
             let t =
                 UnqualifiedMode2Token::from_allowed_features(mode, [mode.feature_key()]).unwrap();
             assert_eq!(t.mode(), mode);
-            assert!(UnqualifiedMode2Token::from_allowed_features(mode, [FEATURE_KEY]).is_ok());
+            assert_eq!(
+                UnqualifiedMode2Token::from_allowed_features(mode, [FEATURE_KEY]).is_ok(),
+                mode != PhysicsMode::Ras2025Explicit
+            );
             assert_eq!(PhysicsMode::parse(mode.cli_name()), Some(mode));
         }
         assert_eq!(PhysicsMode::parse("hecras-702"), None);
@@ -342,10 +408,6 @@ mod tests {
         let p = Mode2Provenance::new(&token, "cpu");
         assert!(!p.regulatory_parity_qualified());
         assert_eq!(p.native_702_parity_tier(), "NON_PARITY_CONSERVATIVE_SWE");
-        assert_eq!(
-            p.formal_proof_packs(),
-            "floodproofs:PR#58,PR#59,PR#60;rattle:fdonor,fjury,fsecant,fhll,fktab,fcharge"
-        );
         let r = p.receipt();
         assert_eq!(r["regulatory_parity_eligible"], false);
         assert_eq!(r["RegulatoryParityQualified"], false);
@@ -366,6 +428,43 @@ mod tests {
             Values::Bytes(b) => assert_eq!(b, &[0u8]),
             _ => panic!("a byte"),
         }
+    }
+
+    #[test]
+    fn a_result_names_only_the_proofs_its_engine_uses() {
+        let hll = "floodproofs:PR#58,PR#60;rattle:fdonor,fsecant,fhll,fktab";
+        let sx = "floodproofs:PR#58,PR#59;rattle:fdonor,fktab,fcharge";
+        let lts = "floodproofs:PR#58;rattle:fdonor,fktab";
+        for (mode, engine, packs) in [
+            (PhysicsMode::SweHllTsg, "cpu", hll),
+            (PhysicsMode::SweHllTsg, "cuda", hll),
+            (PhysicsMode::SweSx, "cpu", sx),
+            (PhysicsMode::SweSx, "cuda", sx),
+            (PhysicsMode::SweSx, "cpu-lts", lts),
+            (PhysicsMode::SweSx, "cuda-lts", lts),
+            (PhysicsMode::SweSx, "cuda-lts-host-reference", lts),
+            (PhysicsMode::Ras2025Explicit, "cpu", "none"),
+        ] {
+            let token = UnqualifiedMode2Token::i_accept_results_that_are_not_regulatory(mode);
+            let p = Mode2Provenance::new(&token, engine);
+            assert_eq!(p.formal_proof_packs(), packs, "{mode:?} {engine}");
+            assert_eq!(p.receipt()["FormalProofPacks"], packs);
+            // `jury::stable` has no caller but its unit test. Name it here when an engine calls it.
+            assert!(!packs.contains("fjury"));
+        }
+    }
+
+    #[test]
+    fn the_hecras_2025_scheme_claims_no_proof_and_no_parity() {
+        let mode = PhysicsMode::Ras2025Explicit;
+        let refused =
+            UnqualifiedMode2Token::from_allowed_features(mode, [FEATURE_KEY]).unwrap_err();
+        assert!(!refused.to_string().contains(FEATURE_KEY), "{refused}");
+        let token = UnqualifiedMode2Token::i_accept_results_that_are_not_regulatory(mode);
+        let r = Mode2Provenance::new(&token, "cpu").receipt();
+        assert_eq!(r["physics_mode"], "ras2025-explicit");
+        assert_eq!(r["FormalProofPacks"], "none");
+        assert_eq!(r["RegulatoryParityQualified"], false);
     }
 
     #[test]

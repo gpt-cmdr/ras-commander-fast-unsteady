@@ -1,15 +1,23 @@
 //! Single-precision sparse LU with double-precision residuals and two correction solves.
+//!
+//! Calls `faer::sparse::linalg::lu::simplicial` directly (avoiding `lu::supernodal`) so zero FMA
+//! (`pulp::x86::V3`) instructions are emitted into the binary.
 
 use crate::{CsrPattern, SolverError};
 use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::sparse::linalg::lu::{NumericLu, SymbolicLu, factorize_symbolic_lu};
+use faer::perm::PermRef;
+use faer::sparse::linalg::colamd;
+use faer::sparse::linalg::lu::simplicial::{self, SimplicialLu};
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
 use faer::{Conj, MatMut, Par};
 
 pub struct FaerFd32 {
     pattern: CsrPattern,
-    symbolic: SymbolicLu<usize>,
-    numeric: NumericLu<usize, f32>,
+    col_perm_fwd: Vec<usize>,
+    col_perm_inv: Vec<usize>,
+    row_perm_fwd: Vec<usize>,
+    row_perm_inv: Vec<usize>,
+    lu: SimplicialLu<usize, f32>,
     buffer: MemBuffer,
     correction: Vec<f32>,
     refined: Vec<f64>,
@@ -18,16 +26,29 @@ pub struct FaerFd32 {
 impl FaerFd32 {
     pub fn fd32(pattern: CsrPattern, _cores: i64) -> Result<Self, SolverError> {
         pattern.validate()?;
-        let symbolic = factorize_symbolic_lu(transposed(&pattern), Default::default())
-            .map_err(|e| SolverError::Backend(format!("faer analysis: {e:?}")))?;
-        let scratch = symbolic
-            .factorize_numeric_lu_scratch::<f32>(Par::Seq, Default::default())
-            .or(symbolic.solve_transpose_in_place_scratch::<f32>(1, Par::Seq));
         let n = pattern.n;
+        let sym = transposed(&pattern);
+        let mut col_perm_fwd = vec![0usize; n];
+        let mut col_perm_inv = vec![0usize; n];
+        let mut ord_buf = MemBuffer::new(colamd::order_scratch::<usize>(n, n, pattern.nnz()));
+        colamd::order(
+            &mut col_perm_fwd,
+            &mut col_perm_inv,
+            sym,
+            Default::default(),
+            MemStack::new(&mut ord_buf),
+        )
+        .map_err(|e| SolverError::Backend(format!("faer analysis: {e:?}")))?;
+        let scratch = simplicial::factorize_simplicial_numeric_lu_scratch::<usize, f32>(n, n).or(
+            simplicial::solve_transpose_in_place_scratch::<usize, f32>(n, 1, Par::Seq),
+        );
         Ok(Self {
             pattern,
-            symbolic,
-            numeric: NumericLu::new(),
+            col_perm_fwd,
+            col_perm_inv,
+            row_perm_fwd: vec![0usize; n],
+            row_perm_inv: vec![0usize; n],
+            lu: SimplicialLu::new(),
             buffer: MemBuffer::new(scratch),
             correction: vec![0.0; n],
             refined: vec![0.0; n],
@@ -45,18 +66,21 @@ impl FaerFd32 {
             return Err(SolverError::DimensionMismatch("faer FD system".into()));
         }
         let matrix = SparseColMatRef::new(transposed(&self.pattern), values);
-        let lu = self
-            .symbolic
-            .factorize_numeric_lu(
-                &mut self.numeric,
-                matrix,
-                Par::Seq,
-                MemStack::new(&mut self.buffer),
-                Default::default(),
-            )
-            .map_err(|e| SolverError::Backend(format!("faer factorization: {e:?}")))?;
+        let col_perm = PermRef::new_checked(&self.col_perm_fwd, &self.col_perm_inv, n);
+        simplicial::factorize_simplicial_numeric_lu(
+            &mut self.row_perm_fwd,
+            &mut self.row_perm_inv,
+            &mut self.lu,
+            matrix,
+            col_perm,
+            MemStack::new(&mut self.buffer),
+        )
+        .map_err(|e| SolverError::Backend(format!("faer factorization: {e:?}")))?;
+        let row_perm = PermRef::new_checked(&self.row_perm_fwd, &self.row_perm_inv, n);
         let mut solve = |v: &mut [f32]| {
-            lu.solve_transpose_in_place_with_conj(
+            self.lu.solve_transpose_in_place_with_conj(
+                row_perm,
+                col_perm,
                 Conj::No,
                 MatMut::from_column_major_slice_mut(v, n, 1),
                 Par::Seq,

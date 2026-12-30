@@ -368,7 +368,7 @@ impl LateralSeries {
                     row[9] = top;
                     (pipe.flow, pipe.area)
                 } else {
-                    [row[4], row[5]] = [opening.side_slope; 2];
+                    [row[4], row[5]] = [opening.left_slope, opening.right_slope];
                     (breach_flow, breach_area)
                 };
                 let velocity = if area > 0.0 { flow / area } else { 0.0 };

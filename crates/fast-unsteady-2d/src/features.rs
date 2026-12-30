@@ -8,7 +8,7 @@ use crate::storm::Storm;
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_bundle::hdf::Value;
 use fast_unsteady_linalg::CsrPattern;
-use fast_unsteady_results::time::parse_interval;
+use fast_unsteady_results::time::{StepInterval, parse_interval};
 
 /// The distribution of the cell plan areas, ft².
 #[derive(Debug, Clone)]
@@ -64,7 +64,7 @@ pub struct AreaFeatures {
 pub struct PlanFeatures {
     pub areas: Vec<AreaFeatures>,
     pub window_seconds: i64,
-    pub base_step_seconds: i64,
+    pub base_step_seconds: f64,
     /// Courant-controlled stepping: the step count is then an estimate at the base step.
     pub courant_stepping: bool,
     /// The shortest step the plan's Courant control may take; the base step without one.
@@ -127,14 +127,15 @@ impl PlanFeatures {
         let (start, end) = crate::hydro::window(bundle)?;
         let window_seconds = end - start;
         let plan = &bundle.summary.plan;
-        let base_step_seconds = parse_interval(&plan.computation_interval)?;
+        let base_step = StepInterval::parse(&plan.computation_interval)?;
+        let base_step_seconds = base_step.seconds();
         let output_seconds = parse_interval(&plan.output_interval)?;
-        if window_seconds <= 0 || base_step_seconds <= 0 || output_seconds <= 0 {
+        if window_seconds <= 0 || base_step.ticks() <= 0 || output_seconds <= 0 {
             return Err("the plan has no positive window, computation and output interval".into());
         }
         let warm_step_seconds = match parameters.get("1D-2D Warmup Time Step (hours)") {
             Some(Value::Float(hours)) if *hours > 0.0 => hours * 3600.0,
-            _ => base_step_seconds as f64,
+            _ => base_step_seconds,
         };
         let warm_hours = match parameters.get("2D Initial Conditions Ramp Up Time (hrs)") {
             Some(Value::Floats(hours)) => hours.iter().copied().fold(0.0, f64::max),
@@ -149,12 +150,14 @@ impl PlanFeatures {
             window_seconds,
             base_step_seconds,
             courant_stepping: courant.is_some(),
-            shortest_step_seconds: base_step_seconds as f64 / f64::from(1_u32 << halvings),
-            steps_at_base: (window_seconds as u64).div_ceil(base_step_seconds as u64),
+            shortest_step_seconds: base_step_seconds / f64::from(1_u32 << halvings),
+            steps_at_base: (base_step.ticks_in(window_seconds) as u64)
+                .div_ceil(base_step.ticks() as u64),
             warmup_steps: crate::model::area_warmup_steps(warm_seconds, warm_step_seconds) as u64
-                + connection_warmup_steps(
+                + combined_warmup_steps(
                     &structure_types(bundle)?,
-                    parameters.get("1D-2D Number of Warmup Steps"),
+                    bundle.summary.cross_sections > 0 || !computed_start(bundle)?,
+                    crate::model::combined_warmup_count(bundle)?,
                 ),
             output_rows: (window_seconds / output_seconds) as u64 + 1,
         })
@@ -178,12 +181,20 @@ fn structure_types(bundle: &Bundle) -> Result<Vec<String>, String> {
     Ok(rows.into_iter().flatten().collect())
 }
 
+fn computed_start(bundle: &Bundle) -> Result<bool, String> {
+    let conditions = bundle
+        .h5
+        .attrs("Event Conditions/Unsteady/Initial Conditions")?;
+    Ok(conditions.get("Startup Mode").and_then(Value::as_text) == Some("Computed"))
+}
+
 /// The steps of the plan's combined warm-up, which a solve takes for connections in or between
-/// its areas.
-fn connection_warmup_steps(structures: &[String], stored: Option<&Value>) -> u64 {
+/// its areas, and without one unless the plan has a reach or another start (`skipped`).
+fn combined_warmup_steps(structures: &[String], skipped: bool, count: Option<usize>) -> u64 {
     let connected = structures.iter().any(|kind| kind == "Connection");
-    let stored = stored.filter(|_| connected).and_then(Value::as_i64);
-    stored.map_or(0, |steps| u64::try_from(steps).unwrap_or(0))
+    count
+        .filter(|_| connected || !skipped)
+        .map_or(0, |steps| steps as u64)
 }
 
 /// The upper triangle by rows of the pressure matrix of `mesh` in native cell order, the diagonal
@@ -226,14 +237,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connections_take_the_combined_warmup() {
+    fn connections_and_plain_areas_take_the_combined_warmup() {
         let kinds = |kinds: &[&str]| kinds.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
-        let stored = Value::Int(100);
-        let steps = |k: &[&str], v| connection_warmup_steps(&kinds(k), v);
-        assert_eq!(steps(&["Lateral", "Connection"], Some(&stored)), 100);
-        assert_eq!(steps(&["Lateral"], Some(&stored)), 0);
-        assert_eq!(steps(&["Connection"], None), 0);
-        assert_eq!(steps(&["Connection"], Some(&Value::Int(-1))), 0);
+        let steps = |k: &[&str], skipped, count| combined_warmup_steps(&kinds(k), skipped, count);
+        assert_eq!(steps(&["Lateral", "Connection"], true, Some(100)), 100);
+        assert_eq!(steps(&["Lateral"], true, Some(100)), 0);
+        assert_eq!(steps(&[], false, Some(100)), 100);
+        assert_eq!(steps(&["Connection"], false, None), 0);
     }
 
     #[test]

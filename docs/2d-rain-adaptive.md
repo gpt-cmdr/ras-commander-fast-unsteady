@@ -55,7 +55,7 @@ output does not change.
 "qualified_form": {
   "switch": "route::admitted::RAIN_COURANT",
   "rule_set": "HEC-RAS 7.0",
-  "form": "qualified only on HEC-RAS 7.0 and 6.6 2D-only diffusion-wave plans with one 2D area, no structures other than qualified gated same-mesh connections, and no storage areas",
+  "form": "qualified only on HEC-RAS 7.0 and 6.6 2D-only diffusion-wave plans with one 2D area, no structures other than qualified same-mesh connections, and no storage areas",
   "evidence": "Chippewa_2D p02, L2 against HEC-RAS 7.0.2 (docs/2d-rain-adaptive.md)"
 }
 ```
@@ -222,7 +222,7 @@ See [the comparison results](rain-tail-parity.md).
 | a2 | Courant-controlled stepping | `plan.2d_adaptive_time_step` | 122/123 without rain (summary Courant envelope open); WSE bitwise on every variant; admitted by default in the qualified form | L2 on Chippewa with the step clock bitwise, with and without rain; admitted by default in the qualified form |
 | a3 | Reference-line output | `geometry.2d_reference_output` | not started | — |
 | b | Rainfall with infiltration (curve number, then deficit and constant) | `geometry.2d_infiltration` | curve number: L2 on Chippewa (WSE, infiltration bitwise; excess within 2e-17 in), [2d-infiltration.md](2d-infiltration.md); curve number under Courant stepping (run shorter than the reset time, no percent impervious): L2 on Chippewa (WSE, flow and loss series bitwise), admitted by default; percent impervious beside curve number: L2 on two Chippewa derivations (excess within 1e-17 in); deficit and constant: engine rules in place, refused until native references | — |
-| c | Connection inside one 2D area | gated same-mesh connections by default (`SAME_MESH_GATED_*` cells); weir-only ones with `geometry.same_mesh_experimental` (two-mesh and storage-area connections: `route.model_rejected`) | stock BaldEagle p06 and its derivations with rain, loss layers or Courant stepping taken out are L2; derived p03 with Courant stepping after its 20 h initial ramp fails on 6 cycling cells and needs the opt-in, [same-mesh-connections.md](same-mesh-connections.md#courant-stepping) | — |
+| c | Connection inside one 2D area | gated same-mesh connections by default (`SAME_MESH_GATED_*` cells); those without gates run by default with gridded rain alone on a fixed step ([rain](same-mesh-connections.md#rain-with-connections-without-gates)), and need `geometry.same_mesh_experimental` with a loss layer or Courant steps (two-mesh and storage-area connections: `route.model_rejected`) | stock BaldEagle p06 and its derivations with rain, loss layers or Courant stepping taken out are L2; derived p03 with Courant stepping after its 20 h initial ramp fails on 6 cycling cells and needs the opt-in, [same-mesh-connections.md](same-mesh-connections.md#courant-stepping) | — |
 | d | Multi-threaded 2D on Linux | — | diffusion wave: graded on two threads against the Linux solver of HEC-RAS; BaldEagle p18 and p06 and Chippewa_2D (fixed and Courant) give the same bytes at 1, 2 and 4 threads, [linux-qualification.md](linux-qualification.md#thread-count). SWE-ELM: not started | — |
 
 ## Public references
@@ -339,6 +339,23 @@ output instants need not. BaldEagle p06 (20 s, 10 min mapping, one doubling: S =
 **Step changes.** A step whose `2D Max Courant` exceeds the maximum is accepted and the next step
 is halved (75 -> 37.5 -> 18.75 s at Courant 3.33 and 1.66 against 1.5); halvings and doublings
 count from the starting step.
+
+**Still steps.** A step in which nothing moves (Courant number 0) is not a low step. It restarts the
+count to double, so HEC-RAS holds its starting step while a dry mesh is still. Replaying the ladder on
+the Courant numbers HEC-RAS 7.0.2 stored, for a derived Chippewa_2D p02 with a dry mesh and no inflow
+for 10 minutes (20 s base step, one core), predicts every step it took:
+
+| Equation set | Steps | Still steps | Wrong steps, still steps restart the count | Wrong steps, still steps count as low |
+|---|---:|---:|---:|---:|
+| Diffusion wave | 127 | 32 | 0 | 13 |
+| SWE-ELM | 143 | 32 | 0 | 13 |
+
+HEC-RAS 6.6 does the same on diffusion wave: eBFE MIDG02 starts dry, doubles its 37.5 s step after
+375 s and not after 225 s, and the rule predicts all 984 steps. The other rule that fits MIDG02 (a
+count that completes off the doubled grid starts again) fails on a derived BaldEagle p06 with a count
+of 3. No SWE-ELM result of 6.6 with still steps was compared; the engine applies the rule there too.
+Through 0.6.0 it counted still steps as low under the 7.0 rule set, and on SWE-ELM under both, and
+doubled too early on such plans.
 
 **No step is repeated.** Our assumption: a Courant-controlled step is never redone. The Courant
 number observed on a step changes only the size of the *next* step, and the step itself stays
@@ -534,7 +551,7 @@ yet. Set a variable to `1` to turn its rule on. Only the diffusion-wave 2D engin
 | `FAST_UNSTEADY_2D_RAIN_AFTER_BOUNDARY_TERMS` | A cell's rain joins its volume balance after every boundary term instead of before them. |
 | `FAST_UNSTEADY_2D_COURANT_FACE_VELOCITY` | For the Courant number only: a closed perimeter face carries a velocity while its cell drains below the face invert, a normal-depth face uses its normal-depth flow, and a flow-line face uses the binary32 velocity. |
 | `FAST_UNSTEADY_2D_COURANT_STEP_FROM_HOURS` | A Courant step in seconds is its step in hours times 3600. |
-| `FAST_UNSTEADY_2D_COURANT_LADDER_EDGES` | A Courant number equal to the minimum counts as low; a step in which nothing moves does not (under the HEC-RAS 6.6 rule set it never does, with or without the switch: [rulesets.md](rulesets.md#rule-differences)); a count to double of 101 or more reads as 0, and 0 doubles at once; the last step also takes a remainder of up to a quarter of itself. |
+| `FAST_UNSTEADY_2D_COURANT_LADDER_EDGES` | A Courant number equal to the minimum counts as low; a step in which nothing moves never does, with or without the switch ([Still steps](#courant-stepping-rules-chippewa-sweep-27-native-runs)); a count to double of 101 or more reads as 0, and 0 doubles at once; the last step also takes a remainder of up to a quarter of itself. |
 | `FAST_UNSTEADY_2D_RAIN_SUM_ORDER` | The rain volume is added cell by cell, and each rain interpolation sum runs over two lanes. |
 
 A result made with a switch on is for qualification only.

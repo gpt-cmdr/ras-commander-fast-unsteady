@@ -82,6 +82,12 @@ pub fn parse_interval(s: &str) -> Result<i64, String> {
     let split = s
         .find(|c: char| !c.is_ascii_digit())
         .ok_or_else(|| format!("no unit in interval {s:?}"))?;
+    if s[split..].starts_with('.') {
+        return Err(format!(
+            "interval {s:?} is not a whole number of seconds; only the computation interval of a \
+             fixed-step 2D-only plan may be a fraction of a second"
+        ));
+    }
     let n: i64 = s[..split]
         .parse()
         .map_err(|_| format!("no count in interval {s:?}"))?;
@@ -97,6 +103,111 @@ pub fn parse_interval(s: &str) -> Result<i64, String> {
         return Err(format!("non-positive interval {s:?}"));
     }
     Ok(n * unit)
+}
+
+/// A computation interval on an exact integer clock, in ticks. A whole number of seconds counts
+/// one tick a second; a fraction (`0.2SEC`, `0.5SEC`) counts milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepInterval {
+    ticks: i64,
+    per_second: i64,
+}
+
+impl From<i64> for StepInterval {
+    fn from(seconds: i64) -> Self {
+        Self {
+            ticks: seconds,
+            per_second: 1,
+        }
+    }
+}
+
+impl std::fmt::Display for StepInterval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.seconds())
+    }
+}
+
+impl StepInterval {
+    /// Read a computation interval: [`parse_interval`]'s forms, and seconds with up to three
+    /// decimals.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let s = text.trim().to_ascii_uppercase();
+        let count = s.strip_suffix("SEC").or_else(|| s.strip_suffix("SECOND"));
+        let Some((whole, fraction)) = count.and_then(|count| count.trim_end().split_once('.'))
+        else {
+            return parse_interval(&s).map(Self::from);
+        };
+        let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+        if !digits(whole) || !digits(fraction) || !(1..=3).contains(&fraction.len()) {
+            return Err(format!("unsupported fractional interval {s:?}"));
+        }
+        let whole: i64 = if whole.is_empty() {
+            0
+        } else {
+            whole
+                .parse()
+                .map_err(|_| format!("no count in interval {s:?}"))?
+        };
+        let milliseconds: i64 = format!("{fraction:0<3}").parse().expect("three digits");
+        let ticks = whole
+            .checked_mul(1000)
+            .and_then(|ms| ms.checked_add(milliseconds))
+            .ok_or_else(|| format!("interval {s:?} is too long"))?;
+        match ticks {
+            0 => Err(format!("non-positive interval {s:?}")),
+            _ if ticks % 1000 == 0 => Ok(Self::from(ticks / 1000)),
+            _ => Ok(Self {
+                ticks,
+                per_second: 1000,
+            }),
+        }
+    }
+
+    /// The step in ticks.
+    pub fn ticks(self) -> i64 {
+        self.ticks
+    }
+
+    /// A whole number of seconds in ticks.
+    pub fn ticks_in(self, seconds: i64) -> i64 {
+        seconds * self.per_second
+    }
+
+    /// The seconds of a number of ticks.
+    pub fn at(self, ticks: i64) -> f64 {
+        ticks as f64 / self.per_second as f64
+    }
+
+    /// The step in seconds.
+    pub fn seconds(self) -> f64 {
+        self.at(self.ticks)
+    }
+
+    /// The step where it is a whole number of seconds.
+    pub fn whole_seconds(self) -> Option<i64> {
+        (self.per_second == 1).then_some(self.ticks)
+    }
+
+    /// Whether `seconds` is a whole number of steps.
+    pub fn divides(self, seconds: i64) -> bool {
+        self.ticks > 0 && self.ticks_in(seconds) % self.ticks == 0
+    }
+
+    /// The whole steps in `seconds`.
+    pub fn steps_in(self, seconds: i64) -> i64 {
+        self.ticks_in(seconds) / self.ticks
+    }
+
+    /// The instant at or before `ticks` after `start`.
+    pub fn instant(self, start: Instant, ticks: i64) -> Instant {
+        start + ticks.div_euclid(self.per_second)
+    }
+
+    /// The `Time Date Stamp (ms)` of `ticks` after `start`.
+    pub fn stamp_ms(self, start: Instant, ticks: i64) -> String {
+        stamp_ms_at(start, ticks * (1000 / self.per_second))
+    }
 }
 
 /// `03SEP1998 01:00:00` (results `Time Date Stamp`).
@@ -161,8 +272,8 @@ pub fn axis_within(start: Instant, end: Instant, step: i64) -> Result<Vec<Instan
 }
 
 /// Native fixed-step clock. Accumulate hours before converting each sample to days.
-pub(crate) fn fixed_step_days(rows: usize, step: i64, initial: f64) -> Vec<f64> {
-    let step_hours = step as f64 / 3600.0;
+pub(crate) fn fixed_step_days(rows: usize, step_seconds: f64, initial: f64) -> Vec<f64> {
+    let step_hours = step_seconds / 3600.0;
     let mut hours = initial;
     (0..rows)
         .map(|row| {
@@ -245,6 +356,46 @@ mod tests {
         assert_eq!(parse_interval("5MIN").unwrap(), 300);
         assert_eq!(parse_interval("1HOUR").unwrap(), 3600);
         assert!(parse_interval("1MON").is_err());
+        assert!(parse_interval("0.2SEC").unwrap_err().contains("fraction"));
+    }
+
+    #[test]
+    fn step_intervals_keep_an_exact_clock() {
+        let whole = StepInterval::parse("30SEC").unwrap();
+        assert_eq!(whole, 30.into());
+        assert_eq!((whole.seconds(), whole.whole_seconds()), (30.0, Some(30)));
+        assert_eq!(StepInterval::parse("2MIN"), Ok(120.into()));
+        assert_eq!(StepInterval::parse("2.0SEC"), Ok(2.into()));
+        let s = parse_datetime("03Sep1998 00:00:00").unwrap();
+        assert_eq!(whole.stamp_ms(s, 60), stamp_ms(s + 60));
+        for (text, seconds, steps) in [
+            ("0.5SEC", 0.5, 120),
+            (" 0.2sec ", 0.2, 300),
+            (".1 SEC", 0.1, 600),
+            ("1.5SECOND", 1.5, 40),
+        ] {
+            let step = StepInterval::parse(text).unwrap();
+            assert_eq!((step.seconds(), step.whole_seconds()), (seconds, None));
+            assert!(step.divides(60));
+            assert_eq!(step.steps_in(60), steps);
+            // No rounding builds up: the last step ends on the minute.
+            assert_eq!(step.at(step.ticks() * steps), 60.0);
+        }
+        let step = StepInterval::parse("0.2SEC").unwrap();
+        assert_eq!(step.stamp_ms(s, step.ticks()), "03SEP1998 00:00:00:200");
+        assert_eq!(step.instant(s, 7 * step.ticks()), s + 1);
+        assert!(!StepInterval::parse("0.7SEC").unwrap().divides(60));
+        for bad in [
+            "0.0SEC",
+            "0.2MIN",
+            "0.0001SEC",
+            "0.SEC",
+            "-0.2SEC",
+            "0.2",
+            "1.2.3SEC",
+        ] {
+            assert!(StepInterval::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

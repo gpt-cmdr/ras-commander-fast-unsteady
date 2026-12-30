@@ -21,4 +21,5 @@ name = "fast_unsteady_swe_mode2"
 fast-unsteady-bundle.workspace = true
 fast-unsteady-h5.workspace = true
 fast-unsteady-results.workspace = true
+rayon = "1.12"
 serde_json.workspace = true

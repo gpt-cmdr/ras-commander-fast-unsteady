@@ -21,7 +21,9 @@
 #endif
 #include "agmg_plugin.h"
 #include "agmg_internal.h"
+#include "selective_refresh.h"
 #include "env_settings.h"
+#include "krylov_check.h"
 #include "rebuild_backoff.h"
 #include "cert_enclosure.h"
 
@@ -1444,7 +1446,7 @@ __global__ void cert_enclosure_kernel(int n,
 }
 
 // Ping-pong FCG(1) orthogonalization: d_cur = w - (wq / gamma_prev) * d_prev
-__global__ void fcg1_ortho_kernel(int n, const double* __restrict__ w,
+[[maybe_unused]] __global__ void fcg1_ortho_kernel(int n, const double* __restrict__ w,
                                   const double* __restrict__ d_prev,
                                   const double* __restrict__ wq_ptr,
                                   const double* __restrict__ gamma_prev_ptr,
@@ -1458,7 +1460,7 @@ __global__ void fcg1_ortho_kernel(int n, const double* __restrict__ w,
 }
 
 // PCG direction update: p = w + (rz_new / rz_old) * p
-__global__ void pcg_p_update_kernel(int n, const double* __restrict__ w,
+[[maybe_unused]] __global__ void pcg_p_update_kernel(int n, const double* __restrict__ w,
                                     const double* __restrict__ rz_new_ptr,
                                     double rz_old,
                                     double* __restrict__ p) {
@@ -1895,6 +1897,37 @@ __global__ void smooth_pre_cheb2_q16_packed_kernel(int n, float w_sum, float w_p
     x_out[i] = w_sum * bi - w_prod * ab;
 }
 
+// Exact sign of q * d - x without fused multiply-add, for an integer q in [0, 2^17 + 1],
+// d > 1e-300 (finite), and x = p * m > 0.
+// Rescaling d and x by an exact power of two places d in [2^-900, 2^900] so Veltkamp's split
+// d = d_hi + d_lo (26 + 27 bits) neither overflows nor underflows. Since q uses at most 18 bits,
+// p1 = q * d_hi (<= 44 bits) and p2 = q * d_lo (<= 45 bits) are both exact in binary64. TwoSum
+// gives s + e = q * d exact with |e| <= 0.5 ulp(s). When s is within [0.5 x, 2 x], Sterbenz's
+// lemma makes s - x exact and (s - x) + e has the exact sign of q * d - x; outside that range
+// s - x already determines the sign.
+__host__ __device__ __forceinline__ int rtz_qd_minus_x_sign(double q, double d, double x) {
+    if (q == 0.0) return x > 0.0 ? -1 : 0;
+    if (d > 0x1p900) {
+        d *= 0x1p-200;
+        x *= 0x1p-200;
+    } else if (d < 0x1p-900) {
+        d *= 0x1p200;
+        x *= 0x1p200;
+    }
+    const double c = (0x1p27 + 1.0) * d;
+    const double d_hi = c - (c - d);
+    const double d_lo = d - d_hi;
+    const double p1 = q * d_hi;
+    const double p2 = q * d_lo;
+    const double s = p1 + p2;
+    const double v = s - p1;
+    const double e = (p1 - (s - v)) + (p2 - v);
+    if (s > 2.0 * x) return 1;
+    if (s < 0.5 * x) return -1;
+    const double r = (s - x) + e;
+    return (r > 0.0) ? 1 : ((r < 0.0) ? -1 : 0);
+}
+
 // Exact floor(p m / d) clamped to [0, cap], for m > 0, d > 1e-300 (finite or +inf), p = 2^k
 // with 8 <= k <= 40 and cap < p, cap + 2 <= 2^17, from r = RN(1 / d): one division per row
 // instead of one directed-rounding division (`__ddiv_rd`) per entry.
@@ -1904,10 +1937,8 @@ __global__ void smooth_pre_cheb2_q16_packed_kernel(int n, float w_sum, float w_p
 //    even when subnormal, since d <= DBL_MAX). A guess q = floor(t) > cap + 1 means t* > cap + 1.
 //    Otherwise t < 2^17, so |t - t*| < 2^-32, and when the fraction t - q (exact: Sterbenz)
 //    lies in [2^-30, 1 - 2^-30], t* lies in the same unit interval and floor(t*) = q.
-//  - Slow path (a quotient within 2^-30 of an integer): q moves until q d <= x < (q + 1) d. Each
-//    test takes the exact sign of q d - x from one fused multiply-add: the FMA rounds the exact
-//    value once, rounding never changes the sign of a nonzero value, and the difference is a
-//    multiple of 2^-1066 (d >= 1e-300, x = 2^k m with k >= 8), so it never rounds to zero.
+//  - Slow path (a quotient within 2^-30 of an integer): q moves until q d <= x < (q + 1) d using
+//    the exact, 0-FMA Dekker/Veltkamp sign test `rtz_qd_minus_x_sign`.
 // Every path returns the exact clamped floor, so the host and the device store bit-identical
 // magnitudes whichever path each takes.
 __host__ __device__ __forceinline__ double rtz_floor_div(double m, double d, double p, double r,
@@ -1923,8 +1954,8 @@ __host__ __device__ __forceinline__ double rtz_floor_div(double m, double d, dou
     double q = floor(t);
     if (q > cap + 1.0) return cap;
     if (fabs((t - q) - 0.5) <= 0.5 - 0x1p-30) return (q < cap) ? q : cap;
-    while (q > 0.0 && fma(q, d, -x) > 0.0) q -= 1.0;
-    while (q < cap && fma(q + 1.0, d, -x) <= 0.0) q += 1.0;
+    while (q > 0.0 && rtz_qd_minus_x_sign(q, d, x) > 0) q -= 1.0;
+    while (q < cap && rtz_qd_minus_x_sign(q + 1.0, d, x) <= 0) q += 1.0;
     return (q < cap) ? q : cap;
 }
 
@@ -1938,7 +1969,7 @@ __host__ __device__ __forceinline__ double q16_mag_rtz(double m, double d, doubl
 }
 
 // One-entry host form (upload, tests): the reciprocal is the round-to-nearest 1 / d.
-static inline double q16_mag_exact_host(double m, double d) {
+[[maybe_unused]] static inline double q16_mag_exact_host(double m, double d) {
     return q16_mag_rtz(m, d, 1.0 / d);
 }
 
@@ -3327,6 +3358,7 @@ struct FuGpuAgmgHandle {
     int32_t base_iters = 0;
     int32_t last_iters = 0;
     int32_t last_full_iters = 0;
+    KrylovCheck next_check;
     bool has_base_iters = false;
     bool has_full_base_iters = false;
     bool force_rebuild_next = false;
@@ -3497,6 +3529,11 @@ struct FuGpuAgmgHandle {
     double* d_partials = nullptr; // max(3, hist_pairs + deflate_k) * ceil(n0 / 256) partials
     double* d_new_diag = nullptr;
     double* d_upper_val = nullptr;
+    // In a selective DW session d_upper_val is the immutable upper triangle
+    // at the last complete coarse update. It never aliases the live fine rows.
+    bool selective = false, reused_coarse = false;
+    int coarse_iters = 0;
+    fu_agmg_internal::RefreshCounts refresh_counts{};
     static constexpr size_t BAD_DIAG_SLOTS = 4;
     int32_t* d_bad_diag = nullptr;
     double* h_scalars_pinned = nullptr;
@@ -3879,6 +3916,7 @@ struct FuGpuAgmgHandle {
         base_iters = 0;
         last_iters = 0;
         last_full_iters = 0;
+        next_check = {};
         vram_used_bytes = 0;
     }
 
@@ -4021,7 +4059,7 @@ struct FuGpuAgmgHandle {
             if (deflate_k > 0) {
                 bytes += static_cast<uint64_t>(MAX_DEFLATE_K * (2 * MAX_DEFLATE_K + 3)) * 8;
             }
-            if (!(vram_active && external_stream)) bytes += u_nnz * 8;
+            if (selective || !(vram_active && external_stream)) bytes += u_nnz * 8;
         }
         {
             uint64_t p_slots = static_cast<uint64_t>(std::max(3, alloc_hist_pairs() + deflate_k));
@@ -4805,7 +4843,7 @@ struct FuGpuAgmgHandle {
         } else {
             CUDA_TRY(&last_error, buffers.take(&d_new_diag, n0));
         }
-        if (!(vram_active && external_stream)) {
+        if (selective || !(vram_active && external_stream)) {
             CUDA_TRY(&last_error, buffers.take(&d_upper_val, static_cast<size_t>(upper_nnz)));
         }
         // [0] = bad coarse diag, [1] = newly wet unaggregated L0 rows, [2] = non-M-matrix Q16 flag,
@@ -4980,10 +5018,10 @@ struct FuGpuAgmgHandle {
     // the current FP64 level values. Every value-changing path (upload, diagonal
     // refresh, Galerkin refresh) funnels through `factor_coarsest`, which calls
     // this first.
-    int32_t refresh_q16_and_tiles(int32_t* d_non_m_flag = nullptr) {
+    int32_t refresh_q16_and_tiles(int32_t* d_non_m_flag = nullptr, bool fine_only = false) {
         if (!use_q16() && !vram_active) return FU_GPU_AGMG_OK;
         int blk = 256;
-        for (int l = 0; l < num_levels; ++l) {
+        for (int l = 0; l < (fine_only ? 1 : num_levels); ++l) {
             if (!level_uses_f32(l)) continue;
             DevLevel& dl = levels[l];
             int grd = (dl.n + blk - 1) / blk;
@@ -5065,7 +5103,7 @@ struct FuGpuAgmgHandle {
     // `count_new` adds up in `d_bad_diag[3]` the level-0 off-diagonals that are nonzero now and
     // were exactly zero at the last build.
     // Levels 1 to `built` hold their FP64 values already and keep them.
-    int32_t launch_level_values(const double* d_upper_src, bool count_new, int built = 0) {
+    int32_t launch_level_values(const double* d_upper_src, bool count_new, int built = 0, bool fine_only = false) {
         int n0 = levels[0].n;
         int blk = 256;
         refresh_lvl0_from_upper_kernel<<<(n0 + blk - 1) / blk, blk, 0, stream>>>(
@@ -5074,6 +5112,7 @@ struct FuGpuAgmgHandle {
             levels[0].d_l1_inv_d, levels[0].d_val_norm_f32, &d_bad_diag[1],
             count_new ? d_built_zero_bits : nullptr, count_new ? &d_bad_diag[3] : nullptr);
         CUDA_TRY(&last_error, cudaPeekAtLastError());
+        if (fine_only) return refresh_q16_and_tiles(&d_bad_diag[2], true);
         for (int l = 0; l + 1 < num_levels; ++l) {
             const DevLevel& fine = levels[l];
             DevLevel& coarse = levels[l + 1];
@@ -5100,18 +5139,43 @@ struct FuGpuAgmgHandle {
         return FU_GPU_AGMG_OK;
     }
 
+    int32_t remember_coarse(const double* upper) {
+        reused_coarse = false;
+        ++refresh_counts.full;
+        if (selective) {
+            coarse_iters = 0;
+            CUDA_TRY(&last_error, cudaMemcpyAsync(d_upper_val, upper, size_t(upper_nnz) * sizeof(double),
+                                                  cudaMemcpyDeviceToDevice, stream));
+        }
+        return FU_GPU_AGMG_OK;
+    }
+
     // `newly_nonzero_out`: level-0 off-diagonals nonzero now that were exactly zero at the
     // last build (the refresh is complete either way; the caller decides whether to rebuild).
     int32_t refresh_galerkin_device_only(const double* d_upper_src,
                                          double& gpu_refresh_ms,
                                          bool& bad_diag_out,
-                                         int32_t& newly_nonzero_out) {
+                                         int32_t& newly_nonzero_out, bool allow_skip = true) {
         int n0 = levels[0].n;
         CUDA_TRY(&last_error, cudaEventRecord(ev_start, stream));
         CUDA_TRY(&last_error,
                  cudaMemsetAsync(d_bad_diag, 0, BAD_DIAG_SLOTS * sizeof(int32_t), stream));
-        GPU_RETURN_IF_ERROR(launch_level_values(d_upper_src, true));
-        GPU_RETURN_IF_ERROR(factor_coarsest(&d_bad_diag[2]));
+        reused_coarse = false;
+        if (allow_skip && selective && num_levels > 1 && coarse_iters > 0 && cert_enabled()) {
+            // d_rr is idle between solves. The comparison includes every diagonal
+            // and off-diagonal, including a dry zero becoming a live coupling.
+            CUDA_TRY(&last_error, fu_agmg_internal::upper_drift(upper_nnz, d_upper_val, d_upper_src, d_rr, stream));
+            CUDA_TRY(&last_error, cudaMemcpyAsync(h_scalars_pinned, d_rr, sizeof(double),
+                                                  cudaMemcpyDeviceToHost, stream));
+            CUDA_TRY(&last_error, cudaStreamSynchronize(stream));
+            reused_coarse = fu_selective::reuse(h_scalars_pinned[0]);
+        }
+        GPU_RETURN_IF_ERROR(launch_level_values(d_upper_src, true, 0, reused_coarse));
+        if (reused_coarse) ++refresh_counts.skipped;
+        else {
+            GPU_RETURN_IF_ERROR(factor_coarsest(&d_bad_diag[2]));
+            GPU_RETURN_IF_ERROR(remember_coarse(d_upper_src));
+        }
         CUDA_TRY(&last_error, cudaMemcpyAsync(h_bad_diag_pinned, d_bad_diag,
                                               BAD_DIAG_SLOTS * sizeof(int32_t),
                                               cudaMemcpyDeviceToHost, stream));
@@ -5530,21 +5594,37 @@ struct FuGpuAgmgHandle {
     // any iteration broke down (non-finite value or non-positive denominator).
     // Updates after a breakdown are guarded (alpha is 0 when gamma is unusable), and
     // the true-residual verification after the phase is unaffected.
-    static constexpr int KRYLOV_CHECK_EVERY = 8;
+    static constexpr int KRYLOV_CHECK_EVERY = KrylovCheck::EVERY;
+
+    // How the last batch ended its phase, for `note_next_check`: the phase's iterations, and the
+    // iteration of the last failed check when only the certificate accepted (else -1).
+    int stop_iters = 0;
+    int stop_failed_at = -1;
 
     // Iterations to enqueue before the next host check, given `done` already run in
-    // this phase. An iteration (one multigrid cycle) costs far more than a sync, so
-    // aim the check at the previous solve's count instead of always running a full
-    // batch, and check every 2 iterations once past it.
+    // this phase (`krylov_check.h`). A certified solve keeps its aim across a rebuild of the
+    // hierarchy: a new one needs no more iterations as a rule, and a miss costs one more sync.
     int krylov_batch_len(int done) const {
-        if (!has_base_iters) return KRYLOV_CHECK_EVERY;
-        const int ahead = last_iters - done;
-        if (ahead <= 0) return 2;
-        return std::min(ahead, KRYLOV_CHECK_EVERY);
+        if (!has_base_iters && !cert_armed) return KRYLOV_CHECK_EVERY;
+        if (!cert_armed) {
+            const int ahead = last_iters - done;
+            return ahead <= 0 ? 2 : std::min(ahead, KRYLOV_CHECK_EVERY);
+        }
+        return next_check.batch(done);
+    }
+
+    // Aim the next certified solve, this one having taken `total` iterations in all its phases.
+    void note_next_check(int total) {
+        if (stop_failed_at >= 0 && stop_iters == total) {
+            next_check.stopped(total, stop_failed_at);
+        } else {
+            next_check.needed(total);
+        }
     }
 
     int32_t read_krylov_batch(int batch_n, double target2, bool need_rz, bool& converged,
-                              bool& bad, double& rr_out, int& used) {
+                              bool& bad, double& rr_out, int& used, int failed_at) {
+        stop_failed_at = -1;
         // The certified test reads the residual of the batch's last iteration in the same sync.
         const bool cert = cert_armed;
         if (cert) {
@@ -5582,6 +5662,7 @@ struct FuGpuAgmgHandle {
         }
         if (cert && std::isfinite(rr_out) && *h_cert_pinned <= cert_tol) {
             converged = true;
+            stop_failed_at = failed_at;
         }
         return FU_GPU_AGMG_OK;
     }
@@ -5934,9 +6015,10 @@ struct FuGpuAgmgHandle {
             if (slot != batch_len - 1 && it != max_it) continue;
             bool bad = false;
             int used = 0;
-            rc = read_krylov_batch(slot + 1, target2, true, converged, bad, rr_out, used);
+            rc = read_krylov_batch(slot + 1, target2, true, converged, bad, rr_out, used,
+                                   batch_start - 1);
             if (rc != FU_GPU_AGMG_OK) return rc;
-            iters_done = it - (slot + 1) + used;
+            iters_done = stop_iters = it - (slot + 1) + used;
             if (bad || converged) break;
             batch_start = it + 1;
             batch_len = krylov_batch_len(it);
@@ -6005,9 +6087,10 @@ struct FuGpuAgmgHandle {
             if (slot != batch_len - 1 && it != max_it) continue;
             bool bad = false;
             int used = 0;
-            rc = read_krylov_batch(slot + 1, target2, false, converged, bad, rr_out, used);
+            rc = read_krylov_batch(slot + 1, target2, false, converged, bad, rr_out, used,
+                                   batch_start - 1);
             if (rc != FU_GPU_AGMG_OK) return rc;
-            iters_done = it - (slot + 1) + used;
+            iters_done = stop_iters = it - (slot + 1) + used;
             if (bad || converged) break;
             batch_start = it + 1;
             batch_len = krylov_batch_len(it);
@@ -6950,6 +7033,9 @@ void lend_parts(FuGpuAgmgHandle* h, SolverParts* parts) {
     if (h && !h->analyzed) h->parts = parts;
 }
 
+void set_selective_refresh(FuGpuAgmgHandle* h, bool on) { h->selective = on; }
+RefreshCounts refresh_counts(const FuGpuAgmgHandle* h) { return h->refresh_counts; }
+
 void set_vram_active(FuGpuAgmgHandle* h, bool active) {
     if (!h) return;
     h->vram_active = active;
@@ -6976,6 +7062,7 @@ int32_t export_jacobi_seed(FuGpuAgmgHandle* h, JacobiSeed& out) {
         CUDA_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
     }
     out.last = h->last_iters;
+    out.next_check = h->next_check.aim;
     out.last_full = h->last_full_iters;
     out.base = h->base_iters;
     out.has_base = h->has_base_iters;
@@ -7190,6 +7277,7 @@ static int32_t rebuild_from_device_upper(FuGpuAgmgHandle* h,
     h->base_iters = 0;
     h->last_iters = 0;
     h->last_full_iters = 0;
+    GPU_RETURN_IF_ERROR(h->remember_coarse(d_upper_values));
     auto t1 = std::chrono::steady_clock::now();
     out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return FU_GPU_AGMG_OK;
@@ -7305,6 +7393,15 @@ int32_t refresh_diag_from_upper_device(FuGpuAgmgHandle* h,
     }
     const DeviceScope selected_device(h->cfg.device_id);
     CUDA_TRY(&h->last_error, selected_device.status());
+    if (h->selective && h->num_levels > 1) {
+        // A normal diagonal refresh propagates deltas through *all* levels.
+        // With a stale coarse matrix that would accumulate an untracked offset.
+        bool bad = false;
+        int32_t newly_nonzero = 0;
+        GPU_RETURN_IF_ERROR(h->refresh_galerkin_device_only(d_upper_values, refresh_ms_out, bad, newly_nonzero));
+        if (bad) return rebuild_from_device_upper(h, d_upper_values, refresh_ms_out);
+        return FU_GPU_AGMG_OK;
+    }
     return h->refresh_diagonals_from_upper_device(d_upper_values, d_upper_row_ptr, refresh_ms_out);
 }
 
@@ -7349,6 +7446,7 @@ int32_t solve_device(FuGpuAgmgHandle* h,
         }
         h->has_prev_x = !seed.x.empty();
         h->last_iters = seed.last;
+        h->next_check.aim = seed.next_check;
         h->last_full_iters = seed.last_full;
         h->base_iters = seed.base;
         h->has_base_iters = seed.has_base;
@@ -7413,6 +7511,7 @@ int32_t solve_device(FuGpuAgmgHandle* h,
     } cert_arm(h, n);
     if (h->cert_armed) GPU_RETURN_IF_ERROR(h->select_cert_slivers(n));
 
+    bool verified_trial = false;
     auto run_krylov_device = [&]() -> int32_t {
         total_iters = 0;
         converged = false;
@@ -7530,6 +7629,7 @@ int32_t solve_device(FuGpuAgmgHandle* h,
                 if (rc != FU_GPU_AGMG_OK) return rc;
             }
             bool norm_ok = std::isfinite(true_rr) && (true_rr <= target2 * 1.05);
+            bool enclosure_shown = false;
             // Enclosure check of the solution to be returned. Where it isn't shown, iterate on against
             // tighter stops; a solve still not shown rests on the tests above and is counted.
             if (h->cert_armed && h->cert_enclosure && (norm_ok || cert_ok)) {
@@ -7562,9 +7662,15 @@ int32_t solve_device(FuGpuAgmgHandle* h,
                     if (rc != FU_GPU_AGMG_OK) return rc;
                 }
                 norm_ok = std::isfinite(true_rr) && (true_rr <= target2 * 1.05);
+                enclosure_shown = shown;
                 ++(shown ? h->enclosure_shown : h->enclosure_not_shown);
                 // A shown solution is within the tolerance, whatever the residual norm says.
                 cert_ok = cert_ok || shown;
+            }
+            if (h->reused_coarse) {
+                // A stale preconditioner must earn a positive certificate on the
+                // true fine residual. A norm-only exit cannot authorize reuse.
+                verified_trial = cert_ok && (!h->cert_enclosure || enclosure_shown);
             }
             if (cert_ok && !norm_ok) ++h->cert_stop_count;
             // A12 three-way acceptance telemetry (certified solves only).
@@ -7594,6 +7700,26 @@ int32_t solve_device(FuGpuAgmgHandle* h,
     if (rc != FU_GPU_AGMG_OK) return rc;
 
     int capped_iters = 0; // Jacobi iterations of a solve the hierarchy took over
+    if (h->reused_coarse && fu_selective::retry(verified_trial, total_iters, h->coarse_iters)) {
+        // No failed solution is exposed or recorded as a seed. Rebuild from the
+        // original device matrix, clear previous-x reuse and retry exactly once.
+        ++h->refresh_counts.retries;
+        capped_iters = total_iters;
+        h->has_prev_x = false;
+        bool bad = false;
+        int32_t newly_nonzero = 0;
+        rc = h->refresh_galerkin_device_only(d_upper_values, extra_rebuild_ms_out, bad, newly_nonzero, false);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        refresh_kind_io = 3;
+        if (bad) {
+            double ms = 0.0;
+            GPU_RETURN_IF_ERROR(rebuild_from_device_upper(h, d_upper_values, ms));
+            extra_rebuild_ms_out += ms;
+            refresh_kind_io = 0;
+        }
+        rc = run_krylov_device();
+        if (rc != FU_GPU_AGMG_OK) return rc;
+    }
     if (h->jacobi_only) {
         auto& c = h->jacobi_counts;
         ++c.solves;
@@ -7634,7 +7760,9 @@ int32_t solve_device(FuGpuAgmgHandle* h,
         if (rc != FU_GPU_AGMG_OK) return rc;
     }
 
+    if (h->selective && !h->reused_coarse && converged) h->coarse_iters = total_iters;
     h->last_iters = total_iters;
+    h->note_next_check(total_iters);
     h->backoff.note_solve(total_iters);
     if (tol_scale <= 1.01) {
         h->last_full_iters = total_iters;

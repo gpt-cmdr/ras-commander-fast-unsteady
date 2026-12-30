@@ -39,7 +39,8 @@ use fast_unsteady_fd1d::{
 /// The FV 1D linear-solver backend the caller asked for (`--solver`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SolverChoice {
-    /// The build's default: oneMKL when it is linked, faer otherwise.
+    /// The default: faer on the standalone 2D diffusion wave and oneMKL elsewhere, or the one of
+    /// the two that is built ([`route::Backend::default_for`]).
     #[default]
     Default,
     Mkl,
@@ -54,6 +55,16 @@ pub enum SolverChoice {
 }
 
 impl SolverChoice {
+    /// Whether a breach of the graded form runs on this solver without its opt-in: every CPU
+    /// solver. The device does not report its last local grid, which one rule of the breach
+    /// reads, and derived p03 runs differ there by up to 0.89 ft (docs/2d-breach.md).
+    fn breaches_by_default(self) -> bool {
+        match self {
+            Self::Default | Self::Mkl | Self::Faer | Self::Amg => true,
+            Self::GpuAmg | Self::GpuAmgVram => false,
+        }
+    }
+
     /// The 2D backend the caller named, or `None` for the build's default.
     pub fn backend(self) -> Option<route::Backend> {
         match self {
@@ -144,6 +155,9 @@ pub struct Options {
     /// Allow the supported experimental breach forms of SA/2D connections. On FD 1D plans the same
     /// key sets [`Forms::breach`].
     pub allow_unqualified_breach: bool,
+    /// The plan's breach has the form that needs no opt-in ([`route::breach_by_default`]) and no
+    /// GPU solver is chosen. [`assess`] sets it; a caller's value is not used.
+    pub default_breach: bool,
     /// Admit the experimental same-mesh SA/2D connection form
     /// (`--allow-unqualified-feature geometry.same_mesh_experimental`; 2D-only plans).
     pub allow_unqualified_same_mesh: bool,
@@ -153,9 +167,13 @@ pub struct Options {
     /// a storage area to a 2D area by the level-pool coupling.
     pub allow_unqualified_weir_decay: bool,
     /// Read stepped same-mesh crest faces above their last table knot
-    /// (`--allow-unqualified-feature geometry.same_mesh_crest_above_last_knot`; on connections
-    /// admitted by default or by [`Self::allow_unqualified_same_mesh`]).
+    /// (`--allow-unqualified-feature geometry.same_mesh_crest_above_last_knot`). Needed only where
+    /// [`Self::default_crest_extension`] is off and no connection runs by
+    /// [`Self::allow_unqualified_same_mesh`].
     pub allow_unqualified_crest_extension: bool,
+    /// The plan reads crest faces above the last knot without an opt-in
+    /// ([`crest_extension_by_default`]). [`assess`] sets it; a caller's value is not used.
+    pub default_crest_extension: bool,
     /// Admit a Modified Puls routing reach on a finite-difference 1D plan
     /// (`--allow-unqualified-feature geometry.modified_puls_experimental`).
     pub allow_unqualified_modified_puls: bool,
@@ -181,6 +199,9 @@ pub struct Options {
     /// native_iteration_cap|dw.native_partial_structure_seeds`). Each changes how a plan is solved
     /// and waives no refusal; other engines ignore them.
     pub dw: DwOptIns,
+    /// The corrected behaviours the caller asked for (`--correct-*`). They waive no refusal; the
+    /// VRAM-resident backend refuses some of them on some plans.
+    pub corrections: fast_unsteady_2d::corrections::Corrections,
     /// Keep each rated crossing's submerged curve index across lookups, an assumption that is
     /// off by default (`--allow-unqualified-feature structure.bridge_curve_memory`; FD 1D).
     pub allow_unqualified_bridge_curve_memory: bool,
@@ -292,6 +313,7 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     fast_unsteady_2d::wind::WIND_KEY,
     route::PHYSICS_SWE_HLL_TSG,
     route::PHYSICS_SWE_SX,
+    route::PHYSICS_RAS2025_EXPLICIT,
 ];
 
 /// Keep each rated crossing's submerged curve index across lookups (assumption, FD 1D).
@@ -460,7 +482,7 @@ const TWO_D_ONLY_OK: &[&str] = &[
     "event.gridded_precipitation",
     // Read by the SWE-ELM model; the route precheck refuses wind outside the supported form.
     "event.wind",
-    // Reported only when the caller opted in to the same-mesh form.
+    // Reported only when the same-mesh form is admitted, by default or by the opt-in.
     SAME_MESH_CONNECTION_LINES,
 ];
 /// Supported features of a 2D-only plan that were graded against HEC-RAS 7.0.2 in SI units, or
@@ -649,19 +671,46 @@ fn plan_admissions(b: &Bundle, mut admit: Admissions, two_d: bool) -> Admissions
     admit
 }
 
+/// Whether crest faces are read above their last knot without an opt-in: a 2D-only HEC-RAS 7.0
+/// diffusion-wave plan, on which HEC-RAS results cover such reads
+/// (docs/same-mesh-connections.md, "Water above the last knot").
+pub(crate) fn crest_extension_by_default(b: &Bundle) -> bool {
+    let parameters = &b.summary.plan_parameters;
+    b.summary.ruleset == Some(RuleSet::Hecras70)
+        && parameters.get("2D Only").and_then(Value::as_text) == Some("True")
+        && matches!(
+            TwoDEquations::from_plan_parameters(parameters),
+            TwoDEquations::DiffusionWave
+        )
+}
+
 /// The capability report the CLI acts on, and the route when the plan is supported.
 pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<Route>), String> {
     let areas_2d = has_2d(b)?;
+    let overflow = areas_2d && !same_mesh::overflow_by_default(b)?.is_empty();
+    let default_crest_extension = areas_2d && crest_extension_by_default(b);
+    // A connection that needs the same-mesh opt-in needs no second one for its crest reads.
+    let experimental = areas_2d
+        && options.allow_unqualified_same_mesh
+        && same_mesh::classify(b)?
+            .iter()
+            .any(same_mesh::Classified::is_qualified);
     let requested = Admissions {
-        same_mesh_connections: options.allow_unqualified_same_mesh,
-        same_mesh_above_last_knot: options.allow_unqualified_crest_extension,
+        same_mesh_connections: options.allow_unqualified_same_mesh || overflow,
+        same_mesh_above_last_knot: options.allow_unqualified_crest_extension
+            || default_crest_extension
+            || experimental,
         ..options.admissions
     };
     let options = Options {
+        default_crest_extension,
         admissions: plan_admissions(b, requested, areas_2d),
         allow_unqualified_weir_decay: options.allow_unqualified_weir_decay
             && areas_2d
             && route::weir_decay_connections(b)?.is_some(),
+        default_breach: areas_2d
+            && options.solver.breaches_by_default()
+            && route::breach_by_default(b)?,
         ..options
     };
     let options = Options {
@@ -691,8 +740,8 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
             report.features.push(ok(
                 route::UNQUALIFIED_ITERATION_CAP,
                 "diffusion-wave steps limited to 2D Maximum Iterations + 1 solves and accepted \
-                 there (the default with only ungated same-mesh connections, graded on one such \
-                 plan; otherwise opt-in)",
+                 there (the default with only ungated same-mesh connections, compared \
+                 with HEC-RAS; otherwise opt-in)",
             ));
         }
         if options.solver == SolverChoice::GpuAmgVram {
@@ -717,6 +766,16 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
                         "P06",
                     )
                 });
+            // What the backend refuses of an admitted plan is known here, before `solve` does it.
+            if options.allow_unqualified_gpu_dw_vram
+                && let Some(Route::TwoD(engine)) = route
+                && let Some(reason) =
+                    route::planned_resident_refusal(b, engine, options.corrections, options.dw)?
+            {
+                report
+                    .features
+                    .push(refuse(route::VRAM_RESIDENT_UNAVAILABLE, reason, "P06"));
+            }
         }
         if options.dw.partial_structure_seeds {
             report.features.push(ok(
@@ -754,6 +813,14 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
     if route.is_some() {
         for &key in MARKED_UNQUALIFIED_FEATURE_KEYS {
             if key == route::UNQUALIFIED_WEIR_DECAY && !options.allow_unqualified_weir_decay {
+                continue;
+            }
+            // The breach form that needs no opt-in is not marked, with or without the key.
+            if key == route::UNQUALIFIED_BREACH && options.default_breach {
+                continue;
+            }
+            // Nor is the solve limit that comes with connections admitted without an opt-in.
+            if key == route::UNQUALIFIED_ITERATION_CAP && overflow {
                 continue;
             }
             // The key also names the capability feature of every prior water-surface start,
@@ -1103,6 +1170,14 @@ fn two_d(
     let mut admitted = Vec::new();
     let mut pre: Vec<Feature> = Vec::new();
     for r in route::precheck_with(b, options.admissions)? {
+        if r.key == route::UNQUALIFIED_BREACH && options.default_breach {
+            admitted.push(ok(
+                r.key,
+                "breach of a connection inside one 2D area or from a storage area into it \
+                 (fixed-step diffusion wave on a CPU solver)",
+            ));
+            continue;
+        }
         // A coupled plan is built with its breach too: the route refuses the forms it lacks.
         if (two_d_only || r.key == route::UNQUALIFIED_BREACH) && options.admits_unqualified(r.key) {
             admitted.push(ok(
@@ -1149,7 +1224,19 @@ fn two_d(
             admitted.push(ok(key, format!("{what} ({form})")));
         }
     }
+    let overflow = same_mesh::overflow_by_default(b)?;
+    for name in &overflow {
+        admitted.push(ok(
+            same_mesh::OVERFLOW_KEY,
+            format!(
+                "{name}: connection without gates inside one 2D area (overflow through the mesh)"
+            ),
+        ));
+    }
     for name in same_mesh::admitted_by_default(b)? {
+        if overflow.contains(&name) {
+            continue;
+        }
         admitted.push(ok(
             same_mesh::REFUSAL_KEY,
             format!(
@@ -1167,6 +1254,11 @@ fn two_d(
     } else {
         fast_unsteady_2d::RuleSwitches::default()
     };
+    // Overflow through the mesh has no submergence factor. A storage-area connection beside it has
+    // one, so a plan that also holds one keeps the exponent's own opt-in.
+    let same_mesh_weir = same_mesh_admitted
+        || (!overflow.is_empty()
+            && route::weir_decay_connections(b)? == Some(route::WeirDecayConnections::Mesh));
     let gate_decay_inactive = switches.same_mesh_user_gate
         && features.iter().any(|f| f.key == GATE_DECAY_EXPONENT)
         && b.h5
@@ -1192,7 +1284,7 @@ fn two_d(
             && !is_advisory(f)
             && !converts.contains(&f.key.as_str())
             && !structural.contains(&f.key.as_str())
-            && !((same_mesh_admitted || options.allow_unqualified_weir_decay)
+            && !((same_mesh_weir || options.allow_unqualified_weir_decay)
                 && f.key == WEIR_DECAY_EXPONENT)
             && !(gate_decay_inactive && f.key == GATE_DECAY_EXPONENT)
             // Built so the route can show its gates run only the free sluice law; the refusal
@@ -1201,7 +1293,8 @@ fn two_d(
             && !(two_d_only && f.key == RULESET_66)
             // Built so the route can name its engine; the refusal stays on any other engine.
             && !(two_d_only && f.key == SI_UNITS_KEY)
-            && !(options.allow_unqualified_breach && f.key == route::UNQUALIFIED_BREACH)
+            && !((options.allow_unqualified_breach || options.default_breach)
+                && f.key == route::UNQUALIFIED_BREACH)
     });
     let built = if pre.is_empty() && !blocking {
         let build = if admitted
@@ -1215,7 +1308,7 @@ fn two_d(
         Some(build(
             b,
             &BuildOptions {
-                allow_breach: options.allow_unqualified_breach,
+                allow_breach: options.allow_unqualified_breach || options.default_breach,
                 allow_swe_rain: options.allow_unqualified_rain,
                 gates: options.gates,
                 ic_point_levels: options.admissions.ic_point_levels,
@@ -1302,14 +1395,18 @@ fn two_d(
                     || route::weir_decay_connections(b)?
                         != Some(route::WeirDecayConnections::WithPool));
             let weir_decay_accounted =
-                weir_decay_opted || (same_mesh_admitted && r.counts.same_mesh != 0);
+                weir_decay_opted || (same_mesh_weir && r.counts.same_mesh != 0);
             let gate_decay_free_sluice = two_d_only
                 && free_sluice_gates_only(&r, mesh_connection::two_mesh_crest_laws_from_env()?);
             // The diffusion-wave writer is the default on every 2D-only route that books its
             // regions; the SWE-ELM writer stays behind its opt-in.
             let experimental_regions =
                 two_d_only && r.accounts_calibration_regions && r.engine == route::Engine::SweElm;
-            if options.admissions.same_mesh_above_last_knot && r.counts.same_mesh != 0 {
+            if options.allow_unqualified_crest_extension
+                && options.admissions.same_mesh_above_last_knot
+                && !options.default_crest_extension
+                && r.counts.same_mesh != 0
+            {
                 admitted.push(ok(
                     same_mesh::CREST_ABOVE_LAST_KNOT_KEY,
                     "stepped crest faces are read above their last knot: the area grows by the \
@@ -1512,6 +1609,22 @@ fn free_sluice_gates_only(r: &route::Route, crest_laws: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A breach on a GPU solver keeps its opt-in, whatever the plan's form.
+    #[test]
+    fn only_the_cpu_solvers_take_a_breach_by_default() {
+        for (solver, expected) in [
+            (SolverChoice::Default, true),
+            (SolverChoice::Mkl, true),
+            (SolverChoice::Faer, true),
+            (SolverChoice::Amg, true),
+            (SolverChoice::GpuAmg, false),
+            (SolverChoice::GpuAmgVram, false),
+        ] {
+            assert_eq!(solver.breaches_by_default(), expected, "{solver:?}");
+        }
+        assert!(!Options::default().default_breach);
+    }
 
     #[test]
     fn a_breach_the_built_route_lacks_is_refused_again() {
@@ -2053,6 +2166,7 @@ mod tests {
                 "event.wind",
                 "physics.swe_hll_tsg",
                 "physics.swe_sx",
+                "physics.ras2025_explicit",
             ]
         );
         // The wind opt-in acts at the route precheck, through `Admissions::wind`; it waives no
@@ -2086,6 +2200,7 @@ mod tests {
     fn the_crest_extension_opt_in_is_off_by_default_and_waives_no_refusal() {
         let key = same_mesh::CREST_ABOVE_LAST_KNOT_KEY;
         assert!(!Options::default().allow_unqualified_crest_extension);
+        assert!(!Options::default().default_crest_extension);
         assert!(!Admissions::default().same_mesh_above_last_knot);
         assert!(!Admissions::default().same_mesh_connections);
         assert!(UNQUALIFIED_FEATURE_KEYS.contains(&key));

@@ -234,8 +234,8 @@ impl<'m> ConnectionStepper<'m> {
     pub(crate) fn trial(
         &self,
         runs: &[AreaRun<'_>],
-        next: i64,
-        step: i64,
+        next: f64,
+        step: f64,
     ) -> Result<StepFlows, String> {
         let p_trial = crate::prof::phase("model.pool_trial");
         let trial = self
@@ -245,7 +245,7 @@ impl<'m> ConnectionStepper<'m> {
             .map(|(pool, i)| {
                 let current = runs[i].state.stage.as_slice();
                 let previous = self.previous_stages.get(i).map_or(current, Vec::as_slice);
-                pool.trial_with_face_stages(next as f64, step as f64, current, previous, 1.0)
+                pool.trial_with_face_stages(next, step, current, previous, 1.0)
             })
             .transpose()?;
         drop(p_trial);
@@ -256,7 +256,7 @@ impl<'m> ConnectionStepper<'m> {
                 &self.model.mesh_links,
                 runs,
                 &self.previous_stages,
-                [(next - step) as f64, next as f64],
+                [next - step, next],
                 &self.breaches,
                 1.0,
             )?
@@ -276,15 +276,15 @@ impl<'m> ConnectionStepper<'m> {
         runs: &mut [AreaRun<'_>],
         accepted: &[Step],
         flows: StepFlows,
-        next: i64,
-        step: i64,
+        next: f64,
+        step: f64,
     ) {
         let model = self.model;
         let StepFlows {
             trial, exchanges, ..
         } = flows;
         if !exchanges.is_empty() {
-            let hour = (next as f64 / 3600.0) as f32;
+            let hour = (next / 3600.0) as f32;
             self.last_exchanges = model
                 .mesh_links
                 .iter()
@@ -300,12 +300,12 @@ impl<'m> ConnectionStepper<'m> {
             for (link, exchange) in model.mesh_links.iter().zip(&exchanges) {
                 link.record_velocities(runs, &discharge, exchange);
                 let total = exchange.outlet_cfs() + exchange.weir_cfs + exchange.pipe_cfs();
-                let transfer = f64::from(total) * step as f64;
+                let transfer = f64::from(total) * step;
                 runs[link.connection.tailwater.area].volume.internal_inflow += transfer;
                 // The headwater side books its own float32 total (crest faces, then the gate),
                 // which can differ from the tailwater's by one ulp.
                 runs[link.connection.headwater.area].volume.internal_outflow +=
-                    f64::from(exchange.headwater_cfs) * step as f64;
+                    f64::from(exchange.headwater_cfs) * step;
             }
             self.link_steps.push(exchanges);
         }
@@ -318,15 +318,15 @@ impl<'m> ConnectionStepper<'m> {
                 &trial.connection_areas,
             );
             // Booked in a run without results too: its water balance needs the transfer.
-            area.volume.internal_inflow += f64::from(trial.outflow_cfs()) * step as f64;
+            area.volume.internal_inflow += f64::from(trial.outflow_cfs()) * step;
             if let Some(result) = &mut self.pool_results {
-                result.volume.external_inflow += f64::from(trial.sample.inflow_cfs) * step as f64;
+                result.volume.external_inflow += f64::from(trial.sample.inflow_cfs) * step;
             }
             pool.accepted = trial;
             if let Some(result) = &mut self.pool_results {
                 let sample = pool.result_sample();
                 let level = sample.accepted_stage;
-                let days = (next as f64 / 3600.0) as f32 / 24.0;
+                let days = (next / 3600.0) as f32 / 24.0;
                 if level > result.extremes[0][0] {
                     result.extremes[0] = [level, days];
                 }
@@ -342,12 +342,25 @@ impl<'m> ConnectionStepper<'m> {
     }
 
     /// R3, after the areas accepted the step ending at `next` seconds: the same-mesh rows.
-    pub(crate) fn accepted(&mut self, runs: &[AreaRun<'_>], next: i64) -> Result<(), String> {
+    pub(crate) fn accepted(&mut self, runs: &[AreaRun<'_>], next: f64) -> Result<(), String> {
         if !self.model.same_mesh_links.is_empty() {
-            self.same_mesh_steps
-                .push(same_mesh_rows(runs, next as f64)?);
+            self.same_mesh_steps.push(same_mesh_rows(runs, next)?);
         }
         Ok(())
+    }
+
+    /// Keep one row for a computation interval taken in pieces: the last piece's.
+    pub(crate) fn join_last_rows(&mut self) {
+        fn join<T>(rows: &mut Vec<T>) {
+            if rows.len() >= 2 {
+                rows.swap_remove(rows.len() - 2);
+            }
+        }
+        join(&mut self.link_steps);
+        join(&mut self.same_mesh_steps);
+        if let Some(result) = &mut self.pool_results {
+            join(&mut result.samples);
+        }
     }
 
     /// The samples of an output row.

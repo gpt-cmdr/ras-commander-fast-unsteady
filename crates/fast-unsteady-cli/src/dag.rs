@@ -932,6 +932,7 @@ pub fn run(args: &[String], solve: fn(&[String]) -> ExitCode, warning: ExitCode)
         cpu_fork: false,
         gpu_devices: req.gpu_devices.clone(),
         campaign_pack: None,
+        campaign_checkpoint: 0,
         writer_threads: None,
         stage_dir: None,
         rest: req.rest.clone(),

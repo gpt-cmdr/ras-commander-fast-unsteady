@@ -199,6 +199,9 @@ pub struct Engine<'m> {
     pub x: Vec<f32>,
     pub sys: SkylineSystem,
     sparse: Option<crate::sparse::SparseSolver>,
+    /// Overwrite one row (from one) of the solution of one linear solve (from zero).
+    #[cfg(test)]
+    inject: Option<(usize, usize, f32)>,
     pub asm: Assembler,
     /// Number of linear solves so far.
     pub solves: usize,
@@ -306,6 +309,19 @@ pub(crate) fn date_stop(mut refusal: Refusal, step: usize, steps: usize, hour: f
         refusal.detail = at_step(&refusal.detail, step, steps, hour);
     }
     refusal
+}
+
+/// The stop of a step whose iteration `k` (from zero) has no finite solution.
+fn nonfinite_solution(k: u32) -> Refusal {
+    let which = match k {
+        0 => "the first iteration".to_owned(),
+        k => format!("iteration {}", k + 1),
+    };
+    Refusal::unsupported(
+        "engine.nonfinite_solution",
+        format!("{which} of a step has no finite solution"),
+        "P1",
+    )
 }
 
 /// Count an iteration for the plan's `Max Iter WO Improvement` and say whether the loop ends on
@@ -429,6 +445,8 @@ impl<'m> Engine<'m> {
             x: vec![0.0; m.net.nrow],
             sys: m.system.clone(),
             sparse: None,
+            #[cfg(test)]
+            inject: None,
             asm: Assembler::for_model(m),
             solves: 0,
             trace: Trace::open(m),
@@ -722,6 +740,29 @@ impl<'m> Engine<'m> {
         )
     }
 
+    /// Whether the solution is finite and leaves every stage and discharge finite when it is
+    /// applied. Changes nothing.
+    fn update_is_finite(&self, first: bool) -> bool {
+        let after =
+            |old: f32, change: f32, x: f32| old + if first { x } else { change + RELAX * x };
+        self.x.iter().all(|x| x.is_finite())
+            && (0..self.m.net.nodes).all(|i| {
+                let xz = self.x[self.m.net.col_z(i) - 1];
+                let xq = self.x[self.m.net.col_q(i) - 1];
+                after(self.zold[i], self.dzc[i], xz).is_finite()
+                    && after(self.qold[i], self.dqc[i], xq).is_finite()
+            })
+            && self.pools.update_is_finite(&self.x, first)
+    }
+
+    /// Whether the changes of the step leave every accepted stage and discharge finite.
+    fn changes_are_finite(&self) -> bool {
+        (0..self.m.net.nodes).all(|i| {
+            ((self.zd[i] + f64::from(self.dzc[i])) as f32).is_finite()
+                && (self.qold[i] + self.dqc[i]).is_finite()
+        }) && self.pools.changes_are_finite()
+    }
+
     fn step_inner(
         &mut self,
         dt: f32,
@@ -1009,17 +1050,19 @@ impl<'m> Engine<'m> {
             if let Some(t) = self.trace.as_mut() {
                 put_f32(&mut t.gauss_out, &self.x);
             }
+            #[cfg(test)]
+            if let Some((solve, row, value)) = self.inject
+                && solve == self.solves
+            {
+                self.x[row - 1] = value;
+            }
             self.solves += 1;
-            // The iterations of an unstable step can reach a state whose equations have no finite
-            // solution. The next iteration then starts halfway back to the state the step began with.
-            let overflow = p.overflow_steps_back && !self.x.iter().all(|x| x.is_finite());
-            if overflow {
-                if k == 0 {
-                    return Err(Refusal::unsupported(
-                        "engine.nonfinite_solution",
-                        "the first iteration of a step has no finite solution",
-                        "P1",
-                    ));
+            // Reject an invalid solution or an update that would overflow before it can
+            // change the state. Under 6.6 a later iteration retries halfway back to the
+            // starting state, keeping the best finite iteration if the limit is reached.
+            if !self.update_is_finite(k == 0) {
+                if k == 0 || !p.overflow_steps_back {
+                    return Err(nonfinite_solution(k));
                 }
                 for change in self.dzc.iter_mut().chain(&mut self.dqc) {
                     *change *= 0.5;
@@ -1175,6 +1218,10 @@ impl<'m> Engine<'m> {
                 ),
                 "P1",
             ));
+        }
+        // Last, before the accepted state changes: what is committed is finite, restored or not.
+        if !self.changes_are_finite() {
+            return Err(nonfinite_solution(last.iterations));
         }
         if let Some(exchange) = mesh.as_ref() {
             self.mesh_lateral.fill(0.0);
@@ -2118,6 +2165,325 @@ mod stall_tests {
         // A new best starts the count again.
         assert_eq!(last_iteration(&errors, 6), 9);
         assert_eq!(last_iteration(&errors, 0), 9);
+    }
+}
+
+#[cfg(test)]
+mod nonfinite_tests {
+    use super::*;
+    use crate::boundary::{Boundaries, FlowHydrograph};
+    use crate::htab::{BIG, XsScalars, XsTable, col};
+    use crate::initial::{IcSource, InitialState};
+    use crate::model::ExternalBc;
+    use crate::network::Network;
+    use crate::params::{FrictionMethod, Params};
+    use crate::storage::Pool;
+    use fast_unsteady_linalg::hec_skyline::SkylineProfile;
+
+    const NODES: usize = 4;
+    const ROWS: usize = 2 * NODES + 1;
+    const FLOW: f32 = 500.0;
+    const STAGE: f32 = 105.0;
+
+    /// A 100 ft wide channel with its bed at `bed`.
+    fn section(bed: f32) -> XsTable {
+        let row = |depth: f32| {
+            let mut row = [0.0; col::N];
+            row[col::ELEV] = bed + depth;
+            row[col::AREA_CH] = 100.0 * depth;
+            row[col::CONV_CH] = 4000.0 * depth.powf(5.0 / 3.0);
+            row
+        };
+        let rows: Vec<_> = (0..=20).map(|k| row(k as f32)).collect();
+        let scalars = XsScalars {
+            zstrt: bed + 1.0,
+            zinc: 1.0,
+            zmn: bed + 0.01,
+            elv: bed + 20.0,
+            z_ob_store: bed + 20.0,
+            pilot_top: BIG,
+            slot_elev: BIG,
+        };
+        XsTable::new(&rows, scalars, 0).unwrap()
+    }
+
+    /// One reach of four sections from an inflow that doubles into a storage area. Rows 1 to 8 are
+    /// the discharge and the stage of each section in turn, row 9 the stage of the storage area.
+    fn model(sparse: bool, hecras66: bool) -> Model {
+        let nodes = NODES as i32;
+        let net = Network::new_with_storage(
+            NODES,
+            ROWS,
+            &[2, 4, 6, 8],
+            &[1],
+            &[nodes],
+            &[0],
+            &[7],
+            &[0],
+            &[1],
+            &[0],
+            &[1],
+            &[0.0],
+            &[0.0],
+            1,
+            &[ROWS as i32],
+            &[1],
+            &[nodes],
+        )
+        .unwrap();
+        // The whole matrix is stored.
+        let n = ROWS as i32;
+        let before: Vec<i32> = (0..n).collect();
+        let diagonal: Vec<i32> = (0..n).map(|i| i * i + i + 1).collect();
+        let after: Vec<i32> = (0..n).rev().collect();
+        let ones = vec![1; ROWS];
+        let profile = SkylineProfile::from_preprocessor(
+            ROWS,
+            &diagonal,
+            &before,
+            &before,
+            &after,
+            &ones,
+            &[1, 1],
+            &[],
+        )
+        .unwrap();
+        let mut pool = Pool::level(50.0, 95.0);
+        pool.row = Some(ROWS);
+        pool.start_at(STAGE);
+        let start = fast_unsteady_results::time::parse_datetime("01Jan2020 00:00:00").unwrap();
+        Model {
+            params: Params {
+                theta: 1.0,
+                theta_warmup: 1.0,
+                max_iter: 20,
+                max_iter_without_improvement: 0,
+                ztol: 1e-4,
+                qtol: 3.0e38,
+                zsatol: 1e-4,
+                dz_abort: 100.0,
+                warmup_steps: 0,
+                warmup_dt_s: 60.0,
+                river_warmup_dt_s: 60.0,
+                overflow_steps_back: hecras66,
+                dt_s: 60.0,
+                dt_whole_s: 60,
+                output_whole_s: 60,
+                gravity: 32.174,
+                friction: FrictionMethod::AverageConveyance,
+                energy_junction_theta: false,
+                step_boundary_volumes: false,
+                write_warmup: false,
+                pardiso: sparse,
+                cores: 1,
+            },
+            lpi: None,
+            net,
+            tables: (0..NODES).map(|i| section(100.0 - i as f32)).collect(),
+            inline_overflows: Vec::new(),
+            bridges: Default::default(),
+            routing: None,
+            bridge_curve_memory: false,
+            len_ch: vec![500.0; NODES],
+            len_ob: vec![500.0; NODES],
+            unsteady_losses: None,
+            minor_losses: None,
+            bc: Boundaries {
+                flow: vec![FlowHydrograph {
+                    name: "in".into(),
+                    node: 0,
+                    t_days: vec![0.0, 1.0 / 24.0],
+                    q: vec![FLOW, 2.0 * FLOW],
+                    interval_s: 60.0,
+                    critical: None,
+                }],
+                ..Boundaries::default()
+            },
+            lateral_inflow: Vec::new(),
+            storage: vec![pool],
+            storage_weirs: Vec::new(),
+            pump: None,
+            pump_rules: None,
+            pump_switch_once: false,
+            lateral_weir: None,
+            additional_lateral_weirs: Vec::new(),
+            lateral_rules: None,
+            initial_pool_spill: 0.0,
+            inline_starts: Vec::new(),
+            mesh_laterals: Vec::new(),
+            mesh_lateral_stability: 0.0,
+            bc_up: vec![Some(ExternalBc::Flow(0))],
+            bc_down: vec![None],
+            system: SkylineSystem::new(profile.clone()),
+            profile,
+            ic: InitialState {
+                z: vec![STAGE; NODES],
+                q: vec![FLOW; NODES],
+                source: IcSource::Computed,
+                flows_match_oracle: None,
+                entered: None,
+            },
+            restart: None,
+            restart_write: None,
+            steady: None,
+            steady_state: Default::default(),
+            xs: vec![Default::default(); NODES],
+            sim_start: start,
+            sim_end: start,
+            steps: 1,
+            out_stride: 1,
+            outputs: Default::default(),
+        }
+    }
+
+    /// The accepted state: stages, stages in binary64, discharges and the pool's stage.
+    type State = (Vec<u32>, Vec<u64>, Vec<u32>, u32);
+
+    fn state(engine: &Engine<'_>) -> State {
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect();
+        (
+            bits(&engine.zold),
+            engine.zd.iter().map(|z| z.to_bits()).collect(),
+            bits(&engine.qold),
+            engine.pools.accepted_stage(0).to_bits(),
+        )
+    }
+
+    fn step(engine: &mut Engine<'_>) -> Result<StepReport, Refusal> {
+        engine.step(60.0, 1.0, 1.0 / 60.0)
+    }
+
+    /// The solvers this build has: the skyline elimination and, when one is linked, the sparse one.
+    fn solvers() -> Vec<bool> {
+        let sparse = crate::sparse::sparse_backend().is_some();
+        if sparse {
+            vec![false, true]
+        } else {
+            vec![false]
+        }
+    }
+
+    #[test]
+    fn the_step_without_an_injection_converges_after_several_iterations() {
+        for sparse in solvers() {
+            for hecras66 in [false, true] {
+                let model = model(sparse, hecras66);
+                let mut engine = Engine::new(&model);
+                let start = state(&engine);
+                let report = step(&mut engine).unwrap();
+                assert!(report.converged && report.iterations >= 3, "{report:?}");
+                assert_ne!(state(&engine), start);
+                assert_eq!(engine.qold[0], 2.0 * FLOW);
+            }
+        }
+    }
+
+    /// NaN and both infinities, in a discharge, a stage and the pool's stage, at the first and at a
+    /// later iteration. NaN fails every comparison, so without the check it passed for convergence.
+    #[test]
+    fn a_solution_that_is_not_finite_never_reaches_the_state() {
+        for sparse in solvers() {
+            for hecras66 in [false, true] {
+                let model = model(sparse, hecras66);
+                for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    for row in [3, 4, ROWS] {
+                        for iteration in [0, 1, 2] {
+                            let case = format!(
+                                "sparse {sparse}, 6.6 {hecras66}, {value} in row {row}, \
+                                 iteration {iteration}"
+                            );
+                            let mut engine = Engine::new(&model);
+                            engine.inject = Some((iteration, row, value));
+                            let start = state(&engine);
+                            let ended = step(&mut engine);
+                            if hecras66 && iteration > 0 {
+                                let report = ended.unwrap();
+                                assert!(engine.solves > iteration + 1, "{case}");
+                                assert!(report.converged, "{case}: {report:?}");
+                                // The prescribed inflow initially doubles. The failed
+                                // solve halves that change, then each later iteration
+                                // applies the usual relaxation to the remaining gap.
+                                let mut change = FLOW / 2.0;
+                                for _ in iteration + 1..engine.solves {
+                                    change += RELAX * (2.0 * FLOW - (FLOW + change));
+                                }
+                                assert_eq!(engine.qold[0], FLOW + change, "{case}");
+                                assert!(
+                                    engine
+                                        .zold
+                                        .iter()
+                                        .chain(&engine.qold)
+                                        .all(|v| v.is_finite())
+                                );
+                                assert!(engine.pools.accepted_stage(0).is_finite());
+                                kept_the_best(&model, iteration, row, value, &case);
+                                continue;
+                            }
+                            assert_eq!(engine.solves, iteration + 1, "{case}");
+                            let refusal = ended.unwrap_err();
+                            assert_eq!(refusal.feature, "engine.nonfinite_solution", "{case}");
+                            assert_eq!(state(&engine), start, "{case}: a stopped step left a mark");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A failed last iteration leaves no room to step back. The accepted state must
+    /// match a run that stops just before the failed iteration.
+    fn kept_the_best(model: &Model, iteration: usize, row: usize, value: f32, case: &str) {
+        let mut capped = self::model(model.params.pardiso, true);
+        capped.params.max_iter = iteration as u32;
+        let mut engine = Engine::new(&capped);
+        engine.inject = Some((iteration, row, value));
+        let report = step(&mut engine).unwrap();
+        assert_eq!(engine.solves, iteration + 1, "{case}");
+        let mut fewer = self::model(model.params.pardiso, true);
+        fewer.params.max_iter = iteration as u32 - 1;
+        let mut limited = Engine::new(&fewer);
+        let expected = step(&mut limited).unwrap();
+        assert!(!report.converged && !expected.converged, "{case}");
+        assert_eq!(report.iterations, capped.params.max_iter, "{case}");
+        assert_eq!(report.zerr.to_bits(), expected.zerr.to_bits(), "{case}");
+        assert_eq!(report.qerr.to_bits(), expected.qerr.to_bits(), "{case}");
+        assert_eq!(report.zerr_node, expected.zerr_node, "{case}");
+        assert_eq!(state(&engine), state(&limited), "{case}");
+        assert!(
+            engine
+                .zold
+                .iter()
+                .chain(&engine.qold)
+                .all(|v| v.is_finite())
+        );
+        assert!(engine.pools.accepted_stage(0).is_finite(), "{case}");
+    }
+
+    /// Two finite numbers can add up to an infinite discharge.
+    #[test]
+    fn a_finite_increment_that_overflows_the_state_is_stopped_too() {
+        let model = model(false, false);
+        let mut engine = Engine::new(&model);
+        engine.qold[1] = f32::MAX;
+        engine.dqc.fill(0.0);
+        engine.x.fill(0.0);
+        assert!(engine.update_is_finite(true));
+        engine.x[2] = f32::MAX;
+        assert!(!engine.update_is_finite(true));
+        engine.dqc[1] = f32::MAX;
+        assert!(!engine.changes_are_finite());
+        engine.dqc[1] = 0.0;
+        assert!(engine.changes_are_finite());
+    }
+
+    #[test]
+    fn a_run_names_the_step_that_has_no_finite_solution() {
+        let model = model(false, false);
+        let mut engine = Engine::new(&model);
+        engine.inject = Some((1, 4, f32::NAN));
+        let refusal = engine.run().unwrap_err();
+        assert_eq!(refusal.feature, "engine.nonfinite_solution");
+        assert!(refusal.detail.contains("iteration 2"), "{}", refusal.detail);
     }
 }
 

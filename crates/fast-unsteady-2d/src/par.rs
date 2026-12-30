@@ -23,6 +23,9 @@ pub(crate) enum Cost {
     Heavy,
     /// Assembly, velocity fits, and continuity rows: ~20-80 ns per item.
     Light,
+    /// The loops of a diffusion-wave step, repeated at every iteration of the step while the
+    /// pool's workers are still awake.
+    DiffusionStep,
     /// Sequential copies, fills, and streaming reductions: a few ns per item.
     Memory,
 }
@@ -32,6 +35,10 @@ impl Cost {
         match self {
             Cost::Heavy => 8192,
             Cost::Light => 8192,
+            // Measured on whole runs: Muncie's diffusion wave (7,257 cells) takes a third less
+            // time on 4 threads at 2,048 than at 8,192 items, BaldEagle p19 (3,439) 7 % less.
+            // Muncie's SWE-ELM run gains nothing from it.
+            Cost::DiffusionStep => 2048,
             Cost::Memory => 65_536,
         }
     }
@@ -96,7 +103,7 @@ fn work_chunk(pool: &ThreadPool, cost: Cost, len: usize) -> usize {
     let threads = pool.current_num_threads() + 1;
     let max_chunk = match cost {
         Cost::Heavy => 1024,
-        Cost::Light => 4096,
+        Cost::Light | Cost::DiffusionStep => 4096,
         Cost::Memory => 16_384,
     };
     len.div_ceil(threads * 8).clamp(GRAIN, max_chunk)
@@ -163,6 +170,21 @@ pub(crate) fn each_mut<T: Send>(
             }
         }
     }
+}
+
+/// `value(index)` of every index in `0..len`.
+pub(crate) fn collect<T: Send + Clone + Default>(
+    workers: Option<&ThreadPool>,
+    cost: Cost,
+    len: usize,
+    value: impl Fn(usize) -> T + Sync + Send,
+) -> Vec<T> {
+    if pool_for(workers, len, cost).is_none() {
+        return (0..len).map(value).collect();
+    }
+    let mut out = vec![T::default(); len];
+    each_mut(workers, cost, &mut out, |index, item| *item = value(index));
+    out
 }
 
 /// Apply `body(start, run)` to consecutive runs that cover `items`; `start` is the index of the

@@ -25,10 +25,13 @@ pub mod solver;
 pub mod swe_vram;
 pub mod vram;
 
+#[cfg(test)]
+mod proved_copies_tests;
+
 pub use backend::{CudaAgmgBackend, PLUGIN_DESCRIPTOR, estimate_vram_bytes};
 pub use devices::{
-    SessionDeviceReport, SessionDevices, last_session_device, session_device_reports,
-    set_session_devices,
+    EarlyStart, SessionDeviceReport, SessionDevices, last_session_device, session_device_reports,
+    set_session_devices, start_early,
 };
 pub use dw_vram::{
     DRY_STEP_REFRESH_KIND, DryStepMode, DwSnapshotLayout, DwVramCurveNumber, DwVramMeshInput,

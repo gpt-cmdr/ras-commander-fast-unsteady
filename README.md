@@ -4,7 +4,7 @@
 
 ![status: experimental](https://img.shields.io/badge/status-experimental-orange)
 ![mode: opt-in only](https://img.shields.io/badge/mode-opt--in%20only-blue)
-![version: 0.6.0](https://img.shields.io/badge/version-0.6.0-blue)
+![version: 0.7.0](https://img.shields.io/badge/version-0.7.0-blue)
 ![license: MIT](https://img.shields.io/badge/license-MIT-green)
 
 An **experimental, opt-in** Rust unsteady-flow engine for RAS Commander. Native HEC-RAS remains the
@@ -30,7 +30,7 @@ Commander's `Hdf*` readers open its output like a native run.
 The L1 levels in this README were measured with Windows builds against HEC-RAS 7.0.2 at one core.
 They do not carry over to a Linux build; see [Linear solvers](#linear-solvers).
 
-| Engine | Status in 0.6.0 |
+| Engine | Status in 0.7.0 |
 |---|---|
 | 1D finite difference | Qualified plan classes, whole-file bitwise (L1) on the published examples |
 | 1D finite volume | Qualified plan classes, L1 or L2 (see [equivalence](equivalence/README.md)) |
@@ -39,9 +39,13 @@ They do not carry over to a Linux build; see [Linear solvers](#linear-solvers).
 | 2D SWE-LIA | Qualified one-area, structure-free plans with flow and stage boundaries (L2, measured on Linux) |
 | 1D finite difference coupled to 2D diffusion wave | Lateral weirs to one 2D area; one sluice-gate group or one circular culvert group beside a lateral weir (one reach, one area) |
 
-Everything else is **refused before any output is written**, with a named reason such as
-`plan.breach` or `event.meteorology`. The engine never approximates an unsupported feature. See
-[docs/known-gaps.md](docs/known-gaps.md).
+A run with a feature awaiting comparison carries a warning and an unqualified tier.
+Use `--qualified-only` to require qualification. Unsupported combinations stop before
+output with a named reason. See [known gaps](docs/known-gaps.md).
+
+For standalone 2D diffusion wave, faer is the default when available. A 2D step that
+fails to converge is retried in smaller pieces. See [converged steps](docs/converged-steps.md)
+for the cost, the resulting tier and when to use `--follow-ras-exactly`.
 
 ## Research paper and scaling architecture
 
@@ -72,9 +76,9 @@ and grade the output on the parity ladder:
 | Level | Meaning |
 |---|---|
 | L1 (exact) | Every compared result dataset and nonvolatile summary attribute is bitwise identical to HEC-RAS 7.0.2 at one core. |
-| L2 (within 0.01 ft) | Maximum water-surface difference ≤ 0.01 ft, plus flow and volume checks. A 2D `Min`/`Max Water Surface` row whose selected cell changes only because a cell sits at its wet threshold is graded by membership ([argmin-threshold rule](docs/argmin-threshold-rule.md)). |
+| L2 (within 0.01 ft) | Maximum water-surface difference ≤ 0.01 ft, plus flow and volume checks and the same boundary lines in both files. A 2D `Min`/`Max Water Surface` row whose selected cell changes only because a cell sits at its wet threshold is graded by membership ([argmin-threshold rule](docs/argmin-threshold-rule.md)). |
 | L2-settled | For a 2D plan that misses L2 only on water levels, wet/dry extent or flows at cells that don't settle: HEC-RAS converged on every step, and every cell that settles in HEC-RAS is within 0.01 ft. Cells that don't settle, and flows at their faces, are listed, not graded. An unconverged HEC-RAS run is `not graded` ([rules](docs/settled-parity.md); `harness/compare.py` only). |
-| L3 (statistical) | The distribution of differences is within the documented statistical bounds against a same-core native repeat (opt-in via `check_l3=True` / `--swe-native-8`). |
+| L3 (statistical) | The distribution of differences is within the documented statistical bounds against a same-core native repeat (opt-in via `check_l3=True` / `--swe-native-8`, or `--dw-native-8` for a diffusion-wave plan). |
 | Other (`not_at_parity` / `refused`) | Either the differences exceed the L1/L2/L3 bounds (reported per dataset with worst deltas and timings) or the scope guard refused an unsupported feature before writing output. |
 
 The harness retains both project copies, the raw comparison JSON, and a Markdown report so
@@ -114,6 +118,11 @@ fast-unsteady solve path\Project.p04.tmp.hdf --out out\Project.p04.hdf
 fast-unsteady solve path\Project.p04.tmp.hdf --out out\Project.p04.hdf --solver faer
 ```
 
+A plan with a feature that was never compared with HEC-RAS runs, with a warning that names it. A feature known to
+differ from HEC-RAS stops the plan. `--qualified-only` stops both
+([which is which](docs/known-gaps.md#run-with-a-warning-stop-or-a-choice)). If you compare such a plan with
+HEC-RAS, please [share the result](CONTRIBUTING.md#share-a-comparison-with-hec-ras).
+
 From RAS Commander, run official HEC-RAS by default and opt in to the Rust engine per call. The
 RAS Commander integration and the validation workflow (`RasValidate.compare_engines`) are documented
 at [rascommander.info](https://rascommander.info/).
@@ -129,8 +138,9 @@ Use **full** for SI inputs and in-place updates. Run **fast-unsteady solve --hel
 
 | `--solver` | Library | Notes |
 |---|---|---|
-| `auto` (default) | Certified Jacobi-PCG for standalone CPU SWE-ELM | L2 on covered configurations. The direct solver handles uncertified corrections. |
-| `direct` | Build default direct solver | oneMKL when linked, otherwise faer. |
+| omitted | Certified Jacobi-PCG for standalone CPU SWE-ELM | The direct solver handles uncertified corrections. Standalone diffusion wave defaults to faer when available. |
+| `auto` | CPU faer on small 2D-only plans | With faer built in, fewer than 8,000 physical cells summed across all areas selects direct faer. Otherwise the usual defaults apply. Explicit GPU selections keep their own routes. |
+| `direct` | Build default direct solver | faer on the standalone 2D diffusion wave; oneMKL elsewhere when linked, otherwise faer. |
 | `mkl` | Intel oneMKL PARDISO 2026.1 | The parity backend: every L1 claim that uses PARDISO is made with it, on Windows. |
 | `faer` | faer-fast 0.24.401 (pure Rust; faer 0.24.4 with a pre-permuted numeric plan) | Faster at the linear solve. Its parity level depends on the plan; see the table below. |
 
@@ -161,11 +171,14 @@ Validate a plan before relying on faer. The per-plan record is
 
 ### Performance
 
+The [PERF-1 diffusion wave measurements](docs/perf1-qualification.md) cover four-thread faer,
+small-plan routing, Quadro P2200 runs, Courant output hashes and strict L2 results.
+
 The [thread-scaling and memory benchmark](docs/benchmarks/2026-12-04-thread-scaling.md) compares
 0.1.1-exp with HEC-RAS 7.0.2 on the nine qualified parity cases (up to 5,391 cells). Against the
 unsteady computation time HEC-RAS records, at its default and at its best measured core count, 1D
-plans solve 2–15× faster; 2D plans run at 0.6–3.4× HEC-RAS speed with the default oneMKL solver and
-1.3–11.6× with faer. Peak memory is below the HEC-RAS process tree's on every case. The recommended
+plans solve 2–15× faster; 2D plans run at 0.6–3.4× HEC-RAS speed with the oneMKL solver and
+1.3–11.6× with faer, which later became the default on the standalone diffusion wave. Peak memory is below the HEC-RAS process tree's on every case. The recommended
 setting for these small plans is one thread.
 
 **Large diffusion-wave meshes (0.2.0-exp).** Benchmarks on anonymous watersheds, graded against
@@ -227,8 +240,8 @@ These options do not change results; each is checked bitwise against the default
 | Option | Default | Effect |
 |---|---|---|
 | `--spd-cache-mb N` | 2048 | Per-thread byte budget of the symmetric-solver pattern cache, which reuses the analysis of a repeated sparsity pattern and skips a refactorization when the matrix values are unchanged. It is a ceiling: memory is used only for patterns a run meets. `0` turns the cache off. |
-| `--threads N` | 1 | Threads for the SWE-ELM face loops and the standalone 2D diffusion-wave face, cell and row loops. Other engines run one worker. On the qualified SWE-ELM plans every thread count above 1 was slower ([benchmark](docs/benchmarks/2026-12-04-thread-scaling.md)); diffusion wave uses them only on meshes of at least 8192 cells. With `--solver mkl` on Linux the count also applies to oneMKL's factorizations: always on the diffusion wave, and from 50,000 cells on SWE-ELM and SWE-LIA (`FAST_UNSTEADY_2D_SWE_MKL_THREADS=0` keeps them on one thread, `=1` lifts the mesh limit). |
-| `--faer-threads N` | 1 | Threads for the faer symmetric solver on large systems. `FAST_UNSTEADY_FAER_THREADS` sets the same. |
+| `--threads N` | 1 | Threads for the SWE-ELM face loops and the standalone 2D diffusion-wave face, cell and row loops. Other engines run one worker. On the qualified SWE-ELM plans every thread count above 1 was slower ([benchmark](docs/benchmarks/2026-12-04-thread-scaling.md)); diffusion wave uses them on meshes of at least 2,048 cells, and at most 4 of them below 10,000 cells. With `--solver mkl` on Linux the count, up to the CPUs the process may use, also applies to oneMKL's factorizations: on the diffusion wave, and from 50,000 cells on SWE-ELM and SWE-LIA (`FAST_UNSTEADY_2D_SWE_MKL_THREADS=0` keeps them on one thread, `=1` lifts the mesh limit). |
+| `--faer-threads N` | 1, or `--threads` when no `--solver` is given | Threads for the faer symmetric solver on large systems. `FAST_UNSTEADY_FAER_THREADS` sets the same. |
 | `FAST_UNSTEADY_IO_THREADS=N` | every CPU the process may use | Threads that inflate the plan HDF's large datasets on read and compress the results on write. They are separate from the solver's threads, so `RAYON_NUM_THREADS=1` no longer makes reading and writing single-threaded. The files read and written are byte-identical for any count. |
 | `--rust-mode strict` | strict | The only mode in this release. |
 
@@ -303,7 +316,7 @@ corresponding `--rain-scale`, with the same build, settings and CPU budget.
 | 1 | I/O or runtime error, for example an output that already exists (nothing is overwritten), a file that cannot be read or written, or an Intel libm that cannot be loaded |
 | 2 | Invalid input: a command-line usage error, a value an environment switch does not accept, or an invalid or incomplete bundle |
 | 3 | Refused; nothing was written |
-| 4 | Completed with omitted outputs: the results HDF is written, but the plan requested outputs the engine does not produce (a restart or initial-conditions file, a DSS output file, Write Detailed, Computation Level Output, additional HDF output variables). The record is `<RESULT_HDF>.omitted_outputs.json`; see [omitted outputs](docs/omitted-outputs.md). `capabilities` also exits 4 for a supported plan with omissions. |
+| 4 | Completed with omitted outputs: the results HDF is written, but the plan requested outputs the engine does not produce (a restart or initial-conditions file, a DSS record without a writer, Write Detailed, Computation Level Output, additional HDF output variables). The record is `<RESULT_HDF>.omitted_outputs.json`; see [omitted outputs](docs/omitted-outputs.md). `capabilities` also exits 4 for a supported plan with omissions. |
 
 ## Build from source
 

@@ -9,7 +9,7 @@
 //! | family | what the plan asks for | where the request is visible |
 //! |---|---|---|
 //! | `restart_write` | a restart / initial-conditions file | `.b##` `Write Restart File`; plan text `Write IC File*` |
-//! | `dss_output` | the project `.dss` output file | `.b##` `Write DSS File` |
+//! | `dss_output` | the project `.dss` output file, or the part of it that has no writer | `.b##` `Write DSS File` |
 //! | `write_detailed` | detailed computation output | plan text `Write Detailed` |
 //! | `computation_level_output` | computation-level output | plan text `Computation Level Output *` |
 //! | `hdf_additional_output` | extra 2D result variables | plan HDF `Plan Parameters` `HDF Additional Output Variables` |
@@ -106,8 +106,8 @@ pub struct RestartWritten {
     /// The file at the end of the simulation (`Write Restart File` second flag).
     pub at_end: bool,
 }
-const REASON_DSS_OUTPUT: &str = "fast-unsteady does not write the project DSS output file this \
-plan requests. The results HDF is not affected.";
+const REASON_DSS_OUTPUT: &str = "fast-unsteady did not write every record of the project DSS \
+output file this plan requests; `detail` names what is missing. The results HDF is not affected.";
 const REASON_WRITE_DETAILED: &str = "fast-unsteady does not produce the detailed computation \
 output this plan requests. The results HDF is not affected.";
 const REASON_COMPUTATION_LEVEL_OUTPUT: &str = "fast-unsteady does not produce the \
@@ -228,6 +228,22 @@ impl OmittedOutputs {
             !satisfied || recurring
         });
         self
+    }
+
+    /// Settles the `dss_output` entry with what a DSS writer left out: with nothing `missing` the
+    /// entry goes, otherwise it stays, with one more detail line for each. Without such an entry
+    /// (the plan asks for no DSS file) nothing changes.
+    pub fn settle_dss_output(&mut self, missing: &[String]) {
+        if missing.is_empty() {
+            self.entries.retain(|e| e.family != FAMILY_DSS_OUTPUT);
+            return;
+        }
+        for entry in &mut self.entries {
+            if entry.family == FAMILY_DSS_OUTPUT {
+                let lines = missing.iter().map(|m| format!("not written: {m}"));
+                entry.detail.extend(lines);
+            }
+        }
     }
 
     /// Whether the record sets the warning exit code: any entry, whatever its family. A plan
@@ -407,7 +423,10 @@ fn from_boundary_sidecar(
                 "Write DSS File",
                 "T",
             )],
-            detail: Vec::new(),
+            detail: vec![format!(
+                "file: {}",
+                crate::dss_request::dss_file(text).unwrap_or("none named")
+            )],
             reason: REASON_DSS_OUTPUT,
         }),
         Some(Some(false)) => {}
@@ -1053,6 +1072,28 @@ mod tests {
     }
 
     #[test]
+    fn a_written_dss_file_leaves_the_record_and_a_partial_one_says_what_is_missing() {
+        let record = || detect_from_text(Some(("P.b01", &b_text("F F", None, "T"))), None);
+        let mut written = record();
+        written.settle_dss_output(&[]);
+        assert!(written.is_empty());
+        assert_eq!(written.exit_code(), 0);
+
+        let mut partial = record();
+        partial.settle_dss_output(&["pump station \"P\"".to_owned()]);
+        assert_eq!(
+            partial.entries[0].detail,
+            ["file: Project.dss", "not written: pump station \"P\""]
+        );
+        assert_eq!(partial.exit_code(), WARNING_EXIT_CODE);
+
+        // A plan that asks for no DSS file has nothing to settle.
+        let mut off = detect_from_text(Some(("P.b01", &b_text("F F", None, "F"))), None);
+        off.settle_dss_output(&["anything".to_owned()]);
+        assert!(off.is_empty());
+    }
+
+    #[test]
     fn missing_dss_flag_is_unchecked() {
         let text = "HEC-RAS 7.0.2\r\n  Write Restart File    =        F       F\r\n";
         let r = detect_from_text(Some(("P.b01", text)), None);
@@ -1200,7 +1241,7 @@ mod tests {
             .iter()
             .find(|e| e["family"] == "dss_output")
             .unwrap();
-        assert!(dss.get("detail").is_none());
+        assert_eq!(dss["detail"], serde_json::json!(["file: Project.dss"]));
     }
 
     #[test]

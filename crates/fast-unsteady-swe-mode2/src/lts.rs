@@ -107,6 +107,10 @@ pub struct LtsConfig {
     pub front: f64,
     /// Share of the step limit a cell may use.
     pub f_cfl: f64,
+    /// Run an area with structures or breaches at one to three levels and an `f_cfl` of
+    /// [`UNSTABLE_CFL`] or more all the same, for research into that instability
+    /// (see [`check_driven`](Self::check_driven)).
+    pub accept_unstable_levels: bool,
     /// Depth of the film a cell may drain within one step: `dt_vol = (V + S film) / outflow`. The
     /// donor limiter, not the step, keeps volumes from going below zero, so a film that empties
     /// mid-step loses accuracy in the film and nothing else. With 0 a cell the limiter has just
@@ -138,18 +142,23 @@ pub struct LtsConfig {
     pub threads: usize,
 }
 
+/// The share of the step limit from which few levels are refused on a driven area.
+pub const UNSTABLE_CFL: f64 = 0.7;
+
 impl LtsConfig {
+    /// Five levels at 0.7 of the step limit: what the command line runs and what was graded.
     pub fn new(gravity: f64) -> Self {
         Self {
             gravity,
             advect: true,
             eddy: None,
             stepping: Stepping::Local,
-            l_max: 3,
+            l_max: 5,
             halo: 1,
             rings: 4,
             front: 0.05,
-            f_cfl: 0.85,
+            f_cfl: 0.7,
+            accept_unstable_levels: false,
             // a hundredth of a foot
             film: if gravity > 20.0 { 0.01 } else { 0.003_048 },
             reuse: 1,
@@ -193,6 +202,30 @@ impl LtsConfig {
                 "the LTS configuration is out of range: {self:?}"
             )))
         }
+    }
+
+    /// Refuses the levels that are known to go unstable where structures or breaches drive the area.
+    ///
+    /// BaldEagle p01, 72 h, local steps with `l_max` 3 and `f_cfl` 0.7: between hour 66 and hour 67
+    /// the RMS stage gap to `l_max` 5 in the deep channel (431 cells) grew from 0.010858 ft to
+    /// 0.430331 ft, 39.6 times, as a ripple from cell to cell up to 2.29 ft high. No guard objected
+    /// and the volume closed to 1.1e-13. `l_max` 4 and 5 and global steps stay clean at 0.7, `l_max`
+    /// 3 does at 0.5. One and two levels were not run on that event and are held to the same rule.
+    pub fn check_driven(&self) -> Result<(), Mode2Error> {
+        if self.stepping != Stepping::Local
+            || !(1..=3).contains(&self.l_max)
+            || self.f_cfl < UNSTABLE_CFL
+            || self.accept_unstable_levels
+        {
+            return Ok(());
+        }
+        Err(Mode2Error::Input(format!(
+            "local steps with l_max {} and f_cfl {} on an area with structures or breaches: l_max 3 \
+             at 0.7 went unstable on BaldEagle p01 after 66 h (stage error up 39.6 times in one \
+             hour, 2.3 ft at worst). Use l_max 4 or 5, an f_cfl of 0.5, or global steps; \
+             accept_unstable_levels runs it all the same",
+            self.l_max, self.f_cfl
+        )))
     }
 
     /// Base steps between two rebuilds.
@@ -608,6 +641,7 @@ impl<B: LtsBackend> LtsDriver<B> {
                 "a mesh with a breach runs one storm at a time".into(),
             ));
         }
+        self.cfg.check_driven()?;
         self.control = Some(control);
         Ok(())
     }
@@ -740,7 +774,10 @@ impl<B: LtsBackend> LtsDriver<B> {
                 if !on {
                     continue;
                 }
-                let left = s.span_us - s.t_us;
+                let mut left = s.span_us - s.t_us;
+                if let Some(c) = &self.control {
+                    left = left.min(c.wait_us(s.t_us));
+                }
                 p.f_cfl = self.cfg.f_cfl * s.share;
                 p.t_us = s.t_us;
                 p.us = match self.cfg.fixed_period_us {
@@ -754,7 +791,7 @@ impl<B: LtsBackend> LtsDriver<B> {
             }
             let clock = Instant::now();
             if let Some(control) = &mut self.control {
-                let held = self.be.peek_cells(0, &control.head_cells())?;
+                let held = self.be.peek_cells(0, control.head_cells())?;
                 let openings = control.try_period(plans[0].t_us, plans[0].us, &held);
                 if !openings.is_empty() {
                     self.be.set_breach(&openings)?;

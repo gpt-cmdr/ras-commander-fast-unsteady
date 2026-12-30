@@ -11,7 +11,8 @@ mod common;
 
 use channel::{ROWS, Scratch, courant, plan, text, wave, write_plan};
 use fast_unsteady_bundle::hdf::H5;
-use fast_unsteady_h5::build::compound_strings_dataset;
+use fast_unsteady_h5::Attr;
+use fast_unsteady_h5::build::{F32, compound_strings_dataset};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -240,6 +241,88 @@ fn the_volume_test_of_dry_cells_needs_its_opt_in_and_stands_in_the_receipt() {
     assert!(!refused.exists());
 }
 
+/// The error percent of the volume accounting in a result, as HEC-RAS defines it.
+fn volume_error_percent(out: &Path) -> f64 {
+    let path = "Results/Unsteady/Summary/Volume Accounting/Volume Accounting 2D/Mesh";
+    let h5 = H5::open(out).unwrap();
+    h5.attrs(path).unwrap()["Error Percent"].as_f64().unwrap()
+}
+
+/// The water surface of every cell at the end of a run.
+fn final_stages(out: &Path) -> Vec<f32> {
+    let rows = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series";
+    let path = format!("{rows}/2D Flow Areas/Mesh/Water Surface");
+    let (shape, values) = H5::open(out).unwrap().f32_array(&path).unwrap();
+    values[values.len() - shape[1] as usize..].to_vec()
+}
+
+/// Correction ND-4. Cells that drain below their bed make water in HEC-RAS and in the default run,
+/// which says so; with the flag the balance closes, and the run names the correction.
+#[test]
+fn drained_cells_make_water_only_without_the_correction() {
+    let scratch = Scratch::new("drying-mass");
+    // The inflow stops, and a steep outlet asks its cells for more water than they hold.
+    let mut flow = vec![300.0; 8];
+    flow.resize(ROWS, 0.0);
+    let flag = "--correct-drying-cell-mass";
+    for theta in [0.6_f32, 1.0] {
+        for by_courant in [false, true] {
+            let name = format!("{theta}-{by_courant}");
+            let mut file = plan(&flow);
+            let values = Attr::numbers("2D Theta", F32, 1, theta.to_le_bytes().to_vec());
+            channel::set(&mut file, channel::PARAMETERS, values);
+            let mut datasets = file.datasets.iter_mut();
+            let outlet = datasets.find(|d| d.name.contains("Normal Depths")).unwrap();
+            outlet.data = 1.0_f32.to_le_bytes().to_vec();
+            if by_courant {
+                courant(&mut file);
+            }
+            let plan = write_plan(&scratch.path(&name), &file);
+            let [native, kept] =
+                ["native", "kept"].map(|kind| scratch.path(&format!("{name}-{kind}.hdf")));
+
+            let ended = solve(&plan, &native, &[], &[]);
+            assert!(ended.written(), "{name}: {}", ended.stderr);
+            let error = volume_error_percent(&native);
+            let warned = ended.stderr.contains("the water balance is off by");
+            assert_eq!(warned, error >= 0.1, "{name}: {error} %, {}", ended.stderr);
+            if theta < 1.0 && !by_courant {
+                assert!(warned, "{name}: {error} %");
+                assert!(ended.stderr.contains(flag));
+            }
+
+            let ended = solve(&plan, &kept, &[flag], &[]);
+            assert!(ended.written(), "{name}: {}", ended.stderr);
+            assert_eq!(final_stages(&kept), final_stages(&native), "{name}");
+            let error = volume_error_percent(&kept);
+            assert!(error < 1e-5, "{name}: {error} % with the correction");
+            assert!(
+                !ended.stderr.contains("the water balance is off by"),
+                "{}",
+                ended.stderr
+            );
+            let listed = ended.report["corrections"].as_array().unwrap();
+            assert!(
+                listed
+                    .iter()
+                    .any(|c| c.as_str().unwrap().starts_with("ND-4")),
+                "{name}: {listed:?}"
+            );
+        }
+    }
+
+    // SWE-ELM steps are not corrected.
+    let mut waves = plan(&flow);
+    channel::swe(&mut waves);
+    let waves = write_plan(&scratch.path("swe"), &waves);
+    let out = scratch.path("swe.hdf");
+    let opt_in = ["--allow-unqualified-feature", channel::SWE_KEY, flag];
+    let ended = solve(&waves, &out, &opt_in, &[]);
+    let key = json!("correction.drying_cell_mass");
+    assert_eq!((ended.code, ended.refusal()), (Some(3), &key));
+    assert!(!out.exists());
+}
+
 /// The opt-in of an SWE-ELM normal-depth line is named, so that a run records it, on an area with a
 /// connection as on one without.
 #[test]
@@ -268,7 +351,7 @@ fn a_connection_does_not_hide_the_normal_depth_opt_in() {
         }
         let plan = write_plan(&scratch.path(&format!("plan-{connection}")), &file);
         let done = common::cli()
-            .args(["capabilities", text(&plan)])
+            .args(["capabilities", text(&plan), "--qualified-only"])
             .output()
             .unwrap();
         let told = String::from_utf8_lossy(&[done.stdout, done.stderr].concat()).into_owned();

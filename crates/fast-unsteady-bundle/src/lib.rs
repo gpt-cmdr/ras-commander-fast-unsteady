@@ -15,10 +15,12 @@
 pub mod boundary_plan;
 pub mod breach;
 pub mod capability;
+pub mod dss_request;
 pub mod execution_nodes;
 pub mod hdf;
 pub mod lateral_inflow;
 pub mod lateral_weir;
+pub mod node_index;
 pub mod omitted_outputs;
 pub mod pool;
 pub mod precipitation_hydrograph;
@@ -145,6 +147,13 @@ pub struct BundleSummary {
     pub boundary_conditions: BTreeMap<String, Vec<String>>,
     pub boundary_sidecar: SidecarInfo,
     pub execution_sidecar: SidecarInfo,
+    /// Boundary-condition lines whose `Node Index` is that of no 2D flow area ([`node_index`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unloaded_boundary_lines: Vec<String>,
+    /// Intervals on which the plan HDF and the `.b##` disagree. HEC-RAS reads the `.b##`, and so
+    /// does [`PlanInfo`]; each entry says so for one interval.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub interval_notes: Vec<String>,
     pub validation: Vec<Check>,
 }
 
@@ -152,6 +161,10 @@ pub struct BundleSummary {
 pub struct Bundle {
     pub h5: H5,
     pub summary: BundleSummary,
+    /// Apply [`BundleSummary::unloaded_boundary_lines`] as well (native defect ND-5).
+    every_boundary_line: bool,
+    /// Boundary-condition lines numbered for another 2D flow area, by path, with the refusal.
+    other_area: BTreeMap<String, String>,
     /// Process-unique identity of this open (see [`Bundle::instance`]).
     instance: u64,
     /// The values shared with the other users of a pooled bundle ([`pool`]).
@@ -159,6 +172,8 @@ pub struct Bundle {
     /// The values shared with the pooled bundles whose `Geometry` group is identical to this
     /// one's ([`Bundle::shared_geometry`]); only in a pool that shares geometry.
     geometry_slots: Option<std::sync::Arc<pool::Slots>>,
+    geometry_id: u64,
+    topology_slots: Option<std::sync::Arc<pool::Slots>>,
 }
 
 /// Splits `<stem>.p##.tmp.hdf` or `<stem>.p##.hdf` into (stem, plan number, kind).
@@ -230,6 +245,52 @@ impl BundleSummary {
     }
 }
 
+/// Take the computation and mapping intervals from the `.b##`, as HEC-RAS 7.0.2 does: a run whose
+/// plan HDF says otherwise follows the `.b##`. Interfaces write both alike; tools that edit or
+/// merge plans may not. The attributes of the plan HDF count only when the `.b##` has no such
+/// record. Returns one note for each interval that differs.
+fn intervals_from_sidecar(
+    plan: &mut PlanInfo,
+    sidecar: &SidecarInfo,
+) -> Result<Vec<String>, BundleError> {
+    let file = sidecar
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if sidecar.mapping_interval.as_deref() == Some("") {
+        return Err(BundleError::Read(format!(
+            "{file}: the mapping interval (last field under 'Computation Level Output') is blank; \
+             HEC-RAS then writes every computation step, which is not supported"
+        )));
+    }
+    let mut notes = Vec::new();
+    for (name, attribute, ours, theirs) in [
+        (
+            "computation interval",
+            "Computation Time Step Base",
+            &mut plan.computation_interval,
+            &sidecar.computation_interval,
+        ),
+        (
+            "mapping interval",
+            "Base Output Interval",
+            &mut plan.output_interval,
+            &sidecar.mapping_interval,
+        ),
+    ] {
+        let Some(theirs) = theirs else { continue };
+        if !ours.is_empty() && !ours.trim().eq_ignore_ascii_case(theirs) {
+            notes.push(format!(
+                "the {name} is {theirs} in {file} and {ours} in the plan HDF ({attribute}); \
+                 HEC-RAS reads {file}, so this run uses {theirs}"
+            ));
+            theirs.clone_into(ours);
+        }
+    }
+    Ok(notes)
+}
+
 impl Bundle {
     /// Opens the bundle around a plan HDF. `geometry_token` is the solver's `x##` argument
     /// (`x03` or `03`); when `None`, it comes from `Plan Information/Geometry Filename`.
@@ -275,7 +336,7 @@ impl Bundle {
         let geometry_attrs = h5.attrs("Geometry")?;
         let event_attrs = h5.attrs("Event Conditions")?;
 
-        let plan = PlanInfo {
+        let mut plan = PlanInfo {
             plan_name: text(&info, "Plan Name"),
             plan_short_id: text(&info, "Plan ShortID"),
             plan_title: text(&info, "Plan Title"),
@@ -308,6 +369,7 @@ impl Bundle {
         let x_path = sidecar_path(dir, &stem, &format!("x{geometry_number}"))?;
         let boundary_sidecar = sidecar::identify(&b_path, SidecarKind::Boundary)?;
         let execution_sidecar = sidecar::identify(&x_path, SidecarKind::Execution)?;
+        let interval_notes = intervals_from_sidecar(&mut plan, &boundary_sidecar)?;
 
         let cross_sections = h5
             .shape("Geometry/Cross Sections/Attributes")?
@@ -320,6 +382,15 @@ impl Bundle {
             let (_, sets) = h5.members(&format!("{bc_root}/{g}"))?;
             boundary_conditions.insert(g, sets);
         }
+        // Only plans without cross sections were compared with HEC-RAS on this.
+        let node_index::Misnumbered {
+            no_area: unloaded_boundary_lines,
+            other_area,
+        } = if cross_sections == 0 {
+            node_index::Misnumbered::read(&h5, bc_root, &boundary_conditions)?
+        } else {
+            Default::default()
+        };
 
         let file_version = text(&root, "File Version");
         let mut checks = Vec::new();
@@ -439,6 +510,8 @@ impl Bundle {
             boundary_conditions,
             boundary_sidecar,
             execution_sidecar,
+            unloaded_boundary_lines,
+            interval_notes,
             validation: checks,
         };
         if summary.validation.iter().any(|c| !c.ok) {
@@ -450,9 +523,13 @@ impl Bundle {
         Ok(Self {
             h5,
             summary,
+            every_boundary_line: false,
+            other_area,
             instance,
             slots: None,
             geometry_slots: None,
+            geometry_id: instance,
+            topology_slots: None,
         })
     }
 
@@ -461,6 +538,38 @@ impl Bundle {
     /// routing) is never reused for another open whose files may have changed.
     pub fn instance(&self) -> u64 {
         self.instance
+    }
+
+    /// Apply every boundary-condition line, also those HEC-RAS leaves out (native defect ND-5).
+    /// Call it before anything reads the boundary conditions.
+    pub fn apply_every_boundary_line(&mut self) {
+        self.every_boundary_line = true;
+    }
+
+    /// Whether a run leaves out the boundary-condition line at `path`, as HEC-RAS does
+    /// ([`node_index`]).
+    pub fn leaves_out(&self, path: &str) -> bool {
+        !self.every_boundary_line
+            && self
+                .summary
+                .unloaded_boundary_lines
+                .iter()
+                .any(|line| line == path)
+    }
+
+    /// Refuses a boundary-condition line at `path` that is numbered for another 2D flow area.
+    pub fn check_line_number(&self, path: &str) -> Result<(), String> {
+        self.other_area
+            .get(path)
+            .map_or(Ok(()), |text| Err(format!("{path}: {text}")))
+    }
+
+    /// The warning of a plan with boundary-condition lines a run leaves out.
+    pub fn boundary_line_warning(&self) -> Option<String> {
+        node_index::warning(
+            &self.summary.unloaded_boundary_lines,
+            self.every_boundary_line,
+        )
     }
 
     /// Cross-section identities (River, Reach, RS, Name) in geometry order.

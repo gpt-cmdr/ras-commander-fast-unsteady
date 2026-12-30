@@ -5,7 +5,8 @@
 //! It is never inferred from the solver name. A combination the table does not list reports
 //! `unqualified`, and so does any solve that uses an unqualified feature, a feature in
 //! [`UNQUALIFIED_FEATURES`], a feature its entry excludes, or a feature outside the list of an
-//! entry that has one.
+//! entry that has one. A solve that corrected a native defect is `unqualified` too: the tiers
+//! grade runs that reproduce HEC-RAS, defects included.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -47,12 +48,33 @@ pub const L2_CAPPED_FEATURES: [&str; 9] = [
 /// the converted tables of an SI plan in binary64, and its SI run differs from that
 /// computation in the thin-film cells of rain-on-grid plans and in SWE-ELM plans by more than
 /// the L2 bounds (docs/si-units.md).
-pub const UNQUALIFIED_FEATURES: [(&str, &str); 1] = [(
-    "units.si",
-    "an SI Units plan is solved as HEC-RAS solves the same plan written in US Customary units; \
-     native keeps the converted tables of its SI run in double precision, and the graded SI \
-     plans are not all within the L2 bounds of that run (docs/si-units.md)",
-)];
+///
+/// [`REDONE_STEPS`]: known only when the run is over.
+pub const UNQUALIFIED_FEATURES: [(&str, &str); 2] = [
+    (
+        "units.si",
+        "an SI Units plan is solved as HEC-RAS solves the same plan written in US Customary \
+         units; native keeps the converted tables of its SI run in double precision, and the \
+         graded SI plans are not all within the L2 bounds of that run (docs/si-units.md)",
+    ),
+    REDONE_STEPS,
+];
+
+/// The `feature` that `accuracy_tier_cap` names on a run that took steps again in smaller pieces
+/// because they did not converge, and the reason.
+pub const REDONE_STEPS: (&str, &str) = (
+    "steps.redone",
+    "steps that did not converge were taken again in smaller pieces, where HEC-RAS accepts them \
+     as they are; the tiers grade runs that repeat HEC-RAS step by step (--follow-ras-exactly, \
+     docs/converged-steps.md)",
+);
+
+/// The `feature` that `accuracy_tier_cap` names on a corrected run, and the reason.
+pub const CORRECTED: (&str, &str) = (
+    "corrections",
+    "the run corrected a native defect, so it differs from HEC-RAS on purpose; every graded run \
+     reproduces the defects (docs/native-defects.md)",
+);
 
 /// The reason an entry's feature list gives for a feature outside it.
 pub const OUTSIDE_ENTRY_REASON: &str =
@@ -200,8 +222,32 @@ pub const L2_ONLY_DATASETS: &[(&str, &str)] = &[(
 /// Adds `accuracy_tier`, `accuracy_platform` and `accuracy_tier_evidence` to an engine
 /// report that names its route and solver, `accuracy_tier_cap` when a used feature caps the
 /// tier at L2 or makes the solve unqualified, and `accuracy_l2_only_datasets` when the route
-/// declares dataset families L2-only. Other values are left unchanged.
-pub fn annotate(engine_report: &mut Value, unqualified_features: &[&str], used_features: &[&str]) {
+/// declares dataset families L2-only. Other values are left unchanged. `corrections` are the
+/// corrections of native defects the run applied; with any, no tier and no evidence is claimed.
+#[cfg(test)]
+pub fn annotate(
+    engine_report: &mut Value,
+    unqualified_features: &[&str],
+    used_features: &[&str],
+    corrections: &[String],
+) {
+    annotate_with_cn_loss_mode(
+        engine_report,
+        unqualified_features,
+        used_features,
+        corrections,
+        "windows",
+    );
+}
+
+/// As [`annotate`], also recording `cn_loss_mode` (`"windows"` or `"linux"`) in the tier inputs.
+pub fn annotate_with_cn_loss_mode(
+    engine_report: &mut Value,
+    unqualified_features: &[&str],
+    used_features: &[&str],
+    corrections: &[String],
+    cn_loss_mode: &str,
+) {
     let Some(obj) = engine_report.as_object() else {
         return;
     };
@@ -212,14 +258,19 @@ pub fn annotate(engine_report: &mut Value, unqualified_features: &[&str], used_f
         return;
     };
     let platform = platform();
-    let tier = tier_for_features(
-        route,
-        solver,
-        &platform,
-        unqualified_features,
-        used_features,
-    );
-    let evidence: Vec<Value> = if unqualified_features.is_empty() {
+    let corrected = !corrections.is_empty();
+    let tier = if corrected {
+        UNQUALIFIED
+    } else {
+        tier_for_features(
+            route,
+            solver,
+            &platform,
+            unqualified_features,
+            used_features,
+        )
+    };
+    let evidence: Vec<Value> = if unqualified_features.is_empty() && !corrected {
         lookup(route, solver, &platform)
             .map(|e| {
                 e.evidence
@@ -232,7 +283,9 @@ pub fn annotate(engine_report: &mut Value, unqualified_features: &[&str], used_f
         Vec::new()
     };
     let entry = lookup(route, solver, &platform);
-    let cap = if !unqualified_features.is_empty() {
+    let cap = if corrected {
+        Some((UNQUALIFIED, CORRECTED.0, CORRECTED.1))
+    } else if !unqualified_features.is_empty() {
         None
     } else if let Some((key, reason)) = disqualified_by(used_features) {
         Some((UNQUALIFIED, key, reason))
@@ -257,9 +310,17 @@ pub fn annotate(engine_report: &mut Value, unqualified_features: &[&str], used_f
         .filter(|(declared_route, _)| *declared_route == route)
         .map(|(_, statement)| *statement)
         .collect();
+    let route = route.to_owned();
+    let solver = solver.to_owned();
     engine_report["accuracy_tier"] = json!(tier);
     engine_report["accuracy_platform"] = json!(platform);
     engine_report["accuracy_tier_evidence"] = json!(evidence);
+    engine_report["accuracy_tier_inputs"] = json!({
+        "route": route,
+        "solver": solver,
+        "platform": platform,
+        "cn_loss_mode": cn_loss_mode,
+    });
     if let Some((tier, key, reason)) = cap {
         engine_report["accuracy_tier_cap"] = json!({
             "tier": tier,
@@ -424,7 +485,7 @@ mod tests {
     fn the_diffusion_wave_route_declares_percent_active_cells_l2_only() {
         for unqualified in [&[][..], &["plan.breach"][..]] {
             let mut report = json!({"route": "2d_diffusion_wave", "solver": "mkl"});
-            annotate(&mut report, unqualified, &[]);
+            annotate(&mut report, unqualified, &[], &[]);
             let declared = report["accuracy_l2_only_datasets"]
                 .as_array()
                 .expect("a declared L2-only list");
@@ -445,7 +506,7 @@ mod tests {
     fn other_routes_declare_no_l2_only_datasets() {
         for route in ["fd1d", "fv1d", "fv1d_crossings", "2d_swe_elm"] {
             let mut report = json!({"route": route, "solver": "mkl"});
-            annotate(&mut report, &[], &[]);
+            annotate(&mut report, &[], &[], &[]);
             assert!(report.get("accuracy_l2_only_datasets").is_none(), "{route}");
         }
     }
@@ -585,13 +646,20 @@ mod tests {
     #[test]
     fn annotate_adds_the_tier_fields() {
         let mut report = json!({"route": "2d_swe_elm", "solver": "mkl"});
-        annotate(&mut report, &[], &[]);
+        annotate(&mut report, &[], &[], &[]);
         let expected = tier("2d_swe_elm", "mkl", &platform(), &[]);
         assert_eq!(report["accuracy_tier"], expected);
         assert_eq!(report["accuracy_platform"], platform());
         assert!(report["accuracy_tier_evidence"].is_array());
+        assert_eq!(report["accuracy_tier_inputs"]["cn_loss_mode"], "windows");
+        let mut linux_report = json!({"route": "2d_diffusion_wave", "solver": "faer"});
+        annotate_with_cn_loss_mode(&mut linux_report, &[], &[], &[], "linux");
+        assert_eq!(
+            linux_report["accuracy_tier_inputs"]["cn_loss_mode"],
+            "linux"
+        );
         let mut null = Value::Null;
-        annotate(&mut null, &[], &[]);
+        annotate(&mut null, &[], &[], &[]);
         assert!(null.is_null());
     }
 
@@ -644,7 +712,7 @@ mod tests {
         );
         assert_eq!(capped_by(&[BROAD_SLUICE_KEY]), Some(BROAD_SLUICE_KEY));
         let mut report = json!({"route": fd.0, "solver": fd.1});
-        annotate(&mut report, &[], &[BROAD_SLUICE_KEY]);
+        annotate(&mut report, &[], &[BROAD_SLUICE_KEY], &[]);
         if lookup(fd.0, fd.1, &platform()).is_some_and(|e| e.tier == "L1") {
             assert_eq!(report["accuracy_tier"], "L2");
             assert_eq!(report["accuracy_tier_cap"]["feature"], BROAD_SLUICE_KEY);
@@ -658,6 +726,26 @@ mod tests {
             tier_for_features(fd.0, "no-such-solver", fd.2, &none, &[BROAD_SLUICE_KEY]),
             UNQUALIFIED
         );
+    }
+
+    /// A breach or an ungated connection that runs without its opt-in reports no tier on any entry
+    /// of the diffusion-wave route, and says why.
+    #[test]
+    fn a_default_breach_or_levee_reports_no_tier() {
+        for e in table()
+            .entries
+            .iter()
+            .filter(|e| e.route == "2d_diffusion_wave" && e.tier != UNQUALIFIED)
+        {
+            for key in ["plan.breach", fast_unsteady_2d::same_mesh::OVERFLOW_KEY] {
+                assert_eq!(
+                    tier_for_features(&e.route, &e.solver, &e.platform, &[], &[key]),
+                    UNQUALIFIED,
+                    "{e:?}"
+                );
+                assert_eq!(e.outside(&[key]).map(|(used, _)| used), Some(key));
+            }
+        }
     }
 
     /// An SI plan reports unqualified on every route entry, with the reason, and an
@@ -685,16 +773,28 @@ mod tests {
         assert!(disqualified_by(&["units.us_customary"]).is_none());
 
         let mut report = json!({"route": "2d_diffusion_wave", "solver": "mkl"});
-        annotate(&mut report, &[], &[SI_UNITS_KEY, "event.2d_rainfall"]);
+        annotate(&mut report, &[], &[SI_UNITS_KEY, "event.2d_rainfall"], &[]);
         assert_eq!(report["accuracy_tier"], UNQUALIFIED);
         assert_eq!(report["accuracy_tier_cap"]["tier"], UNQUALIFIED);
         assert_eq!(report["accuracy_tier_cap"]["feature"], SI_UNITS_KEY);
         assert_eq!(report["accuracy_tier_cap"]["reason"], reason);
 
         let mut opted = json!({"route": "2d_diffusion_wave", "solver": "mkl"});
-        annotate(&mut opted, &["plan.breach"], &[SI_UNITS_KEY]);
+        annotate(&mut opted, &["plan.breach"], &[SI_UNITS_KEY], &[]);
         assert_eq!(opted["accuracy_tier"], UNQUALIFIED);
         assert!(opted.get("accuracy_tier_cap").is_none());
+    }
+
+    /// A run that redid steps is not one the evidence rows graded, and says why.
+    #[test]
+    fn a_solve_with_redone_steps_is_unqualified_with_its_reason() {
+        let (key, reason) = REDONE_STEPS;
+        let mut report = json!({"route": "2d_diffusion_wave", "solver": "faer"});
+        annotate(&mut report, &[], &["event.2d_rainfall", key], &[]);
+        assert_eq!(report["accuracy_tier"], UNQUALIFIED);
+        assert_eq!(report["accuracy_tier_cap"]["feature"], key);
+        assert_eq!(report["accuracy_tier_cap"]["reason"], reason);
+        assert!(reason.contains(fast_unsteady_2d::route::FOLLOW_RAS_EXACTLY_FLAG));
     }
 
     /// An entry with a feature list qualifies only the features its rows exercised.
@@ -933,10 +1033,35 @@ mod tests {
         }
     }
 
+    /// Every entry of the table, whatever its tier: a corrected run claims none.
+    #[test]
+    fn a_corrected_run_has_no_tier_and_no_evidence() {
+        let nd4 =
+            ["ND-4 draining diffusion-wave cells give no more water than they hold".to_owned()];
+        let platform = platform();
+        let mut graded = 0;
+        for e in table().entries.iter().filter(|e| e.platform == platform) {
+            let report = json!({"route": e.route, "solver": e.solver});
+            let used: Vec<&str> = e.features.iter().map(String::as_str).collect();
+            let (mut plain, mut corrected) = (report.clone(), report);
+            annotate(&mut plain, &[], &used, &[]);
+            annotate(&mut corrected, &[], &used, &nd4);
+            graded += usize::from(plain["accuracy_tier"] != UNQUALIFIED);
+            assert_eq!(corrected["accuracy_tier"], UNQUALIFIED, "{e:?}");
+            assert_eq!(corrected["accuracy_tier_evidence"], json!([]), "{e:?}");
+            let cap = &corrected["accuracy_tier_cap"];
+            assert_eq!(cap["feature"], "corrections", "{e:?}");
+            assert_eq!(cap["tier"], UNQUALIFIED, "{e:?}");
+        }
+        if ["windows-x86_64", "linux-x86_64"].contains(&platform.as_str()) {
+            assert!(graded > 0, "the table grades no combination on {platform}");
+        }
+    }
+
     #[test]
     fn annotate_records_the_l2_cap() {
         let mut report = json!({"route": "2d_diffusion_wave", "solver": "mkl"});
-        annotate(&mut report, &[], &["event.2d_rainfall"]);
+        annotate(&mut report, &[], &["event.2d_rainfall"], &[]);
         // Windows caps the L1 entry at L2. The Linux entry excludes rain on grid, so the solve
         // is unqualified there with the entry's reason. A platform without an entry has no cap.
         match lookup("2d_diffusion_wave", "mkl", &platform()) {
@@ -955,7 +1080,7 @@ mod tests {
             _ => assert!(report.get("accuracy_tier_cap").is_none()),
         }
         let mut plain = json!({"route": "2d_diffusion_wave", "solver": "mkl"});
-        annotate(&mut plain, &[], &[]);
+        annotate(&mut plain, &[], &[], &[]);
         assert!(plain.get("accuracy_tier_cap").is_none());
     }
 }

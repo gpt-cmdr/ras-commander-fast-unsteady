@@ -1,5 +1,6 @@
 [
  {
+  "row": 1,
   "source": "HEC",
   "project": "JunctionHydraulics",
   "prj": "JunctionHydraulics",
@@ -13,6 +14,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 2,
   "source": "HEC",
   "project": "3ReachUnsteady",
   "prj": "3ReachUnsteady",
@@ -26,6 +28,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 3,
   "source": "HEC",
   "project": "JunctionHydraulics",
   "prj": "JunctionHydraulics",
@@ -39,6 +42,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 4,
   "source": "HEC",
   "project": "3ReachUnsteady",
   "prj": "3ReachUnsteady",
@@ -52,6 +56,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 5,
   "source": "HEC",
   "project": "Culverts with Flap Gates",
   "prj": "CulvertFlap",
@@ -65,6 +70,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 6,
   "source": "HEC",
   "project": "Culvert Hydraulics",
   "prj": "Beav_Culvert",
@@ -78,6 +84,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 7,
   "source": "HEC",
   "project": "Internal Stage and Flow Boundary",
   "prj": "IBStageFlowTest",
@@ -91,6 +98,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 8,
   "source": "HEC",
   "project": "Inline Structure with Gated Spillways",
   "prj": "Inline_3Gates",
@@ -104,6 +112,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 9,
   "source": "HEC",
   "project": "JunctionHydraulics",
   "prj": "JunctionHydraulics",
@@ -117,6 +126,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 10,
   "source": "HEC",
   "project": "JunctionHydraulics",
   "prj": "JunctionHydraulics",
@@ -130,6 +140,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 11,
   "source": "HEC",
   "project": "Lateral Structure with Culverts",
   "prj": "LatWeirCulverts",
@@ -143,6 +154,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 12,
   "source": "HEC",
   "project": "Overflow Gates (App Guide Ex 21)",
   "prj": "Overflow",
@@ -156,6 +168,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 13,
   "source": "HEC",
   "project": "Overflow Gates (App Guide Ex 21)",
   "prj": "Overflow",
@@ -169,6 +182,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 14,
   "source": "HEC",
   "project": "Overflow Gates (App Guide Ex 21)",
   "prj": "Overflow",
@@ -182,6 +196,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 15,
   "source": "HEC",
   "project": "Overflow Gates (App Guide Ex 21)",
   "prj": "Overflow",
@@ -195,6 +210,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 16,
   "source": "HEC",
   "project": "Storage Area Hydraulic Connection",
   "prj": "Beaver_LS_SAConn",
@@ -208,6 +224,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 17,
   "source": "HEC",
   "project": "Lateral Structure with Gates",
   "prj": "TwoGateGrps",
@@ -221,6 +238,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 18,
   "source": "HEC",
   "project": "Unsteady Flow Encroachment",
   "prj": "UnsteadyEncroachment",
@@ -234,6 +252,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 19,
   "source": "HEC",
   "project": "Bridge Hydraulics",
   "prj": "beaver",
@@ -247,6 +266,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 20,
   "source": "HEC",
   "project": "HagerLatWeir (App Guide Ex 20)",
   "prj": "HagerLatWeir",
@@ -260,6 +280,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 21,
   "source": "HEC",
   "project": "HagerLatWeir (App Guide Ex 20)",
   "prj": "HagerLatWeir",
@@ -273,6 +294,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 22,
   "source": "HEC",
   "project": "HagerLatWeir (App Guide Ex 20)",
   "prj": "HagerLatWeir",
@@ -286,6 +308,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 23,
   "source": "HEC",
   "project": "UngagedAreaInflows",
   "prj": "Ungaged_area",
@@ -299,6 +322,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 24,
   "source": "HEC",
   "project": "Lateral Structure Overflow Weir",
   "prj": "LatMultXS",
@@ -312,6 +336,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 25,
   "source": "HEC",
   "project": "Diamond (App Guide Ex 17)",
   "prj": "Diamond",
@@ -325,6 +350,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 26,
   "source": "HEC",
   "project": "Elevation Controlled Gates",
   "prj": "ElevControledGates",
@@ -338,6 +364,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 27,
   "source": "HEC",
   "project": "Mixed Flow Regime",
   "prj": "MixedFlow",
@@ -351,6 +378,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 28,
   "source": "HEC",
   "project": "Hydrologic Routing (App Guide Ex 19)",
   "prj": "ModPulsRoutingTes",
@@ -364,6 +392,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 29,
   "source": "HEC",
   "project": "Overflow Gates (App Guide Ex 21)",
   "prj": "Overflow",
@@ -377,6 +406,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 30,
   "source": "HEC",
   "project": "Overflow Gates (App Guide Ex 21)",
   "prj": "Overflow",
@@ -390,6 +420,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 31,
   "source": "HEC",
   "project": "Pumping Station",
   "prj": "Pumps",
@@ -403,6 +434,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 32,
   "source": "HEC",
   "project": "Rule Operations",
   "prj": "RuleTimeofDay",
@@ -416,6 +448,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 33,
   "source": "HEC",
   "project": "Rule Operations",
   "prj": "RuleAndTimeSeries",
@@ -429,6 +462,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 34,
   "source": "HEC",
   "project": "Rule Operations",
   "prj": "RulePoolAndLat",
@@ -442,6 +476,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 35,
   "source": "HEC",
   "project": "Rule Operations",
   "prj": "Canal",
@@ -455,6 +490,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 36,
   "source": "HEC",
   "project": "3ReachUnsteady (FV derivative)",
   "prj": "3ReachUnsteady",
@@ -468,6 +504,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 37,
   "source": "HEC",
   "project": "JunctionHydraulics (FV derivative)",
   "prj": "JunctionHydraulics",
@@ -481,6 +518,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 38,
   "source": "HEC",
   "project": "Mixed Flow Regime (FV derivative)",
   "prj": "MixedFlow",
@@ -494,6 +532,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 39,
   "source": "HEC",
   "project": "HagerLatWeir (App Guide Ex 20) (FV derivative)",
   "prj": "HagerLatWeir",
@@ -507,6 +546,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 40,
   "source": "HEC",
   "project": "3ReachUnsteady (FV derivative)",
   "prj": "3ReachUnsteady",
@@ -520,6 +560,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 41,
   "source": "HEC",
   "project": "JunctionHydraulics (FV derivative)",
   "prj": "JunctionHydraulics",
@@ -533,6 +574,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 42,
   "source": "HEC",
   "project": "JunctionHydraulics (FV derivative)",
   "prj": "JunctionHydraulics",
@@ -546,6 +588,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 43,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative)",
   "prj": "Chippewa_2D",
@@ -559,6 +602,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 44,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, 4-h window)",
   "prj": "Chippewa_2D",
@@ -572,6 +616,7 @@
   "as_of": "2026-12-05"
  },
  {
+  "row": 45,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, uniform gridded rain)",
   "prj": "Chippewa_2D",
@@ -585,6 +630,7 @@
   "as_of": "2026-12-05"
  },
  {
+  "row": 46,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, gridded rain, SCS curve-number infiltration)",
   "prj": "Chippewa_2D",
@@ -598,6 +644,7 @@
   "as_of": "2026-12-06"
  },
  {
+  "row": 47,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, gridded rain, SCS curve number with percent impervious)",
   "prj": "Chippewa_2D",
@@ -611,6 +658,7 @@
   "as_of": "2026-12-06"
  },
  {
+  "row": 48,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, uniform gridded rain, Courant stepping)",
   "prj": "Chippewa_2D",
@@ -624,6 +672,7 @@
   "as_of": "2026-12-05"
  },
  {
+  "row": 49,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative; 6.6 rule set)",
   "prj": "Chippewa_2D",
@@ -637,6 +686,7 @@
   "as_of": "2026-12-05"
  },
  {
+  "row": 50,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (breach-disabled, 6.6 one-core bundle and native)",
   "prj": "BaldEagleDamBrk",
@@ -650,6 +700,7 @@
   "as_of": "2026-12-05"
  },
  {
+  "row": 51,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (breach-disabled derivative; 6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -663,6 +714,7 @@
   "as_of": "2026-12-05"
  },
  {
+  "row": 52,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (breach-disabled derivative)",
   "prj": "BaldEagleDamBrk",
@@ -676,6 +728,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 53,
   "source": "HEC",
   "project": "Muncie (breach-disabled derivative)",
   "prj": "Muncie",
@@ -689,6 +742,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 54,
   "source": "HEC",
   "project": "Muncie (breach-disabled derivative)",
   "prj": "Muncie",
@@ -702,6 +756,7 @@
   "as_of": "2026-12-06"
  },
  {
+  "row": 55,
   "source": "HEC",
   "project": "Muncie",
   "prj": "Muncie",
@@ -715,6 +770,7 @@
   "as_of": "2026-12-22"
  },
  {
+  "row": 56,
   "source": "HEC",
   "project": "Muncie",
   "prj": "Muncie",
@@ -728,6 +784,7 @@
   "as_of": "2026-12-01"
  },
  {
+  "row": 57,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D",
   "prj": "BaldEagleDamBrk",
@@ -741,6 +798,7 @@
   "as_of": "2026-12-22"
  },
  {
+  "row": 58,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D",
   "prj": "BaldEagleDamBrk",
@@ -754,6 +812,7 @@
   "as_of": "2026-12-22"
  },
  {
+  "row": 59,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (breach-disabled, historical 7.0.2 one-core bundle and native)",
   "prj": "BaldEagleDamBrk",
@@ -767,6 +826,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 60,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (stock, paired 7.0.2 one-core bundle and native)",
   "prj": "BaldEagleDamBrk",
@@ -780,6 +840,7 @@
   "as_of": "2026-12-06"
  },
  {
+  "row": 61,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (stock, 7.0.2 eight-core fallback bundle versus one-core native)",
   "prj": "BaldEagleDamBrk",
@@ -793,6 +854,7 @@
   "as_of": "2026-12-06"
  },
  {
+  "row": 62,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D",
   "prj": "BaldEagleDamBrk",
@@ -806,6 +868,7 @@
   "as_of": "2026-12-01"
  },
  {
+  "row": 63,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D",
   "prj": "BaldEagleDamBrk",
@@ -819,6 +882,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 64,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D",
   "prj": "BaldEagleDamBrk",
@@ -832,6 +896,7 @@
   "as_of": "2026-12-06"
  },
  {
+  "row": 65,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D",
   "prj": "BaldEagleDamBrk",
@@ -845,6 +910,7 @@
   "as_of": "2026-12-01"
  },
  {
+  "row": 66,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D",
   "prj": "BaldEagleDamBrk",
@@ -858,6 +924,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 67,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (2D bridges DW derivative)",
   "prj": "BaldEagleDamBrk",
@@ -871,6 +938,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 68,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (2D bridges SWE-ELM derivative)",
   "prj": "BaldEagleDamBrk",
@@ -884,6 +952,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 69,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off SWE-ELM derivative)",
   "prj": "Chippewa_2D",
@@ -897,6 +966,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 70,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (p03 derivative, breach and calibration region cleared)",
   "prj": "BaldEagleDamBrk",
@@ -910,6 +980,7 @@
   "as_of": "2026-12-25"
  },
  {
+  "row": 71,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (breach-disabled SWE-ELM derivative)",
   "prj": "BaldEagleDamBrk",
@@ -923,6 +994,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 72,
   "source": "ScienceBase",
   "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "ToroNegroLowerReach",
@@ -936,6 +1008,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 73,
   "source": "ScienceBase",
   "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "ToroNegroLowerReach",
@@ -949,6 +1022,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 74,
   "source": "ScienceBase",
   "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "ToroNegroLowerReach",
@@ -962,6 +1036,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 75,
   "source": "ScienceBase",
   "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "ToroNegroLowerReach",
@@ -975,6 +1050,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 76,
   "source": "ScienceBase",
   "project": "Rio Toro Negro Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "ToroNegroLowerReach",
@@ -988,6 +1064,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 77,
   "source": "ScienceBase",
   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "RioGrandeManatiLowerReach",
@@ -1001,6 +1078,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 78,
   "source": "ScienceBase",
   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "RioGrandeManatiLowerReach",
@@ -1014,6 +1092,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 79,
   "source": "ScienceBase",
   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "RioGrandeManatiLowerReach",
@@ -1027,6 +1106,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 80,
   "source": "ScienceBase",
   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "RioGrandeManatiLowerReach",
@@ -1040,6 +1120,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 81,
   "source": "ScienceBase",
   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "RioGrandeManatiLowerReach",
@@ -1053,6 +1134,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 82,
   "source": "ScienceBase",
   "project": "Rio Grande de Manati Lower Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "RioGrandeManatiLowerReach",
@@ -1066,6 +1148,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 83,
   "source": "ScienceBase",
   "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "RioToroNegroUpperReach",
@@ -1079,6 +1162,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 84,
   "source": "ScienceBase",
   "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "RioToroNegroUpperReach",
@@ -1092,6 +1176,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 85,
   "source": "ScienceBase",
   "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "RioToroNegroUpperReach",
@@ -1105,6 +1190,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 86,
   "source": "ScienceBase",
   "project": "Rio Toro Negro Upper Reach (USGS ScienceBase, Lago El Guineo PR)",
   "prj": "RioToroNegroUpperReach",
@@ -1118,6 +1204,7 @@
   "as_of": "2026-12-02"
  },
  {
+  "row": 87,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant)",
   "prj": "Chippewa_2D",
@@ -1131,6 +1218,7 @@
   "as_of": "2026-12-14"
  },
  {
+  "row": 88,
   "source": "HEC",
   "project": "Chippewa_2D (area precipitation hydrograph, uniform)",
   "prj": "Chippewa_2D",
@@ -1144,6 +1232,7 @@
   "as_of": "2026-12-14"
  },
  {
+  "row": 89,
   "source": "HEC",
   "project": "Chippewa_2D (area precipitation hydrograph, dry-start)",
   "prj": "Chippewa_2D",
@@ -1157,6 +1246,7 @@
   "as_of": "2026-12-14"
  },
  {
+  "row": 90,
   "source": "HEC",
   "project": "Chippewa_2D (area precipitation hydrograph, truncated)",
   "prj": "Chippewa_2D",
@@ -1170,6 +1260,7 @@
   "as_of": "2026-12-14"
  },
  {
+  "row": 91,
   "source": "HEC",
   "project": "Chippewa_2D (area precipitation hydrograph, zero-control)",
   "prj": "Chippewa_2D",
@@ -1183,6 +1274,7 @@
   "as_of": "2026-12-14"
  },
  {
+  "row": 92,
   "source": "HEC",
   "project": "Muncie (P7 active lateral exchange, FD + SWE-ELM)",
   "prj": "Muncie",
@@ -1196,6 +1288,7 @@
   "as_of": "2026-12-14"
  },
  {
+  "row": 93,
   "source": "HEC",
   "project": "Muncie (breach-disabled derivative, FV1D + DW opt-in plan.2d_with_fv1d)",
   "prj": "Muncie",
@@ -1209,6 +1302,7 @@
   "as_of": "2026-12-14"
  },
  {
+  "row": 94,
   "source": "HEC",
   "project": "3ReachUnsteady (derived: cross section Minor Loss)",
   "prj": "3ReachUnsteady",
@@ -1222,6 +1316,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 95,
   "source": "HEC",
   "project": "ContExp (Wine reference)",
   "prj": "ContExp",
@@ -1235,6 +1330,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 96,
   "source": "HEC",
   "project": "Chippewa_2D (derived: 2D WS max/RMS/stalling tolerances)",
   "prj": "Chippewa_2D",
@@ -1248,6 +1344,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 97,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant, SWE-ELM)",
   "prj": "Chippewa_2D",
@@ -1261,6 +1358,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 98,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant beside percent impervious)",
   "prj": "Chippewa_2D",
@@ -1274,6 +1372,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 99,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, gridded rain, curve number, restart at 00:50 mid-storm)",
   "prj": "Chippewa_2D",
@@ -1287,6 +1386,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 100,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, gridded rain, Green-Ampt)",
   "prj": "Chippewa_2D",
@@ -1300,6 +1400,7 @@
   "as_of": "2026-12-20"
  },
  {
+  "row": 101,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, gridded rain, Prior WS from a p01 result)",
   "prj": "Chippewa_2D",
@@ -1313,6 +1414,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 102,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (p15 derivative: dam, gate series, breach and reservoir starting elevation removed; one core)",
   "prj": "BaldEagleDamBrk",
@@ -1326,6 +1428,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 103,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (p13 derivative: dam, gate series, breaches, reservoir starting elevation and one area-to-pool connection removed; one core)",
   "prj": "BaldEagleDamBrk",
@@ -1339,6 +1442,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 104,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (p13 derivative with one 4 ft circular culvert through a lateral structure into LockHaven)",
   "prj": "BaldEagleDamBrk",
@@ -1352,6 +1456,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 105,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, gridded rain, curve number, Courant stepping, SWE-ELM)",
   "prj": "Chippewa_2D",
@@ -1365,6 +1470,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 106,
   "source": "HEC",
   "project": "BaldEagleDamBrk (derived: SWE-ELM, breach off, submerged pool gate)",
   "prj": "BaldEagleDamBrk",
@@ -1378,6 +1484,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 107,
   "source": "HEC",
   "project": "BaldEagleDamBrk (derived: SWE-ELM, stock piping breach)",
   "prj": "BaldEagleDamBrk",
@@ -1391,6 +1498,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 108,
   "source": "HEC",
   "project": "Chippewa_2D (derived: SWE-ELM, same-mesh weir with a piping breach)",
   "prj": "Chippewa_2D",
@@ -1404,6 +1512,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 109,
   "source": "HEC",
   "project": "BaldEagleDamBrk (derived: SWE-ELM, breaches off, calibration region removed)",
   "prj": "BaldEagleDamBrk",
@@ -1417,6 +1526,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 110,
   "source": "HEC",
   "project": "BaldEagleDamBrk (SWE-ELM, stock Dam and Upper Levee breaches; as authored and with the calibration region removed)",
   "prj": "BaldEagleDamBrk",
@@ -1430,6 +1540,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 111,
   "source": "HEC",
   "project": "Chippewa_2D (derived: same-mesh weir, mesh overflow, SWE-ELM)",
   "prj": "Chippewa_2D",
@@ -1443,6 +1554,7 @@
   "as_of": "2026-12-19"
  },
  {
+  "row": 112,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, SWE-LIA)",
   "prj": "Chippewa_2D",
@@ -1456,6 +1568,7 @@
   "as_of": "2026-12-20"
  },
  {
+  "row": 113,
   "source": "HEC",
   "project": "Contraction and Expansion (derived: inline gate replaced by culverts)",
   "prj": "ContExp",
@@ -1469,6 +1582,7 @@
   "as_of": "2026-12-20"
  },
  {
+  "row": 114,
   "source": "HEC",
   "project": "Unsteady Flow Encroachment",
   "prj": "UnsteadyEncroachment",
@@ -1482,6 +1596,7 @@
   "as_of": "2026-12-20"
  },
  {
+  "row": 115,
   "source": "HEC",
   "project": "Pumping Station (derived: curve, ramps, operation rules)",
   "prj": "Pumps",
@@ -1495,6 +1610,7 @@
   "as_of": "2026-12-20"
  },
  {
+  "row": 116,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, gridded rain, deficit and constant, constant evapotranspiration)",
   "prj": "Chippewa_2D",
@@ -1508,6 +1624,7 @@
   "as_of": "2026-12-20"
  },
  {
+  "row": 117,
   "source": "HEC",
   "project": "BaldEagleDamBrk (derived: diffusion wave, two-mesh Dam breach)",
   "prj": "BaldEagleDamBrk",
@@ -1521,6 +1638,7 @@
   "as_of": "2026-12-20"
  },
  {
+  "row": 118,
   "source": "HEC",
   "project": "BaldEagleDamBrk (derived: diffusion wave, storage-area Dam or Upper Levee breach)",
   "prj": "BaldEagleDamBrk",
@@ -1534,6 +1652,7 @@
   "as_of": "2026-12-20"
  },
  {
+  "row": 119,
   "source": "HEC",
   "project": "BaldEagleDamBrk (derived: diffusion wave, same-mesh Sayers Dam breach)",
   "prj": "BaldEagleDamBrk",
@@ -1547,6 +1666,7 @@
   "as_of": "2026-12-25"
  },
  {
+  "row": 120,
   "source": "HEC",
   "project": "BaldEagleDamBrk (derived: diffusion wave, Upper Levee breach beside the storage-area Dam)",
   "prj": "BaldEagleDamBrk",
@@ -1560,6 +1680,7 @@
   "as_of": "2026-12-20"
  },
  {
+  "row": 121,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative, SWE-LIA, VRAM-resident GPU engine)",
   "prj": "Chippewa_2D",
@@ -1573,6 +1694,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 122,
   "source": "HEC",
   "project": "Chippewa_2D (SWE-ELM derivatives, VRAM-resident GPU engine)",
   "prj": "Chippewa_2D",
@@ -1586,6 +1708,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 123,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (breach-disabled SWE-ELM derivative, VRAM-resident GPU engine)",
   "prj": "BaldEagleDamBrk",
@@ -1599,6 +1722,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 124,
   "source": "HEC",
   "project": "UngagedAreaInflows (multi-step warm-up derivative)",
   "prj": "Ungaged_area",
@@ -1612,6 +1736,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 125,
   "source": "HEC",
   "project": "JunctionHydraulics (multi-step warm-up derivative)",
   "prj": "JunctionHydraulics",
@@ -1625,6 +1750,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 126,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (1D storage-area network with breaches)",
   "prj": "BaldEagleDamBrk",
@@ -1638,6 +1764,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 127,
   "source": "ScienceBase",
   "project": "Kalamazoo River MI (USGS ScienceBase, zero 1D-2D warm-up step)",
   "prj": "kalamazoo_trowbridg",
@@ -1651,6 +1778,7 @@
   "as_of": "2026-12-22"
  },
  {
+  "row": 128,
   "source": "ScienceBase",
   "project": "Kalamazoo River MI (USGS ScienceBase, zero 1D-2D warm-up step)",
   "prj": "kalamazoo_trowbridg",
@@ -1664,6 +1792,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 129,
   "source": "FEMA BLE",
   "project": "San Gabriel 503 (FEMA BLE 12070205, wet first precipitation ordinate)",
   "prj": "BLE_LBSG_503",
@@ -1677,6 +1806,7 @@
   "as_of": "2026-12-21"
  },
  {
+  "row": 130,
   "source": "Coastal qualification",
   "project": "GalIsWGalBay (derived, moving stage)",
   "prj": "GalIsWGalBay",
@@ -1690,6 +1820,7 @@
   "as_of": "2026-12-22"
  },
  {
+  "row": 131,
   "source": "Coastal qualification",
   "project": "GalIsWGalBay (derived, constant stage)",
   "prj": "GalIsWGalBay",
@@ -1703,6 +1834,7 @@
   "as_of": "2026-12-22"
  },
  {
+  "row": 132,
   "source": "HEC",
   "project": "Hydrologic Routing (App Guide Ex 19)",
   "prj": "ModPulsRoutingTes",
@@ -1716,6 +1848,7 @@
   "as_of": "2026-12-22"
  },
  {
+  "row": 133,
   "source": "HEC",
   "project": "Bald Eagle Creek (Balde_Eagle_Creek)",
   "prj": "BaldEagle",
@@ -1729,6 +1862,7 @@
   "as_of": "2026-12-22"
  },
  {
+  "row": 134,
   "source": "HEC",
   "project": "Contraction and Expansion",
   "prj": "ContExp",
@@ -1742,6 +1876,7 @@
   "as_of": "2026-12-22"
  },
  {
+  "row": 135,
   "source": "HEC",
   "project": "Contraction and Expansion",
   "prj": "ContExp",
@@ -1755,6 +1890,7 @@
   "as_of": "2026-12-22"
  },
  {
+  "row": 136,
   "source": "HEC",
   "project": "Baxter (RAS Mapper example)",
   "prj": "Baxter",
@@ -1768,6 +1904,7 @@
   "as_of": "2026-12-22"
  },
  {
+  "row": 137,
   "source": "USGS ScienceBase",
   "project": "Silver Creek at Scott AFB (derived, internal flow lines)",
   "prj": "SAFB_RAS2D",
@@ -1781,6 +1918,7 @@
   "as_of": "2026-12-23"
  },
  {
+  "row": 138,
   "source": "HEC",
   "project": "BaldEagleDamBrk (derived, Use WS for Weir Reference = 0)",
   "prj": "BaldEagleDamBrk",
@@ -1794,6 +1932,7 @@
   "as_of": "2026-12-23"
  },
  {
+  "row": 139,
   "source": "Large-mesh qualification",
   "project": "Cummins2D (derived, 20 minutes of peak rain)",
   "prj": "Cummins2D",
@@ -1807,6 +1946,7 @@
   "as_of": "2026-12-25"
  },
  {
+  "row": 140,
   "source": "ScienceBase",
   "project": "Kalamazoo River MI (USGS ScienceBase, reference points)",
   "prj": "kalamazoo_trowbridg",
@@ -1820,6 +1960,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 141,
   "source": "ScienceBase",
   "project": "Kalamazoo River MI (USGS ScienceBase, output interval that does not divide the run)",
   "prj": "kalamazoo_trowbridg",
@@ -1833,6 +1974,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 142,
   "source": "ScienceBase",
   "project": "Kalamazoo River MI (USGS ScienceBase, output interval that does not divide the run)",
   "prj": "kalamazoo_trowbridg",
@@ -1846,6 +1988,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 143,
   "source": "ScienceBase",
   "project": "Kalamazoo River MI (USGS ScienceBase, output interval that does not divide the run)",
   "prj": "kalamazoo_trowbridg",
@@ -1859,6 +2002,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 144,
   "source": "HEC",
   "project": "Chippewa_2D (derived, output interval that does not divide the run)",
   "prj": "Chippewa_2D",
@@ -1872,6 +2016,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 145,
   "source": "HEC",
   "project": "Chippewa_2D (derived, HDF Write Warmup with 4 warm-up steps)",
   "prj": "Chippewa_2D",
@@ -1885,6 +2030,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 146,
   "source": "HEC",
   "project": "BaldEagleDamBrk (derived, HDF Write Warmup with 20 warm-up steps)",
   "prj": "BaldEagleDamBrk",
@@ -1898,6 +2044,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 147,
   "source": "HEC",
   "project": "Chippewa_2D (derived, reference lines and points by default)",
   "prj": "Chippewa_2D",
@@ -1911,6 +2058,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 148,
   "source": "HEC",
   "project": "BaldEagleDamBrk (derived, two-area Dam connection without gates)",
   "prj": "BaldEagleDamBrk",
@@ -1924,6 +2072,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 149,
   "source": "ScienceBase",
   "project": "Millstone River NJ (USGS ScienceBase, same-mesh weir equation, shortened window)",
   "prj": "BWM_2D_SurveyFT",
@@ -1937,6 +2086,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 150,
   "source": "ScienceBase",
   "project": "Millstone River NJ (USGS ScienceBase, same-mesh weir equation, shortened window)",
   "prj": "BWM_2D_SurveyFT",
@@ -1950,6 +2100,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 151,
   "source": "ScienceBase",
   "project": "Millstone River NJ (USGS ScienceBase, same-mesh weir equation, shortened window)",
   "prj": "BWM_2D_SurveyFT",
@@ -1963,6 +2114,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 152,
   "source": "ScienceBase",
   "project": "Millstone River NJ (USGS ScienceBase, same-mesh weir equation, overtopped, shortened window)",
   "prj": "BWM_2D_SurveyFT",
@@ -1976,6 +2128,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 153,
   "source": "HEC",
   "project": "BaldEagleDamBrk (derived, same-mesh weir equation, SWE-ELM)",
   "prj": "BaldEagleDamBrk",
@@ -1989,6 +2142,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 154,
   "source": "ScienceBase",
   "project": "Silver Creek at Scott AFB (derived, internal flow lines that rise)",
   "prj": "SAFB_RAS2D",
@@ -2002,6 +2156,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 155,
   "source": "ScienceBase",
   "project": "Silver Creek at Scott AFB (derived, internal flow lines that rise, SWE-ELM)",
   "prj": "SAFB_RAS2D",
@@ -2015,6 +2170,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 156,
   "source": "SWE-ELM benchmark",
   "project": "Cummins2D (compact SWE GPU, cum-2-10-5)",
   "prj": "Cummins2D",
@@ -2028,6 +2184,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 157,
   "source": "SWE-ELM benchmark",
   "project": "MIDG02 (compact SWE GPU, mid-2-10-5)",
   "prj": "MIDG02",
@@ -2041,6 +2198,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 158,
   "source": "Coastal qualification",
   "project": "GalIsWGalBay (compact SWE GPU, gal-2-10-5)",
   "prj": "GalIsWGalBay",
@@ -2054,6 +2212,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 159,
   "source": "USGS ScienceBase",
   "project": "kalamazoo_trowbridg (compact SWE GPU, kz-1-10-5)",
   "prj": "kalamazoo_trowbridg",
@@ -2067,6 +2226,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 160,
   "source": "Coastal qualification",
   "project": "GalIsWGalBay (compact SWE GPU, gal-1-6-2)",
   "prj": "GalIsWGalBay",
@@ -2080,6 +2240,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 161,
   "source": "USGS ScienceBase",
   "project": "kalamazoo_trowbridg (compact SWE GPU, kz-2-30-10)",
   "prj": "kalamazoo_trowbridg",
@@ -2093,6 +2254,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 162,
   "source": "HEC",
   "project": "Chippewa_2D (sediment-off derivative; 6.6 rule set)",
   "prj": "Chippewa_2D",
@@ -2106,6 +2268,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 163,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (breach-disabled derivative; 6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2119,6 +2282,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 164,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (breach-disabled derivative; 6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2132,6 +2296,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 165,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (breach-disabled derivative; 6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2145,6 +2310,35 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 166,
+  "source": "HEC",
+  "project": "BaldEagleCrkMulti2D (p03 initial ramp, fixed step controls)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p03",
+  "geom": "g09",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "harness/compare.py against one-core HEC-RAS 7.0.2, Windows engine on one thread with Intel libm and --follow-ras-exactly. Diffusion wave, 20 h ramp, 30 s computation step. Breach disabled, calibration region retained. faer L2, max WSE 6.104e-05 ft, 0/18066 cells over 0.01 ft (100.0000% within, p99.99 6.104e-05 ft), max relative flow 3.529e-07, volume gap 1.05e-08%, 86/164 datasets bitwise, 894.7 s vs native 776 s. oneMKL L2, max WSE 6.104e-05 ft, 0/18066 cells over 0.01 ft (100.0000% within, p99.99 6.104e-05 ft), max relative flow 3.529e-07, volume gap 3.024e-08%, 87/164 datasets bitwise, 1444.6 s vs native 776 s. Breach-enabled control. faer L2, max WSE 0.0004272 ft, 0/18066 cells over 0.01 ft (100.0000% within, p99.99 6.104e-05 ft), max relative flow 9.74e-06, volume gap 1.101e-07%, 81/147 datasets bitwise, 436.4 s vs native 435 s.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/same-mesh-connections.md#initial-ramp-results",
+  "as_of": "2026-12-29"
+ },
+ {
+  "row": 167,
+  "source": "HEC",
+  "project": "BaldEagleCrkMulti2D (p03 initial ramp with p06 Courant controls)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p03",
+  "geom": "g09",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "harness/compare.py against one-core HEC-RAS 7.0.2, Windows engine on one thread with Intel libm and --follow-ras-exactly. Diffusion wave, 20 h ramp and 72 h event, geometry.same_mesh_experimental. faer fails strict L2, max WSE 0.0174 ft, 2/18066 cells over 0.01 ft (99.9889% within, p99.99 6.104e-05 ft), max relative flow 4.155e-07, volume gap 5.126e-08%, 115/234 datasets bitwise, 907.8 s vs native 564 s.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/same-mesh-connections.md#initial-ramp-results",
+  "as_of": "2026-12-29"
+ },
+ {
+  "row": 168,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D (breach-disabled derivative; 6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2152,12 +2346,13 @@
   "geom": "g09",
   "stage": "unsteady",
   "status": "partial",
-  "detail": "Diffusion wave, 20 h initial ramp-up, a gated connection inside the mesh; needs geometry.same_mesh_experimental. Not at parity: HEC-RAS's ramp-up rule with a gate is not established. The 6.6 native with 1D Theta 0.6 equals the one with 1 in 164 of 164 datasets. Engine: one thread, Linux. Graded by harness/compare.py against the one-core HEC-RAS 6.6 native made by RAS Commander on Linux. Result: oneMKL 2026 not at parity 69/164 datasets bitwise, water surface 0.645 ft, 3 of 18,066 cells over 0.01 ft (99.99th percentile 6.1e-05 ft), flow 1 relative, volume gap 7.05e-09 percent; oneMKL 2021.3 not at parity 70/164 datasets bitwise, water surface 0.645 ft, 3 of 18,066 cells over 0.01 ft (99.99th percentile 6.1e-05 ft), flow 1 relative, volume gap 1.05e-08 percent; faer not at parity 71/164 datasets bitwise, water surface 0.645 ft, 3 of 18,066 cells over 0.01 ft (99.99th percentile 6.1e-05 ft), flow 1 relative, volume gap 1.19e-07 percent. Native HDF sha256 8dc4cb398f4a816097e2e82d729dbefaa3166d8dcd4747f2ff91183df310c604. Native 7.0.2 against native 6.6: 0.406 ft, 2 cells over 0.01 ft.",
+  "detail": "Diffusion wave, 72 h with a 30 s step after a 20 h initial ramp. The gated connection requires geometry.same_mesh_experimental. The 6.6 region totals include the combined warm-up. harness/compare.py against one-core HEC-RAS 6.6, Windows engine on one thread with Intel libm and --follow-ras-exactly. faer L2, max WSE 0.003662 ft, 0/18066 cells over 0.01 ft (100.0000% within, p99.99 6.104e-05 ft), max relative flow 2.827e-06, volume gap 5.423e-08%, 82/164 datasets bitwise, 874.8 s vs native 357 s. oneMKL fails strict L2, max WSE 0.01257 ft, 1/18066 cells over 0.01 ft (99.9945% within, p99.99 6.104e-05 ft), max relative flow 2.647e-05, volume gap 7.726e-08%, 76/164 datasets bitwise, 1336.9 s vs native 357 s. The 6.6 native with 1D Theta 0.6 equals the one with 1 in 164 of 164 datasets. Native HDF sha256 8dc4cb398f4a816097e2e82d729dbefaa3166d8dcd4747f2ff91183df310c604.",
   "hec_version": "6.6",
-  "evidence": "docs/rulesets.md",
-  "as_of": "2026-12-26"
+  "evidence": "docs/same-mesh-connections.md#initial-ramp-results",
+  "as_of": "2026-12-29"
  },
  {
+  "row": 169,
   "source": "FEMA BLE",
   "project": "MIDG02 (Texas eBFE, first 4 h of the storm; 6.6 rule set)",
   "prj": "MIDG02",
@@ -2171,6 +2366,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 170,
   "source": "FEMA BLE",
   "project": "UPGU3 (Texas eBFE, 6 h of the storm; 6.6 rule set)",
   "prj": "UPGU3",
@@ -2184,6 +2380,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 171,
   "source": "Regional model",
   "project": "Regional model A (first 18 h; 6.6 rule set)",
   "prj": "Regional_A",
@@ -2197,6 +2394,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 172,
   "source": "Regional model",
   "project": "Regional model B (first 24 h; 6.6 rule set)",
   "prj": "Regional_B",
@@ -2210,6 +2408,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 173,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D",
   "prj": "BaldEagleDamBrk",
@@ -2223,6 +2422,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 174,
   "source": "HEC",
   "project": "Chippewa_2D",
   "prj": "Chippewa_2D",
@@ -2236,6 +2436,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 175,
   "source": "HEC",
   "project": "BaldEagleCrkMulti2D",
   "prj": "BaldEagleDamBrk",
@@ -2249,6 +2450,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 176,
   "source": "Watershed qualification",
   "project": "Rain-on-grid watershed, 87,096 cells (US Customary)",
   "prj": "not published",
@@ -2262,6 +2464,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 177,
   "source": "Watershed qualification",
   "project": "Rain-on-grid watershed, 87,097 cells (SI Units)",
   "prj": "not published",
@@ -2275,6 +2478,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 178,
   "source": "Watershed qualification",
   "project": "Watershed with 17 inflow lines, 77,753 cells (SI Units)",
   "prj": "not published",
@@ -2288,6 +2492,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 179,
   "source": "HEC",
   "project": "Weise (2D sediment example; SI Units)",
   "prj": "Weise",
@@ -2301,6 +2506,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 180,
   "source": "HEC",
   "project": "Weise (derived, SWE-ELM, SI Units)",
   "prj": "Weise",
@@ -2308,12 +2514,13 @@
   "geom": "g08",
   "stage": "unsteady",
   "status": "partial",
-  "detail": "SI Units plan with the SWE-ELM equation set and inflows of 0.015, 0.15 and 0.5 m3/s. harness/compare.py against the HEC-RAS 7.0.2 Linux solver on one core (run through RAS Commander), engine on Linux x86_64 with two threads and the Rust math library, default options. 0.015 m3/s: oneMKL not at parity, 1.79e-05 m WSE (0 of 2,702 cells over tolerance), 0.2 relative flow, 1.8e-06% volume gap, 37/84 datasets bitwise, 10 s; faer not at parity, 1.8e-05 m WSE (0 of 2,702 cells over tolerance), 0.2 relative flow, 1.8e-06% volume gap, 37/84 datasets bitwise, 5 s. HEC-RAS 14 s. 0.15 m3/s: oneMKL not at parity, 0.000376 m WSE (0 of 2,702 cells over tolerance), 0.031 relative flow, 1.3e-06% volume gap, 38/84 datasets bitwise, 12 s; faer not at parity, 7.75e-05 m WSE (0 of 2,702 cells over tolerance), 0.029 relative flow, 1.3e-06% volume gap, 38/84 datasets bitwise, 6 s. HEC-RAS 20 s. 0.5 m3/s: oneMKL not at parity, 0.000554 m WSE (0 of 2,702 cells over tolerance), 0.021 relative flow, 5.7e-06% volume gap, 41/84 datasets bitwise, 11 s; faer not at parity, 0.000555 m WSE (0 of 2,702 cells over tolerance), 0.021 relative flow, 5.7e-06% volume gap, 41/84 datasets bitwise, 5 s. HEC-RAS 16 s. Every water surface is within 0.003 m; the flow per boundary face is not within 0.1%. The flow across the downstream line swings between its faces, a difference of rounding size grows about a million times over the run, and the total stays equal. HEC-RAS solves these plans with 32.174 m/s2 (native defect ND-3), which the default reproduces.",
+  "detail": "SI Units plan with the SWE-ELM equation set and inflows of 0.015, 0.15 and 0.5 m3/s. harness/compare.py against the HEC-RAS 7.0.2 Linux solver on one core (run through RAS Commander), engine on Linux x86_64 with two threads and the Rust math library, default options. 0.015 m3/s: oneMKL not at parity, 1.79e-05 m WSE (0 of 2,702 cells over tolerance), 0.2 relative flow, 1.8e-06% volume gap, 37/84 datasets bitwise, 10 s; faer not at parity, 1.8e-05 m WSE (0 of 2,702 cells over tolerance), 0.2 relative flow, 1.8e-06% volume gap, 37/84 datasets bitwise, 5 s. HEC-RAS 14 s. 0.15 m3/s: oneMKL not at parity, 0.000376 m WSE (0 of 2,702 cells over tolerance), 0.031 relative flow, 1.3e-06% volume gap, 38/84 datasets bitwise, 12 s; faer not at parity, 7.75e-05 m WSE (0 of 2,702 cells over tolerance), 0.029 relative flow, 1.3e-06% volume gap, 38/84 datasets bitwise, 6 s. HEC-RAS 20 s. 0.5 m3/s: oneMKL not at parity, 0.000554 m WSE (0 of 2,702 cells over tolerance), 0.021 relative flow, 5.7e-06% volume gap, 41/84 datasets bitwise, 11 s; faer not at parity, 0.000555 m WSE (0 of 2,702 cells over tolerance), 0.021 relative flow, 5.7e-06% volume gap, 41/84 datasets bitwise, 5 s. HEC-RAS 16 s. Every water surface is within 0.003 m; the flow per boundary face is not within 0.1%. The flow across the downstream line swings between its faces, a difference of rounding size grows about a million times over the run. HEC-RAS solves these plans with 32.174 m/s2 (native defect ND-3), which the default reproduces. Updated 0.15 m3/s initial ramp. harness/compare.py against one-core HEC-RAS 7.0.2, Windows engine on one thread with Intel libm and --follow-ras-exactly. SI plan. faer fails strict L2, max WSE 0.00042 m, 0/2702 cells over 0.003 m (100.0000% within, p99.99 0.0003798 m), max relative flow 0.04092, volume gap 1.254e-06%, 38/84 datasets bitwise, 26.6 s vs native 20 s. oneMKL fails strict L2, max WSE 0.00042 m, 0/2702 cells over 0.003 m (100.0000% within, p99.99 0.0003798 m), max relative flow 0.04092, volume gap 1.254e-06%, 38/84 datasets bitwise, 59.6 s vs native 20 s. US Customary view with the effective SI gravity. faer L2, max WSE 4.983e-05 ft, 0/2702 cells over 0.01 ft (100.0000% within, p99.99 4.522e-05 ft), max relative flow 0.0008207, volume gap 1.608e-12%, 50/84 datasets bitwise, 125.1 s vs native 21 s. oneMKL fails strict L2, max WSE 0.0001099 ft, 0/2702 cells over 0.01 ft (100.0000% within, p99.99 0.0001022 ft), max relative flow 0.002406, volume gap 1.005e-12%, 51/84 datasets bitwise, 82.4 s vs native 21 s. The SI plan and the view also differ by 4.09% in the native solver at the downstream boundary.",
   "hec_version": "7.0.2",
-  "evidence": "docs/si-units.md",
-  "as_of": "2026-12-26"
+  "evidence": "docs/si-units.md#weise-boundary-flow",
+  "as_of": "2026-12-29"
  },
  {
+  "row": 181,
   "source": "HEC",
   "project": "Chippewa_2D (derived, relabelled SI Units)",
   "prj": "Chippewa_2D",
@@ -2327,6 +2534,7 @@
   "as_of": "2026-12-26"
  },
  {
+  "row": 182,
   "source": "HEC",
   "project": "Chippewa_2D (derived, short storms and dry tails)",
   "prj": "Chippewa_2D",
@@ -2340,6 +2548,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 183,
   "source": "SWE-ELM benchmark",
   "project": "Chippewa_2D (certified CPU PCG, 702_A_swe)",
   "prj": "Chippewa_2D",
@@ -2353,6 +2562,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 184,
   "source": "SWE-ELM benchmark",
   "project": "MIDG02 (certified CPU PCG, mid-2-10-5)",
   "prj": "MIDG02",
@@ -2366,6 +2576,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 185,
   "source": "SWE-ELM benchmark",
   "project": "MIDG02 (certified CPU PCG, mid-2-36-4)",
   "prj": "MIDG02",
@@ -2379,6 +2590,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 186,
   "source": "SWE-ELM benchmark",
   "project": "MIDG02 (compact GPU SWE, mid-2-10-5)",
   "prj": "MIDG02",
@@ -2392,6 +2604,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 187,
   "source": "SWE-ELM benchmark",
   "project": "MIDG02 (compact GPU SWE, mid-2-36-4)",
   "prj": "MIDG02",
@@ -2405,6 +2618,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 188,
   "source": "HEC",
   "project": "3Reach_with_Lat (6.6 rule set)",
   "prj": "3Reach_with_Lat",
@@ -2418,6 +2632,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 189,
   "source": "HEC",
   "project": "3ReachUnsteady (6.6 rule set)",
   "prj": "3ReachUnsteady",
@@ -2431,6 +2646,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 190,
   "source": "HEC",
   "project": "3ReachUnsteady (6.6 rule set)",
   "prj": "3ReachUnsteady",
@@ -2444,6 +2660,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 191,
   "source": "HEC",
   "project": "Bald Eagle Creek (6.6 rule set)",
   "prj": "BaldEagle",
@@ -2457,6 +2674,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 192,
   "source": "HEC",
   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2470,6 +2688,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 193,
   "source": "HEC",
   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2483,6 +2702,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 194,
   "source": "HEC",
   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2496,6 +2716,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 195,
   "source": "HEC",
   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2509,6 +2730,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 196,
   "source": "HEC",
   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2522,6 +2744,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 197,
   "source": "HEC",
   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2535,6 +2758,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 198,
   "source": "HEC",
   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2548,6 +2772,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 199,
   "source": "HEC",
   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2561,6 +2786,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 200,
   "source": "HEC",
   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2574,6 +2800,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 201,
   "source": "HEC",
   "project": "BaldEagleDamBrk (1D) (6.6 rule set)",
   "prj": "BaldEagleDamBrk",
@@ -2587,6 +2814,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 202,
   "source": "HEC",
   "project": "Baxter (6.6 rule set)",
   "prj": "Baxter",
@@ -2600,6 +2828,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 203,
   "source": "HEC",
   "project": "Culvert Hydraulics (6.6 rule set)",
   "prj": "Beav_Culvert",
@@ -2613,6 +2842,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 204,
   "source": "HEC",
   "project": "Beav_Lateral (6.6 rule set)",
   "prj": "Beav_Lateral",
@@ -2626,6 +2856,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 205,
   "source": "HEC",
   "project": "Storage Area Hydraulic Connection (6.6 rule set)",
   "prj": "Beaver_LS_SAConn",
@@ -2639,6 +2870,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 206,
   "source": "HEC",
   "project": "Bridge Hydraulics (6.6 rule set)",
   "prj": "beaver",
@@ -2652,6 +2884,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 207,
   "source": "HEC",
   "project": "Rule Operations (6.6 rule set)",
   "prj": "Canal",
@@ -2665,6 +2898,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 208,
   "source": "HEC",
   "project": "ContExp (6.6 rule set)",
   "prj": "ContExp",
@@ -2678,6 +2912,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 209,
   "source": "HEC",
   "project": "ContExp (6.6 rule set)",
   "prj": "ContExp",
@@ -2691,6 +2926,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 210,
   "source": "HEC",
   "project": "ContExp (6.6 rule set)",
   "prj": "ContExp",
@@ -2704,6 +2940,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 211,
   "source": "HEC",
   "project": "Culverts with Flap Gates (6.6 rule set)",
   "prj": "CulvertFlap",
@@ -2717,6 +2954,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 212,
   "source": "HEC",
   "project": "Diamond (6.6 rule set)",
   "prj": "Diamond",
@@ -2730,6 +2968,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 213,
   "source": "HEC",
   "project": "Elevation Controlled Gates (6.6 rule set)",
   "prj": "ElevControledGates",
@@ -2743,6 +2982,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 214,
   "source": "HEC",
   "project": "HagerLatWeir (6.6 rule set)",
   "prj": "HagerLatWeir",
@@ -2756,6 +2996,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 215,
   "source": "HEC",
   "project": "HagerLatWeir (6.6 rule set)",
   "prj": "HagerLatWeir",
@@ -2769,6 +3010,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 216,
   "source": "HEC",
   "project": "HagerLatWeir (6.6 rule set)",
   "prj": "HagerLatWeir",
@@ -2782,6 +3024,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 217,
   "source": "HEC",
   "project": "Internal Stage and Flow Boundary (6.6 rule set)",
   "prj": "IBStageFlowTest",
@@ -2795,6 +3038,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 218,
   "source": "HEC",
   "project": "Inline Structure with Gated Spillways (6.6 rule set)",
   "prj": "Inline_3Gates",
@@ -2808,6 +3052,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 219,
   "source": "HEC",
   "project": "JunctionHydraulics (6.6 rule set)",
   "prj": "JunctionHydraulics",
@@ -2821,6 +3066,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 220,
   "source": "HEC",
   "project": "JunctionHydraulics (6.6 rule set)",
   "prj": "JunctionHydraulics",
@@ -2834,6 +3080,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 221,
   "source": "HEC",
   "project": "JunctionHydraulics (6.6 rule set)",
   "prj": "JunctionHydraulics",
@@ -2847,6 +3094,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 222,
   "source": "HEC",
   "project": "JunctionHydraulics (6.6 rule set)",
   "prj": "JunctionHydraulics",
@@ -2860,6 +3108,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 223,
   "source": "HEC",
   "project": "Lateral Structure Overflow Weir (6.6 rule set)",
   "prj": "LatMultXS",
@@ -2873,6 +3122,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 224,
   "source": "HEC",
   "project": "Lateral Structure with Culverts (6.6 rule set)",
   "prj": "LatWeirCulverts",
@@ -2886,6 +3136,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 225,
   "source": "HEC",
   "project": "Mixed Flow Regime (6.6 rule set)",
   "prj": "MixedFlow",
@@ -2899,6 +3150,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 226,
   "source": "HEC",
   "project": "Hydrologic Routing (6.6 rule set)",
   "prj": "ModPulsRoutingTes",
@@ -2912,6 +3164,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 227,
   "source": "HEC",
   "project": "Overflow Gates (6.6 rule set)",
   "prj": "Overflow",
@@ -2925,6 +3178,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 228,
   "source": "HEC",
   "project": "Overflow Gates (6.6 rule set)",
   "prj": "Overflow",
@@ -2938,6 +3192,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 229,
   "source": "HEC",
   "project": "Overflow Gates (6.6 rule set)",
   "prj": "Overflow",
@@ -2951,6 +3206,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 230,
   "source": "HEC",
   "project": "Overflow Gates (6.6 rule set)",
   "prj": "Overflow",
@@ -2964,6 +3220,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 231,
   "source": "HEC",
   "project": "Overflow Gates (6.6 rule set)",
   "prj": "Overflow",
@@ -2977,6 +3234,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 232,
   "source": "HEC",
   "project": "Overflow Gates (6.6 rule set)",
   "prj": "Overflow",
@@ -2990,6 +3248,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 233,
   "source": "HEC",
   "project": "Pumping Station (6.6 rule set)",
   "prj": "Pumps",
@@ -3003,6 +3262,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 234,
   "source": "HEC",
   "project": "Pumping Station, second example (6.6 rule set)",
   "prj": "Pumps",
@@ -3016,6 +3276,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 235,
   "source": "HEC",
   "project": "Rule Operations (6.6 rule set)",
   "prj": "RuleAndTimeSeries",
@@ -3029,6 +3290,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 236,
   "source": "HEC",
   "project": "Rule Operations (6.6 rule set)",
   "prj": "RulePoolAndLat",
@@ -3042,6 +3304,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 237,
   "source": "HEC",
   "project": "Rule Operations (6.6 rule set)",
   "prj": "RuleTimeofDay",
@@ -3055,6 +3318,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 238,
   "source": "HEC",
   "project": "Lateral Structure with Gates (6.6 rule set)",
   "prj": "TwoGateGrps",
@@ -3068,6 +3332,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 239,
   "source": "HEC",
   "project": "UngagedAreaInflows (6.6 rule set)",
   "prj": "Ungaged_area",
@@ -3081,6 +3346,7 @@
   "as_of": "2026-12-27"
  },
  {
+  "row": 240,
   "source": "HEC",
   "project": "Unsteady Flow Encroachment (6.6 rule set)",
   "prj": "UnsteadyEncroachment",
@@ -3092,5 +3358,579 @@
   "hec_version": "6.6",
   "evidence": "docs/rulesets.md",
   "as_of": "2026-12-27"
+ },
+ {
+  "row": 241,
+  "source": "HEC",
+  "project": "Chippewa_2D (derived, reference lines over dry low ground)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Diffusion wave, fixed step, two added reference lines along the valley whose lowest faces are dry. L2, not L1: 92/140 datasets bitwise, water surface 0 ft, 0 of 354 cells over 0.01 ft, flow 2.1e-07 relative, volume gap 6.1e-11 percent. Reference-line Water Surface, Water Surface Min and Water Surface Max are bitwise. The minimum counted wet faces only through 0.6.0: 0.401 ft, not at parity. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/omitted-outputs.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 242,
+  "source": "HEC",
+  "project": "BaldEagleDamBrk (derived p18, 24 h, reference lines over dry low ground)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p18",
+  "geom": "g11",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Diffusion wave, two 2D areas, first 24 h, three added reference lines. L2, not L1: 168/258 datasets bitwise, water surface 6.1e-05 ft, 0 of 4,425 cells over 0.01 ft, flow 6.7e-07 relative, volume gap 3.9e-08 percent. Reference-line Water Surface, Water Surface Min and Water Surface Max are bitwise. The minimum counted wet faces only through 0.6.0: 10.43 ft, not at parity. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/omitted-outputs.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 243,
+  "source": "HEC",
+  "project": "Chippewa_2D (derived, dry start, no inflow for 10 minutes, Courant stepping, diffusion wave)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "32 still steps, then a filling mesh; 127 steps. L2, not L1: 127/207 datasets bitwise, water surface 0 ft, 0 of 354 cells over 0.01 ft, flow 1.3e-07 relative, volume gap 3.2e-09 percent. Through 0.6.0 still steps counted as low and the step doubled too early: 5.51 ft, 308 of 354 cells over 0.01 ft, flow 0.27 relative, not at parity. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-rain-adaptive.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 244,
+  "source": "HEC",
+  "project": "Chippewa_2D (derived, dry start, no inflow for 10 minutes, Courant stepping, SWE-ELM)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "Not at parity: water surface 0.663 ft, 161 of 354 cells over 0.01 ft (54.5198 percent within, 99.99th percentile 0.220 ft), 5 wet/dry disagreements, flow 0.0084 relative, volume gap 0.00072 percent, 41/207 datasets bitwise. HEC-RAS accepted 51 of its 143 steps over the 0.01 ft tolerance. The step clock equals the HEC-RAS one through step 69, water surface is within 0.01 ft through the first 7 output rows, and the two part after steps HEC-RAS did not converge. Through 0.6.0 the clock left at step 7: 0.761 ft, 220 of 354 cells over 0.01 ft, flow 0.0046 relative. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-rain-adaptive.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 245,
+  "source": "HEC",
+  "project": "Chippewa_2D (sediment-off derivative, gridded rain, SCS curve-number infiltration, Linux build of HEC-RAS)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "The curve-number fixture (24 h reset, 4 h at 2 minutes) against the Linux build of HEC-RAS 7.0.2, one core, 0.32 s wall, run through RAS Commander. With FAST_UNSTEADY_CN_LOSS_DIVIDES=1: L2, water surface and flow 0, 0 of 354 cells over 0.01 ft, Cell Cumulative Excess Depth bitwise; engine 0.085 s, faer, one thread, Windows 11. Without the switch the same input matches the Windows build of HEC-RAS 7.0.2 (one core) in the same way, and 575 excess values differ from the Linux build, as they do between the two HEC-RAS results. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/2d-infiltration.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 246,
+  "source": "HEC",
+  "project": "Muncie (derived, 2D only, diffusion wave, 60 min at 1 s)",
+  "prj": "Muncie_v7",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "Water surface 0 ft at all 7,257 cells and every reported row; every one of 3,601 steps takes HEC-RAS's iteration counts (18 differed while stage-line ghosts seeded the local re-solve grid). Not at parity on the relative flow test alone: the flow of a stage line on a pool at rest is rounding, at most 0.0011 cfs apart, 1.5 of the series peak against 0.001. HEC-RAS 7.0.2 for Linux on 8 cores, 9.26 s wall, run through RAS Commander; engine faer, two threads, 38 s on a busy Windows 11 workstation. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 247,
+  "source": "HEC",
+  "project": "Chippewa_2D (GPU SWE-ELM, theta 0.6, 4 h at 2 s, 1 h ramp)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Experimental GPU SWE-ELM, theta 0.6, 4 h at 2 s, 1 h ramp. Linux Quadro P2200, 2 host threads, 8.425 s elapsed. HEC-RAS 7.0.2, 2 cores, 2.223 s wall. Harness verdict L2. Raw max WSE 6.103516e-05 ft, relative flow metric 2.892129e-06, volume gap 1.392802e-09% of basis. 100.00000% of physical cells within 0.01 ft, 0 of 354 over, p99.99 6.103516e-05 ft, cell max 6.103516e-05 ft.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 248,
+  "source": "USGS ScienceBase",
+  "project": "kalamazoo_trowbridg (GPU SWE-ELM, theta 0.6, 10 min at 1 s, reduced stage and gradual inflow)",
+  "prj": "kalamazoo_trowbridg",
+  "plan": "p52",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Experimental GPU SWE-ELM, theta 0.6, 10 min at 1 s, reduced stage and gradual inflow. Linux Quadro P2200, 2 host threads, 5.22 s elapsed. HEC-RAS 7.0.2, 2 cores, 6.621 s wall. Harness verdict L2. Raw max WSE 0 ft, relative flow metric 0, volume gap 1.07897e-07% of basis. 100.00000% of physical cells within 0.01 ft, 0 of 48124 over, p99.99 0 ft, cell max 0 ft. Stage 616 ft and flow from 0 to 2,000 cfs over the first hour. Only the first ten minutes were simulated.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 249,
+  "source": "SWE-ELM benchmark",
+  "project": "EastGalvBay (GPU SWE-ELM, theta 0.6, 10 min at 1 s)",
+  "prj": "EastGalvBay",
+  "plan": "p08",
+  "geom": "g05",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Experimental GPU SWE-ELM, theta 0.6, 10 min at 1 s. Linux Quadro P2200, 2 host threads, 91.556 s elapsed. HEC-RAS 7.0.2, 8 cores, 466.64 s wall. Harness verdict L2. Raw max WSE 3.814697e-06 ft, relative flow metric 7.952153e-08, volume gap 5.400931e-09% of basis. 100.00000% of physical cells within 0.01 ft, 0 of 1133288 over, p99.99 5.960464e-08 ft, cell max 3.814697e-06 ft.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 250,
+  "source": "USGS ScienceBase",
+  "project": "kalamazoo_trowbridg (GPU SWE-ELM, theta 0.6, 1 min at 2 s, original 2,000 cfs and 627.8 ft)",
+  "prj": "kalamazoo_trowbridg",
+  "plan": "p52",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "Experimental GPU SWE-ELM, theta 0.6, 1 min at 2 s, original 2,000 cfs and 627.8 ft. Linux Quadro P2200, 2 host threads, 3.557 s elapsed. HEC-RAS 7.0.2, 2 cores, 3.652 s wall. Harness verdict not graded. Raw max WSE 66.99493 ft, relative flow metric 1.871621, volume gap 0.0008728793% of basis. 99.80883% of physical cells within 0.01 ft, 92 of 48124 over, p99.99 12.46184 ft, cell max 66.99493 ft. Native terminated in the longer window.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 251,
+  "source": "SWE-ELM benchmark",
+  "project": "MIDG02 (GPU SWE-ELM, theta 1, 36 min at 2 s, default AMG)",
+  "prj": "MIDG02",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Experimental GPU SWE-ELM, theta 1, 36 min at 2 s, default AMG. Linux Quadro P2200, 2 host threads, 101.159 s elapsed. HEC-RAS 7.0.2, 8 cores, 363.15 s wall. Harness verdict L2. Raw max WSE 0.006011963 ft, relative flow metric 1.645424e-05, volume gap 3.042944e-07% of basis. 100.00000% of physical cells within 0.01 ft, 0 of 507853 over, p99.99 0 ft, cell max 0.006011963 ft.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 252,
+  "source": "SWE-ELM benchmark",
+  "project": "MIDG02 (GPU SWE-ELM, theta 1, 36 min at 2 s, tuned fused Jacobi)",
+  "prj": "MIDG02",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "Experimental GPU SWE-ELM, theta 1, 36 min at 2 s, tuned fused Jacobi. Linux Quadro P2200, 2 host threads, 74.555 s elapsed. HEC-RAS 7.0.2, 8 cores, 363.15 s wall. Harness verdict not graded. Raw max WSE 6.809006 ft, relative flow metric 0.02606855, volume gap 2.505954e-07% of basis. 100.00000% of physical cells within 0.01 ft, 0 of 507853 over, p99.99 3.051758e-05 ft, cell max 0.007873535 ft. The harness includes overflow stage series in the flow category. The dry outfall stage fails the WSE limit.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 253,
+  "source": "HEC",
+  "project": "Chippewa_2D (derived, 20 warm-up steps, no connection, diffusion wave)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "L2: water surface 0 ft, flow 3.4e-09 relative, volume gap 5.4e-11 percent, no wet/dry disagreement, 61/84 datasets bitwise. Through 0.6.0 the engine left these steps out. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 254,
+  "source": "HEC",
+  "project": "Chippewa_2D (derived, 20 warm-up steps, no connection, SWE-ELM)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "L2: water surface 0 ft, flow 0 relative, volume gap 6.6e-11 percent, no wet/dry disagreement, 67/84 datasets bitwise. Through 0.6.0 the engine left these steps out. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 255,
+  "source": "HEC",
+  "project": "Chippewa_2D (derived, 20 warm-up steps, no connection, Courant stepping, diffusion wave)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "L2: water surface 0 ft, flow 0 relative, volume gap 4.2e-11 percent, no wet/dry disagreement, 90/123 datasets bitwise. Through 0.6.0 the engine left these steps out. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 256,
+  "source": "HEC",
+  "project": "Chippewa_2D (derived, 20 warm-up steps, no connection, Courant stepping, SWE-ELM)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "L2: water surface 0 ft, flow 0 relative, volume gap 8e-14 percent, no wet/dry disagreement, 95/123 datasets bitwise. Through 0.6.0 the engine left these steps out. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 257,
+  "source": "HEC",
+  "project": "Weise (derived, 0.2 s computation interval, 20 minutes, diffusion wave)",
+  "prj": "Weise",
+  "plan": "p01",
+  "geom": "g08",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "L2: water surface 6e-08 ft, flow 2.3e-07 relative, volume gap 1.4e-06 percent, no wet/dry disagreement, 43/84 datasets bitwise. Refused through 0.6.0. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 258,
+  "source": "HEC",
+  "project": "Weise (derived, 0.2 s computation interval, 20 minutes, SWE-ELM)",
+  "prj": "Weise",
+  "plan": "p01",
+  "geom": "g08",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "L2: water surface 7.8e-06 ft, flow 5.9e-05 relative, volume gap 1.4e-06 percent, no wet/dry disagreement, 43/84 datasets bitwise. Refused through 0.6.0. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 259,
+  "source": "HEC",
+  "project": "Chippewa_2D (derived, 6.5 h window with hourly DSS rows, Courant stepping, diffusion wave)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "L2: water surface 0 ft, flow 0 relative, volume gap 1.5e-10 percent, no wet/dry disagreement, 102/123 datasets bitwise. Refused through 0.6.0. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 260,
+  "source": "HEC",
+  "project": "Chippewa_2D (derived, 6.5 h window with hourly DSS rows, Courant stepping, SWE-ELM)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "L2: water surface 0 ft, flow 0 relative, volume gap 8.8e-13 percent, no wet/dry disagreement, 111/123 datasets bitwise. Refused through 0.6.0. HEC-RAS 7.0.2 on one core, run through RAS Commander; engine oneMKL, one release build, Windows 11. Graded by harness/compare.py.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 261,
+  "source": "SWE-ELM benchmark",
+  "project": "MIDG02 (sparse GPU SWE, stock rain, 36 min, 2 s, matrix-free Jacobi × 1 (control))",
+  "prj": "MIDG02",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 8 core(s), 363.150 s. NVIDIA A10, Linux, 4 host threads, one storm. Wall 40.589 s before and 41.552 s after. Strict L2 failed using harness/compare.py. Max WSE difference 6.8090057 ft, relative flow 0.02606855, volume gap 2.505954e-07% of basis. Physical cells within 0.01 ft 100%, 0/507853 over, p99.99 3.0517578e-05 ft, peak 0.0078735352 ft. 64/335 datasets bitwise against HEC-RAS. Outer limit reached on 42/1080 steps. Both GPU outputs were byte-identical.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 262,
+  "source": "SWE-ELM benchmark",
+  "project": "MIDG02 (sparse GPU SWE, stock rain, 36 min, 2 s, matrix-free Jacobi × 0.0001)",
+  "prj": "MIDG02",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 8 core(s), 363.150 s. NVIDIA A10, Linux, 4 host threads, one storm. Wall 40.763 s before and 39.459 s after. Strict L2 passed using harness/compare.py. Max WSE difference 0.00015258789 ft, relative flow 9.4104893e-08, volume gap 1.0739803e-07% of basis. Physical cells within 0.01 ft 100%, 0/507853 over, p99.99 0 ft, peak 0.00015258789 ft. 282/335 datasets bitwise against HEC-RAS. Outer limit reached on 36/1080 steps. Both GPU outputs were byte-identical.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 263,
+  "source": "SWE-ELM benchmark",
+  "project": "MIDG02 (sparse GPU SWE, Atlas 14 10-year, first 36 min, 2 s, matrix-free Jacobi × 0.0001)",
+  "prj": "MIDG02",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 8 core(s), 168.185 s. NVIDIA A10, Linux, 4 host threads, one storm. Wall 28.342 s before and 27.793 s after. Strict L2 passed using harness/compare.py. Max WSE difference 0 ft, relative flow 6.0913652e-08, volume gap 6.0497058e-09% of basis. Physical cells within 0.01 ft 100%, 0/507853 over, p99.99 0 ft, peak 0 ft. 304/335 datasets bitwise against HEC-RAS. Outer limit reached on 0/1080 steps. Both GPU outputs were byte-identical.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 264,
+  "source": "SWE-ELM benchmark",
+  "project": "MIDG02 (sparse GPU SWE, SST 024, first 36 min, 2 s, matrix-free Jacobi × 0.0001)",
+  "prj": "MIDG02",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 8 core(s), 218.868 s. NVIDIA A10, Linux, 4 host threads, one storm. Wall 28.482 s before and 26.289 s after. Strict L2 passed using harness/compare.py. Max WSE difference 0 ft, relative flow 6.0513698e-08, volume gap 0% of basis. Physical cells within 0.01 ft 100%, 0/507853 over, p99.99 0 ft, peak 0 ft. 298/335 datasets bitwise against HEC-RAS. Outer limit reached on 0/1080 steps. Both GPU outputs were byte-identical.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 265,
+  "source": "SWE-ELM benchmark",
+  "project": "Cummins2D (sparse GPU SWE, 10 min, 2 s, matrix-free Jacobi)",
+  "prj": "Cummins2D",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 8 core(s), 555.610 s. NVIDIA A10, Linux, 4 host threads, one storm. Wall 32.493 s before and 31.835 s after. Strict L2 passed using harness/compare.py. Max WSE difference 0.005065918 ft, relative flow 3.6491257e-10, volume gap 0.00044885285% of basis. Physical cells within 0.01 ft 100%, 0/1511766 over, p99.99 0.00073242188 ft, peak 0.005065918 ft. 75/147 datasets bitwise against HEC-RAS. Outer limit reached on 12/300 steps. Both GPU outputs were byte-identical.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 266,
+  "source": "SWE-ELM benchmark",
+  "project": "kalamazoo_trowbridg (sparse GPU SWE, 30 min, 2 s, assembled Jacobi)",
+  "prj": "kalamazoo_trowbridg",
+  "plan": "p52",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 8 core(s), 369.110 s. NVIDIA A10, Linux, 4 host threads, one storm. Wall 43.303 s before and 43.349 s after. Strict L2 passed using harness/compare.py. Max WSE difference 0.0010986328 ft, relative flow 6.0870194e-07, volume gap 1.3484588e-06% of basis. Physical cells within 0.01 ft 100%, 0/48124 over, p99.99 0.00012207031 ft, peak 0.0010986328 ft. 55/84 datasets bitwise against HEC-RAS. Outer limit reached on 88/11699 steps. Both GPU outputs were byte-identical.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 267,
+  "source": "SWE-ELM benchmark",
+  "project": "GalIsWGalBay (sparse GPU SWE, 6 min, 1 s, matrix-free Jacobi)",
+  "prj": "GalIsWGalBay",
+  "plan": "p01",
+  "geom": "g05",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 8 core(s), 157.960 s. NVIDIA A10, Linux, 4 host threads, one storm. Wall 8.131 s before and 8.132 s after. Strict L2 passed using harness/compare.py. Max WSE difference 0.00056123734 ft, relative flow 4.0159149e-07, volume gap 1.6643458e-08% of basis. Physical cells within 0.01 ft 100%, 0/533639 over, p99.99 8.5830688e-06 ft, peak 0.00056123734 ft. 47/79 datasets bitwise against HEC-RAS. Outer limit reached on 0/360 steps. Both GPU outputs were byte-identical.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 268,
+  "source": "SWE-ELM benchmark",
+  "project": "Chippewa_2D (sparse GPU SWE, 4 h, Courant, assembled Jacobi)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 1 core(s), 8.000 s. NVIDIA A10, Linux, 4 host threads, one storm. Wall 1.670 s before and 1.569 s after. Strict L2 passed using harness/compare.py. Max WSE difference 6.1035156e-05 ft, relative flow 6.011666e-08, volume gap 3.0218393e-08% of basis. Physical cells within 0.01 ft 100%, 0/354 over, p99.99 6.1035156e-05 ft, peak 6.1035156e-05 ft. 89/126 datasets bitwise against HEC-RAS. Outer limit reached on 10/576 steps. Both GPU outputs were byte-identical.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 269,
+  "source": "SWE-ELM benchmark",
+  "project": "BaldEagleDamBrk (sparse GPU SWE, 72 h, no breach, 20 s, assembled Jacobi)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p19",
+  "geom": "g12",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 1 core(s), 139.000 s. NVIDIA A10, Linux, 4 host threads, one storm. Wall 57.516 s before and 57.920 s after. Strict L2 failed using harness/compare.py. Max WSE difference 0.66894531 ft, relative flow 3.2231563e-06, volume gap 3.8380099e-06% of basis. Physical cells within 0.01 ft 99.941844%, 2/3439 over, p99.99 0.00012207031 ft, peak 0.024169922 ft. 70/136 datasets bitwise against HEC-RAS. Outer limit reached on 27/13339 steps. Both GPU outputs were byte-identical.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 270,
+  "source": "SWE-ELM benchmark",
+  "project": "BaldEagleDamBrk (sparse GPU SWE, 72 h, no breach, 20 s, AMG)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p19",
+  "geom": "g12",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 1 core(s), 139.000 s. NVIDIA A10, Linux, 4 host threads, one storm. Wall 76.319 s before and 76.627 s after. Strict L2 passed using harness/compare.py. Max WSE difference 0.0065917969 ft, relative flow 2.3859608e-07, volume gap 5.3041597e-08% of basis. Physical cells within 0.01 ft 100%, 0/3439 over, p99.99 6.1035156e-05 ft, peak 0.0065917969 ft. 77/136 datasets bitwise against HEC-RAS. Outer limit reached on 28/13339 steps. Both GPU outputs were byte-identical.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 271,
+  "source": "SWE-ELM benchmark",
+  "project": "MIDG02 (GPU SWE resident line watch, stock rain, first 36 min, 2 s)",
+  "prj": "MIDG02",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 8 core(s), 363.150 s. NVIDIA A10 on Linux, four host threads. Matrix-free Jacobi, tolerance factor 0.0001 on both paths. Wall time with watch off 39.056 s and on 28.883 s (3 observation(s) each, median). Strict L2 passed using harness/compare.py. Max WSE difference 0.000152587891 ft, relative flow 9.41048931e-08, volume gap 1.0739803e-07% of basis. Identical full output hashes, including all 11 lines and both output clocks. Outer limit on 36/1080 steps.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 272,
+  "source": "SWE-ELM benchmark",
+  "project": "MIDG02 (GPU SWE resident line watch, Atlas 14 10-year, first 36 min, 2 s)",
+  "prj": "MIDG02",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 8 core(s), 168.185 s. NVIDIA A10 on Linux, four host threads. Matrix-free Jacobi, tolerance factor 0.0001 on both paths. Wall time with watch off 25.625 s and on 16.905 s (1 observation(s) each, median). Strict L2 passed using harness/compare.py. Max WSE difference 0 ft, relative flow 6.09136524e-08, volume gap 6.04970576e-09% of basis. Identical full output hashes, including all 11 lines and both output clocks. Outer limit on 0/1080 steps.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 273,
+  "source": "SWE-ELM benchmark",
+  "project": "MIDG02 (GPU SWE resident line watch, SST 024, first 36 min, 2 s)",
+  "prj": "MIDG02",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 SWE-ELM on 8 core(s), 218.868 s. NVIDIA A10 on Linux, four host threads. Matrix-free Jacobi, tolerance factor 0.0001 on both paths. Wall time with watch off 25.825 s and on 17.305 s (1 observation(s) each, median). Strict L2 passed using harness/compare.py. Max WSE difference 0 ft, relative flow 6.05136984e-08, volume gap 0% of basis. Identical full output hashes, including all 11 lines and both output clocks. Outer limit on 0/1080 steps.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/gpu-swe-vram.md",
+  "as_of": "2026-12-28"
+ },
+ {
+  "row": 274,
+  "source": "DW benchmark",
+  "project": "BaldEagle (5 d DW, faer, PERF-1)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p06",
+  "geom": "g09",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 on 8 cores in 173.970 s. Linux on four host threads, faer in 220.271 s. Identical HDF SHA-256 with base revision (233.525 s). Strict L2 pass with harness/compare.py. Max WSE difference 0.000122070312 ft, physical-cell max 0.000122070312 ft, p99.99 6.10351562e-05 ft. 100% within 0.01 ft, 0/18066 over. Relative flow difference 5.2122753e-06, volume gap 4.6586392e-07% of basis, bitwise datasets 133/246.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/perf1-qualification.md",
+  "as_of": "2026-12-29"
+ },
+ {
+  "row": 275,
+  "source": "DW benchmark",
+  "project": "UPGU3 (3 h DW, faer, PERF-1)",
+  "prj": "UPGU3",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "HEC-RAS 7.0.2 on 8 cores in 29.510 s. Linux on four host threads, faer in 17.579 s. Identical HDF SHA-256 with base revision (17.578 s). Strict L2 fail with harness/compare.py. Max WSE difference 0.0120849609 ft, physical-cell max 0.0120849609 ft, p99.99 0.00048828125 ft. 99.99932% within 0.01 ft, 2/292677 over. Relative flow difference 0.00055032676, volume gap 0.021529601% of basis, bitwise datasets 77/119.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/perf1-qualification.md",
+  "as_of": "2026-12-29"
+ },
+ {
+  "row": 276,
+  "source": "DW benchmark",
+  "project": "Kalamazoo (6 h DW, faer, PERF-1)",
+  "prj": "kalamazoo_trowbridg",
+  "plan": "p44",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 on 8 cores in 104.580 s. Linux on four host threads, faer in 97.722 s. Identical HDF SHA-256 with base revision (95.845 s). Strict L2 pass with harness/compare.py. Max WSE difference 6.10351562e-05 ft, physical-cell max 6.10351562e-05 ft, p99.99 6.10351562e-05 ft. 100% within 0.01 ft, 0/48124 over. Relative flow difference 3.005333e-07, volume gap 2.5158258e-08% of basis, bitwise datasets 97/123.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/perf1-qualification.md",
+  "as_of": "2026-12-29"
+ },
+ {
+  "row": 277,
+  "source": "DW benchmark",
+  "project": "MIDG02 (4 h DW, faer, PERF-1)",
+  "prj": "MIDG02",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "partial",
+  "detail": "HEC-RAS 7.0.2 on 8 cores in 1028.800 s. Linux on four host threads, faer in 590.016 s. Identical HDF SHA-256 with base revision (643.767 s). Strict L2 fail with harness/compare.py. Max WSE difference 0.784851074 ft, physical-cell max 0.784851074 ft, p99.99 0 ft. 99.99902% within 0.01 ft, 5/507853 over. Relative flow difference 4.1831339e-07, volume gap 4.9475628e-11% of basis, bitwise datasets 441/528.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/perf1-qualification.md",
+  "as_of": "2026-12-29"
+ },
+ {
+  "row": 278,
+  "source": "DW benchmark",
+  "project": "Muncie (1 h DW, auto (faer), PERF-1)",
+  "prj": "Muncie_v7",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 on 8 cores in 9.260 s. Linux on four host threads, auto (faer) in 3.219 s. Strict L2 pass with harness/compare.py. Max WSE difference 0 ft, physical-cell max 0 ft, p99.99 0 ft. 100% within 0.01 ft, 0/7257 over. Relative flow difference 0.00033231072, volume gap 5.8428115e-06% of basis, bitwise datasets 65/90.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/perf1-qualification.md",
+  "as_of": "2026-12-29"
+ },
+ {
+  "row": 279,
+  "source": "DW benchmark",
+  "project": "Muncie (1 h DW, P2200, PERF-1)",
+  "prj": "Muncie_v7",
+  "plan": "p01",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 on 8 cores in 9.260 s. Linux on four host threads, P2200 in 5.106 s. Strict L2 pass with harness/compare.py. Max WSE difference 0.00201416016 ft, physical-cell max 0.00201416016 ft, p99.99 0.00109863281 ft. 100% within 0.01 ft, 0/7257 over. Relative flow difference 0.00030706134, volume gap 0.0018494564% of basis, bitwise datasets 50/90.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/perf1-qualification.md",
+  "as_of": "2026-12-29"
+ },
+ {
+  "row": 280,
+  "source": "DW benchmark",
+  "project": "Kalamazoo (6 h DW, P2200, PERF-1)",
+  "prj": "kalamazoo_trowbridg",
+  "plan": "p44",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 on 8 cores in 104.580 s. Linux on four host threads, P2200 in 96.176 s. Identical HDF SHA-256 with synchronous writer (96.491 s). Strict L2 pass with harness/compare.py. Max WSE difference 0.000122070312 ft, physical-cell max 6.10351562e-05 ft, p99.99 6.10351562e-05 ft. 100% within 0.01 ft, 0/48124 over. Relative flow difference 2.0035553e-07, volume gap 3.1869313e-08% of basis, bitwise datasets 91/123.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/perf1-qualification.md",
+  "as_of": "2026-12-29"
+ },
+ {
+  "row": 281,
+  "source": "DW benchmark",
+  "project": "BaldEagle (5 d DW, P2200, PERF-1)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p06",
+  "geom": "g09",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "HEC-RAS 7.0.2 on 8 cores in 173.970 s. Linux on four host threads, P2200 in 199.012 s. Identical HDF SHA-256 with --follow-ras-exactly (198.977 s). Strict L2 pass with harness/compare.py. Max WSE difference 0.00152587891 ft, physical-cell max 0.00146484375 ft, p99.99 6.10351562e-05 ft. 100% within 0.01 ft, 0/18066 over. Relative flow difference 5.4354775e-05, volume gap 3.0549971e-07% of basis, bitwise datasets 119/246.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/perf1-qualification.md",
+  "as_of": "2026-12-29"
  }
 ]

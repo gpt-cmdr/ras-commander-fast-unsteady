@@ -99,8 +99,8 @@ struct BridgeRow {
     node: i64,
 }
 
-#[derive(Debug)]
-struct Controller {
+#[derive(Debug, Clone)]
+pub(crate) struct Controller {
     drag: f64,
     error: f64,
     rate: f64,
@@ -306,6 +306,15 @@ impl<'a> DwBridges<'a> {
             }
         }
         &self.drag
+    }
+
+    /// The controllers' memory, for a step that may be redone.
+    pub(crate) fn controllers(&self) -> Vec<Controller> {
+        self.controllers.clone()
+    }
+
+    pub(crate) fn set_controllers(&mut self, controllers: Vec<Controller>) {
+        self.controllers = controllers;
     }
 
     /// Empty output series, one per bridge, named as native names its output groups.

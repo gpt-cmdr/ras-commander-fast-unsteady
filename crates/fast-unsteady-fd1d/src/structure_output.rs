@@ -280,10 +280,10 @@ fn breach_row(opening: Option<Opening>, flow: Option<BreachFlow>) -> [f32; 7] {
     let Some((opening, flow)) = opening.zip(flow) else {
         return [f32::NAN; 7];
     };
-    let slope = if opening.top.is_some() {
-        f32::NAN
+    let [left_slope, right_slope] = if opening.top.is_some() {
+        [f32::NAN; 2]
     } else {
-        opening.side_slope
+        [opening.left_slope, opening.right_slope]
     };
     // An opening still above the water has neither flow nor velocity while the rest of the weir
     // runs (BaldEagleDamBrk p11), and zeros while no part of the weir does (p05, overtopping).
@@ -297,8 +297,8 @@ fn breach_row(opening: Option<Opening>, flow: Option<BreachFlow>) -> [f32; 7] {
     [
         opening.width,
         opening.bottom,
-        slope,
-        slope,
+        left_slope,
+        right_slope,
         discharge,
         velocity,
         opening.top.unwrap_or(f32::NAN),

@@ -8,13 +8,14 @@ use crate::additional_outputs::AdditionalOutputs;
 use crate::boundary::{BoundaryKind, BoundaryLine, InternalLine};
 use crate::cell_beds::CellBeds;
 use crate::coupling::{PoolConnection, warmup_outflow_fraction};
-use crate::forcing::starting_perimeter_section;
+use crate::forcing::{starting_perimeter_section, starting_stage_face, table_section};
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage;
 use crate::infiltration::{InfiltrationLoss, LossState};
 use crate::mesh::Mesh;
 use crate::model::warmup_rows::{Recorder, WarmupRows};
 use crate::model::{AreaOutput, Model, Output, PriorState, RegionRun, last_base_row};
+use crate::pieces::Pieces;
 use crate::precipitation::{GriddedRain, RainState};
 use crate::reference_output::Samples;
 use crate::route::{
@@ -36,6 +37,11 @@ use fast_unsteady_results::{ResultsTree, VolumeAccounting};
 use rayon::ThreadPool;
 
 const ACRE_FOOT: f64 = 43_560.0;
+
+#[cfg(any(feature = "gpu-amg", test))]
+fn line_watch_enabled() -> bool {
+    fast_unsteady_linalg::settings::switch("FAST_UNSTEADY_GPU_SWE_LINE_WATCH", true)
+}
 
 /// Run a fixed-step SWE-ELM area and write its native-layout result tree.
 pub fn fixed_step_results(
@@ -100,7 +106,18 @@ pub(super) fn enable_device(engine: &mut SweElm<'_>, model: &Model) -> Result<()
         if !model.additional.summary_face_shear {
             engine.omit_device_friction_output();
         }
-        engine.enable_device()
+        engine.enable_device()?;
+        let setup = &model.areas[0];
+        if (setup.step.theta != 1.0 || setup.warm_theta != 1.0) && !engine.device_has_set_theta() {
+            return Err(
+                "[gpu-amg-vram] SWE: non-unit theta requires a CUDA plugin exporting fu_gpu_swe_set_theta"
+                    .into(),
+            );
+        }
+        if model.redo_halvings > 0 {
+            engine.keep_device_start()?;
+        }
+        Ok(())
     }
     #[cfg(not(feature = "gpu-amg"))]
     {
@@ -123,6 +140,7 @@ pub(crate) struct SweRun {
     pub(crate) envelopes: Vec<crate::route::AreaEnvelope>,
     /// How the run came by its warmed-up state; `None` without the warm-up fork switch.
     pub(crate) warmup: Option<Warmup>,
+    pub(crate) redone: Option<crate::RedoneSteps>,
 }
 
 /// The SWE-ELM run of a standalone plan: fixed steps, or Courant stepping when the plan selects
@@ -202,10 +220,10 @@ pub(crate) fn results_with_pool(
         )?
     };
     model.corrections.si_swe_gravity = plan_gravity;
+    model.redo_halvings = crate::pieces::halvings(switches.follows_ras_exactly());
     if let Some(seconds) = crate::step_stats::forcing_start() {
         model.advance_forcing(seconds);
     }
-    warm_up_area_rain(&mut model)?;
     if crate::reference_output::requested()? {
         model.enable_reference_output_if_supported(
             bundle,
@@ -225,10 +243,8 @@ pub(crate) fn results_with_pool(
         model.end = end;
         *truncated_hours = Some(hours);
     }
-    if device && model.areas.first().is_some_and(|a| a.step.theta != 1.0) {
-        return Err("non-unit SWE-ELM theta is CPU-only".into());
-    }
     let nepin = switches.swe_gates.contains(Gate::NepinFace);
+    let off_centred = |a: &crate::model::AreaControls| a.step.theta != 1.0 || a.warm_theta != 1.0;
     if nepin
         && (local_inertia
             || device
@@ -236,7 +252,7 @@ pub(crate) fn results_with_pool(
             || model.pool_connection.is_some()
             || !model.same_mesh_links.is_empty()
             || !model.bridges.is_empty()
-            || model.areas.first().is_none_or(|a| a.step.theta != 1.0))
+            || model.areas.first().is_none_or(off_centred))
     {
         return Err("solver.nepin_face requires standalone fixed-step unit-theta CPU SWE-ELM without structures".into());
     }
@@ -263,6 +279,7 @@ pub(crate) fn results_with_pool(
             warmup: switches
                 .warmup_fork
                 .then_some(Warmup::Own("Courant stepping is not forked")),
+            redone: crate::route::redone_steps(&model, &output.areas),
         });
     }
     let (output, warmup) = std::thread::scope(|scope| {
@@ -288,60 +305,37 @@ pub(crate) fn results_with_pool(
         same_mesh_cap_rows: model.same_mesh_cap_rows(),
         envelopes,
         warmup,
+        redone: crate::route::redone_steps(&model, &output.areas),
     })
 }
 
-/// Give a fixed-step area precipitation record the plan's combined warm-up steps.
-///
-/// HEC-RAS 7.0.2 takes the `1D-2D Number of Warmup Steps` of such a plan although it has no
-/// connection, with rain at the first period's rate (138k-cell plan, 100 steps of 2 s: 0.0639 in of
-/// rain and 577 acre-ft in the mesh at time zero). A loss layer in those steps is not established.
-fn warm_up_area_rain(model: &mut Model) -> Result<(), String> {
-    let Some(rate) = model
-        .precipitation
-        .as_ref()
-        .filter(|rain| rain.is_uniform())
-        .map(|rain| rain.warmup_rate().unwrap_or(0.0))
-    else {
-        return Ok(());
-    };
-    if model.native_courant.is_some()
-        || model.plan_warmup_count == 0
-        || model.connection_warmup_steps > 0
-        || model.prior.is_some()
-    {
-        return Ok(());
-    }
-    let losses = model.infiltration.iter().any(Option::is_some);
-    refuse_warm_losses(rate, losses)?;
-    // Native cuts the stored warm-up step (30 s on the 138k-cell plan) to the computation step.
-    let base = model.base_step_seconds as f64;
-    for area in &mut model.areas {
-        area.warm_step_seconds = area.warm_step_seconds.min(base);
-    }
-    model.connection_warmup_steps = model.plan_warmup_count;
-    Ok(())
-}
-
-/// Whether the run opens with combined warm-up steps under an area precipitation record.
-fn area_rain_warmup(model: &Model) -> bool {
+/// Whether an area without connections opens with combined warm-up steps. HEC-RAS 7.0.2 takes them
+/// there too, with an area rain record falling at its first period's rate (138,005-cell plan, 100
+/// steps of 2 s: 0.0639 in of rain and 577 acre-ft in the mesh at time zero).
+pub(super) fn unconnected_warmup(model: &Model) -> bool {
     model.connection_warmup_steps > 0
-        && model
-            .precipitation
-            .as_ref()
-            .is_some_and(GriddedRain::is_uniform)
+        && model.pool_connection.is_none()
+        && model.same_mesh_links.is_empty()
+        && model.bridges.is_empty()
 }
 
-/// Rain on a loss layer in the combined warm-up steps has no native result to follow. A record
-/// that is dry in its first period supplies none, so its warm-up steps need no loss rule.
-fn refuse_warm_losses(rate: f64, losses: bool) -> Result<(), String> {
-    if rate != 0.0 && losses {
-        return Err(
-            "SWE-ELM area precipitation in combined warm-up steps with a loss layer is unsupported"
-                .into(),
-        );
+/// The weighting factor of the first step a run takes: its warm-up's, or its own without one.
+pub(super) fn first_step_theta(model: &Model) -> f64 {
+    let setup = &model.areas[0];
+    let warm = setup.warm_seconds > 0 || model.connection_warmup_steps > 0;
+    if warm && model.prior.is_none() {
+        setup.warm_theta
+    } else {
+        setup.step.theta
     }
-    Ok(())
+}
+
+/// What a step changes before it is accepted and a second try must find as it was.
+struct BeforeStep {
+    engine: super::step::StepStart,
+    breaches: Vec<BreachState>,
+    bridges: Option<Vec<crate::bridge::Controller>>,
+    rain: Option<(RainState, f64)>,
 }
 
 /// Update the 2D bridge drag controllers from the step-start state and give the next step their
@@ -575,13 +569,13 @@ pub(crate) fn preconditions(
     {
         return Err("SWE-ELM output requires one area with theta in [0.5, 1], fixed steps, prescribed boundaries and standard convergence".into());
     }
-    if model.areas[0].step.theta != 1.0
+    if (model.areas[0].step.theta != 1.0 || model.areas[0].warm_theta != 1.0)
         && (super::local_inertia(parameters)
             || model.pool_connection.is_some()
             || !model.same_mesh_links.is_empty()
             || !model.bridges.is_empty())
     {
-        return Err("non-unit theta requires CPU SWE-ELM without structures".into());
+        return Err("non-unit theta requires SWE-ELM without structures".into());
     }
     let courant = model.native_courant.is_some();
     if courant {
@@ -615,13 +609,9 @@ pub(crate) fn preconditions(
         }
     }
     // Courant steps need not divide the DSS intervals; the tick clock checks the rest.
-    let intervals = DssIntervals::read(bundle, if courant { 1 } else { model.base_step_seconds })?;
+    let intervals = DssIntervals::read(bundle, if courant { 1.into() } else { model.base_step })?;
     let span = model.end - model.start;
-    // On a fixed step the Base Output rows end at the last whole output interval (`run_fixed_step`).
-    if (courant && span % model.output_seconds != 0) || span % intervals.hydrograph_seconds != 0 {
-        return Err("SWE-ELM output intervals must divide the simulation span".into());
-    }
-    if !courant && model.precipitation.is_some() && span % model.base_step_seconds != 0 {
+    if !courant && model.precipitation.is_some() && !model.base_step.divides(span) {
         return Err(
             "SWE-ELM gridded rainfall requires whole fixed steps through the simulation end".into(),
         );
@@ -642,7 +632,7 @@ pub(crate) fn fixed_step_controls(bundle: &Bundle, model: &Model) -> Result<Step
     }
     let setup = &model.areas[0];
     Ok(StepControls {
-        seconds: model.base_step_seconds as f64,
+        seconds: model.base_step.seconds(),
         stage_tolerance: setup.step.stage_tolerance,
         volume_tolerance: setup.step.volume_tolerance,
         maximum_sweeps: setup.step.max_iterations + 1,
@@ -667,15 +657,18 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     let area = &model.geometry.areas[0];
     let boundaries = &model.boundaries[0];
     let setup = &model.areas[0];
-    let dt = model.base_step_seconds;
-    let end = model.end - model.start;
+    // The loop counts in ticks of the computation interval's clock, seconds for a whole one.
+    let clock = model.base_step;
+    let dt = clock.ticks();
+    let end = clock.ticks_in(model.end - model.start);
+    let step_seconds = clock.seconds();
     let last_row = last_base_row(model.start, model.end, model.output_seconds);
     let times = axis(model.start, last_row, model.output_seconds)?;
     let start = model
         .prior
         .as_ref()
         .map(|prior| (prior.stage(&area.mesh), prior.velocity()))
-        .or_else(|| super::step::off_centred_start(setup.step.theta, area, boundaries));
+        .or_else(|| super::step::off_centred_start(first_step_theta(model), area, boundaries));
     let mut engine = SweElm::new_from(
         &bundle.h5,
         area,
@@ -687,14 +680,14 @@ fn run_fixed_step<'scope, 'env: 'scope>(
         // faces a dry flow line adds to the partial sweeps: the 138k-cell plan (area rain, one
         // warm-up step) leaves 48 faces out without it, and with theta below one their old
         // velocity moves water in the next step. Other plans keep their graded form.
-        !model.bridges.is_empty() || setup.step.theta != 1.0 || area_rain_warmup(model),
+        !model.bridges.is_empty() || setup.step.theta != 1.0 || unconnected_warmup(model),
     )?;
     if model.corrections.si_swe_gravity {
         engine.solve_with_plan_gravity();
     }
     engine.set_workers(workers.clone());
     engine.nepin_face = nepin;
-    engine.theta = setup.step.theta;
+    engine.theta = first_step_theta(model);
     if model.additional.needs_swe_face_tracking() {
         engine.track_face_outputs();
     }
@@ -742,20 +735,14 @@ fn run_fixed_step<'scope, 'env: 'scope>(
         enable_device(&mut engine, model)?;
     }
     let controls = StepControls {
-        seconds: dt as f64,
+        seconds: step_seconds,
         stage_tolerance: setup.step.stage_tolerance,
         volume_tolerance: setup.step.volume_tolerance,
         maximum_sweeps: setup.step.max_iterations + 1,
     };
-    // Native cuts the stored warm-up step to the computation step (Chippewa_2D p02, stored 36 s
-    // with 20 s steps). With theta one the qualified form keeps the stored step and its graded
-    // first row (0.0102 ft off there).
+    // The reader cuts the stored warm-up step to the computation step.
     let warm = StepControls {
-        seconds: if setup.step.theta == 1.0 {
-            setup.warm_step_seconds
-        } else {
-            setup.warm_step_seconds.min(controls.seconds)
-        },
+        seconds: setup.warm_step_seconds,
         ..controls
     };
     let step_hours = (warm.seconds / 3600.0) as f32;
@@ -773,7 +760,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
         crate::model::area_warmup_steps(setup.warm_seconds, warm.seconds)
     };
     let steps = area_warmup + model.connection_warmup_steps;
-    let ramp_hours = (setup.warm_seconds as f64 * setup.ramp_fraction / 3600.0) as f32;
+    let ramp_hours = crate::model::ramp_hours(setup.warm_seconds, setup.ramp_fraction);
     let mut diagnostic = AreaIteration::default();
     if steps == 0
         && let Some(pool) = &mut pool
@@ -782,17 +769,18 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     }
     // Nothing between output rows needs the whole state on the host: leave it on the device.
     #[cfg(feature = "gpu-amg")]
-    let mut resident_steps = device
+    let resident_steps = device
+        && crate::volume_balance::request() == crate::volume_balance::Request::Off
         && fast_unsteady_gpu_dw_cuda::async_io_enabled()
         && pool.is_none()
         && bridges.is_none()
         && regions.is_none()
-        && locations.is_none()
+        && (locations.is_none() || line_watch_enabled())
         && overflow.links.is_empty()
         && model.connection_warmup_steps == 0
         && !model.additional.any()
         && !crate::hydro::linked()
-        && engine.start_resident_steps()?;
+        && engine.start_resident_steps(locations)?;
     let mut connection_starting_profiles = None;
     // The area record falls through the combined warm-up steps at its first period's rate. That
     // depth joins the cumulative output and the starting volume, not the volume accounting.
@@ -802,19 +790,12 @@ fn run_fixed_step<'scope, 'env: 'scope>(
         .filter(|_| model.connection_warmup_steps > 0)
         .and_then(GriddedRain::warmup_rate)
         .filter(|&rate| rate != 0.0);
-    let warm_volumes: Vec<f64> = warm_rain.map_or_else(Vec::new, |rate| {
-        area.mesh.cells[..area.mesh.physical_cell_count]
-            .iter()
-            .map(|cell| rate * warm.seconds * f64::from(cell.surface_area))
-            .collect()
+    let mut rain = model.precipitation.as_ref().map(|forcing| {
+        let mut r = RainRun::new(area, forcing, model.infiltration[0].as_deref());
+        r.set_workers(workers.clone());
+        r
     });
-    let ramp_weight = |step: usize| {
-        if ramp_hours > 0.0 {
-            (step as f32 * step_hours / ramp_hours).min(1.0)
-        } else {
-            1.0
-        }
-    };
+    let ramp_weight = |step: usize| crate::model::ramp_weight(step, warm.seconds, ramp_hours);
     let mut first_step =
         crate::step_stats::first_warmup_step(area_warmup, engine.state().stage.len());
     let mut warmup = None;
@@ -928,9 +909,12 @@ fn run_fixed_step<'scope, 'env: 'scope>(
                 engine
                     .step_coupled(0.0, Some(weight), warm, &[], &[])?
                     .diagnostic
-            } else if step > area_warmup && !warm_volumes.is_empty() {
+            } else if step > area_warmup
+                && let Some((rain, rate)) = rain.as_mut().zip(warm_rain)
+            {
+                rain.warm_step(rate, warm.seconds)?;
                 engine
-                    .warm_step_with_rain(weight, warm, &warm_volumes)?
+                    .warm_step_with_rain(weight, warm, &rain.volumes)?
                     .diagnostic
             } else if let Some(sources) = &mut line_sources {
                 sources.sample(0.0, Some(weight), warm.seconds);
@@ -976,30 +960,14 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     #[cfg(feature = "gpu-amg")]
     engine.sync_state()?;
     engine.set_weir_fraction(1.0);
-    let mut rain = model.precipitation.as_ref().map(|forcing| {
-        let mut r = RainRun::new(area, forcing, model.infiltration[0].as_deref());
-        r.set_workers(workers.clone());
-        r
-    });
-    if let Some((rain, rate)) = rain.as_mut().zip(warm_rain) {
-        for _ in 0..model.connection_warmup_steps {
-            rain.totals
-                .iter_mut()
-                .for_each(|total| *total += rate * warm.seconds);
-        }
-    }
+    // The run's own theta, on the host and on an active CUDA session (`fu_gpu_swe_set_theta`).
+    engine.set_theta(setup.step.theta)?;
     let mut volume = VolumeTally {
         start: total_storage(area, &engine.state().stage),
         rain_area: rain.as_ref().map(|rain| rain.cell_areas.iter().sum()),
         ..VolumeTally::default()
     };
     let mut balance = VolumeBalance::start(&area.name, || volume.start)?;
-    // The balance adds the storage of every step.
-    #[cfg(feature = "gpu-amg")]
-    if resident_steps && balance.is_some() {
-        engine.stop_resident_steps()?;
-        resident_steps = false;
-    }
     #[cfg(feature = "gpu-amg")]
     let mut resident: Option<super::resident::ResidentRun<'scope>> = None;
     let mut velocity_started = vec![false; area.mesh.faces.len()];
@@ -1024,39 +992,98 @@ fn run_fixed_step<'scope, 'env: 'scope>(
             });
     crate::step_stats::start()?;
     for k in 0..=end / dt {
-        let time = k * dt;
-        let hour = (time as f64 / 3600.0) as f32;
-        if k > 0 {
+        let ticks = k * dt;
+        let time = clock.at(ticks);
+        let hour = (time / 3600.0) as f32;
+        let mut pieces = Pieces::new(model.redo_halvings);
+        // The length of the last piece taken, which its rows report.
+        let mut last_seconds = step_seconds;
+        let mut open = k > 0;
+        while open {
+            let span = pieces.span(clock.at(ticks - dt), time, step_seconds);
+            last_seconds = span.seconds;
+            let (time, step_seconds) = (span.end, span.seconds);
+            let hour = (time / 3600.0) as f32;
+            let controls = StepControls {
+                seconds: step_seconds,
+                ..controls
+            };
+            let start = pieces.may_split().then(|| BeforeStep {
+                engine: engine.step_start(),
+                breaches: overflow.breaches.clone(),
+                bridges: bridges.as_ref().map(|b| b.controllers()),
+                rain: rain.as_ref().map(RainRun::before_step),
+            });
             overflow
-                .begin_step(area, &mut engine, hour, [(time - dt) as f64, time as f64])
+                .begin_step(area, &mut engine, hour, [span.start, time])
                 .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?;
             if bridges.is_some() {
-                bridge_drag(&mut bridges, &mut engine, area, dt as f64);
+                bridge_drag(&mut bridges, &mut engine, area, step_seconds);
             }
-            let result = if let Some((pool, output)) = pool.as_mut().zip(pool_results.as_mut()) {
+            let mut transfer = None;
+            let mut line_volume = 0.0;
+            let result = if let Some(pool) = &pool {
                 let stage = &engine.state().stage;
                 let next = pool
-                    .trial_with_sweep_stages(time as f64, dt as f64, stage, |face| {
+                    .trial_with_sweep_stages(time, step_seconds, stage, |face| {
                         engine.reference_stage(face)
                     })
                     .map_err(|e| format!("SWE-ELM connection at t={time} s: {e}"))?;
                 let result = engine
-                    .step_coupled(
-                        time as f64,
-                        None,
-                        controls,
-                        &next.face_flows,
-                        perimeter_faces,
-                    )
+                    .step_coupled(time, None, controls, &next.face_flows, perimeter_faces)
                     .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?;
+                transfer = Some(next);
+                result
+            } else if let Some(rain) = &mut rain {
+                rain.sample(engine.workers(), controls.seconds)
+                    .map_err(|e| format!("SWE-ELM rainfall at t={time} s: {e}"))?;
+                engine
+                    .step_with_rain(time, controls, &rain.volumes)
+                    .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?
+            } else if bridges.is_some() {
+                engine
+                    .step_coupled(time, None, controls, &[], &[])
+                    .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?
+            } else if let Some(sources) = &mut line_sources {
+                line_volume = sources.sample(time, None, controls.seconds);
+                engine
+                    .step_with_sources(time, None, controls, &sources.volumes)
+                    .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?
+            } else {
+                engine
+                    .step(time, None, controls)
+                    .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?
+            };
+            let settled = pieces.settles(result.converged);
+            if let Some(start) = start.filter(|_| !settled) {
+                pieces.split();
+                engine.undo_step(start.engine)?;
+                overflow.breaches = start.breaches;
+                if let Some((bridges, controllers)) = bridges.as_mut().zip(start.bridges) {
+                    bridges.set_controllers(controllers);
+                }
+                if let Some((rain, state)) = rain.as_mut().zip(start.rain) {
+                    rain.redo_step(state);
+                }
+                continue;
+            }
+            volume.inflow += line_volume;
+            if transfer.is_none()
+                && let Some(rain) = &mut rain
+            {
+                volume.rain += rain.accept(engine.workers());
+            }
+            if let Some(((pool, output), next)) =
+                pool.as_mut().zip(pool_results.as_mut()).zip(transfer)
+            {
                 // Native books the float32 gate and weir totals; with a breach, the
                 // total of its segment transfers.
-                volume.internal_inflow += f64::from(next.outflow_cfs()) * dt as f64;
-                output.volume.external_inflow += f64::from(next.sample.inflow_cfs) * dt as f64;
+                volume.internal_inflow += f64::from(next.outflow_cfs()) * step_seconds;
+                output.volume.external_inflow += f64::from(next.sample.inflow_cfs) * step_seconds;
                 engine.record_connection_velocities(&next);
                 pool.accepted = next;
                 let sample = pool.result_sample();
-                let days = (time as f64 / 3600.0) as f32 / 24.0;
+                let days = (time / 3600.0) as f32 / 24.0;
                 if sample.accepted_stage > output.extremes[0][0] {
                     output.extremes[0] = [sample.accepted_stage, days];
                 }
@@ -1064,66 +1091,81 @@ fn run_fixed_step<'scope, 'env: 'scope>(
                     output.extremes[1] = [sample.accepted_stage, days];
                 }
                 output.samples.push(sample);
-                result
-            } else if let Some(rain) = &mut rain {
-                rain.sample(engine.workers(), controls.seconds)
-                    .map_err(|e| format!("SWE-ELM rainfall at t={time} s: {e}"))?;
-                let result = engine
-                    .step_with_rain(time as f64, controls, &rain.volumes)
-                    .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?;
-                volume.rain += rain.accept(engine.workers());
-                result
-            } else if bridges.is_some() {
-                engine
-                    .step_coupled(time as f64, None, controls, &[], &[])
-                    .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?
-            } else if let Some(sources) = &mut line_sources {
-                volume.inflow += sources.sample(time as f64, None, controls.seconds);
-                engine
-                    .step_with_sources(time as f64, None, controls, &sources.volumes)
-                    .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?
-            } else {
-                engine
-                    .step(time as f64, None, controls)
-                    .map_err(|e| format!("SWE-ELM at t={time} s: {e}"))?
-            };
+                if !pieces.first() {
+                    let row = output.samples.len() - 2;
+                    output.samples.swap_remove(row);
+                }
+            }
             diagnostic = result.diagnostic;
             if let Some(regions) = &mut regions {
                 regions.step_swe(
                     engine.output_discharge(),
                     line_flows(&line_sources),
-                    dt as f64,
+                    step_seconds,
                 );
             }
-            volume.accept(area, boundaries, &engine, time as f64, dt as f64);
+            volume.accept(area, boundaries, &engine, time, step_seconds);
             if let Some(balance) = &mut balance {
                 let storage = total_storage(area, &engine.state().stage);
-                balance.step(time as f64, storage, volume.net_in())?;
+                balance.step(time, storage, volume.net_in())?;
             }
-            crate::step_stats::accepted(time as f64 / 3600.0, dt as f64)?;
+            crate::step_stats::accepted(time / 3600.0, step_seconds)?;
             if let Some((locations, samples)) = locations.zip(output.reference.as_mut()) {
-                samples.advance(locations, engine.output_discharge(), dt as f64);
+                samples.advance(locations, engine.output_discharge(), step_seconds);
             }
+            pieces.record(&mut output, diagnostic);
+            if pieces.accept(settled) {
+                open = false;
+                continue;
+            }
+            // The extremes take every piece; the rows below are those of the interval's end.
+            #[cfg(feature = "gpu-amg")]
+            if let Some(run) = &mut resident {
+                let summary = output.summary.as_mut().expect("requested area summary");
+                count_iteration(summary, diagnostic);
+                run.accept(&mut engine, time, step_seconds as f32, false, false)
+                    .map_err(|e| format!("SWE-ELM output at t={time} s: {e}"))?;
+                continue;
+            }
+            #[cfg(feature = "gpu-amg")]
+            engine.sync_state()?;
+            record_summary_at(
+                output.summary.as_mut().expect("requested area summary"),
+                area,
+                &engine,
+                time,
+                diagnostic,
+                &mut velocity_started,
+            );
         }
-        output.iterations.push(diagnostic);
+        if k == 0 {
+            output.iterations.push(diagnostic);
+        } else {
+            pieces.finish(&mut output, step_seconds, time / 3600.0);
+        }
         // A compact result holds no rows.
-        let base = time % model.output_seconds == 0 && !envelope_only;
-        let dss = time % intervals.hydrograph_seconds == 0 && !envelope_only;
+        let base = ticks % clock.ticks_in(model.output_seconds) == 0 && !envelope_only;
+        let dss = ticks % clock.ticks_in(intervals.hydrograph_seconds) == 0 && !envelope_only;
         #[cfg(feature = "gpu-amg")]
         if let Some(run) = &mut resident {
             let summary = output.summary.as_mut().expect("requested area summary");
             count_iteration(summary, diagnostic);
-            run.accept(&mut engine, time, dt as f32, base, dss)
+            run.accept(&mut engine, time, last_seconds as f32, base, dss)
                 .map_err(|e| format!("SWE-ELM output at t={time} s: {e}"))?;
             if base && let Some(rain) = &rain {
                 rain.record(&mut output);
+            }
+            if (base || dss)
+                && let Some((locations, samples)) = locations.zip(output.reference.as_mut())
+            {
+                samples.record_swe(locations, area, &engine, false, base, dss);
             }
             continue;
         }
         #[cfg(feature = "gpu-amg")]
         engine.sync_state()?;
         overflow.record(area, &engine, hour)?;
-        record_summary(
+        record_summary_at(
             output.summary.as_mut().expect("requested area summary"),
             area,
             &engine,
@@ -1158,14 +1200,14 @@ fn run_fixed_step<'scope, 'env: 'scope>(
             if let Some(regions) = &mut regions {
                 for (slot, due) in [base, dss].into_iter().enumerate() {
                     if due {
-                        regions.write_swe(slot, time as f64 / 3600.0, area, &engine.state().stage);
+                        regions.write_swe(slot, time / 3600.0, area, &engine.state().stage);
                     }
                 }
             }
             let seconds = if k == 0 && steps > 0 {
                 warm.seconds
             } else {
-                dt as f64
+                last_seconds
             };
             record_with_start(
                 &mut output,
@@ -1178,11 +1220,10 @@ fn run_fixed_step<'scope, 'env: 'scope>(
                 k == 0,
                 model.prior.as_ref(),
                 LineRules {
-                    flows_at_start: (bridges.is_some()
-                        || model.write_warmup
-                        || warm_rain.is_some())
-                        && model.connection_warmup_steps > 0,
-                    warm_section: warm_rain.is_some() && model.connection_warmup_steps > 0,
+                    flows_at_start: (bridges.is_some() || model.write_warmup)
+                        && model.connection_warmup_steps > 0
+                        || unconnected_warmup(model),
+                    warm_section: unconnected_warmup(model),
                     unstepped: steps == 0 && model.plan_warmup_count == 0,
                     precipitation: model.precipitation_group,
                 },
@@ -1212,7 +1253,6 @@ fn run_fixed_step<'scope, 'env: 'scope>(
             )?;
             if resident.is_none() {
                 engine.stop_resident_steps()?;
-                resident_steps = false;
             }
         }
     }
@@ -1250,8 +1290,10 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     }
     output.volume_accounting = volume.finish(end_storage);
     let output = Output {
-        step_seconds: vec![dt as f32; times.len()],
-        computation_times: (0..=end / dt).map(|k| model.start + k * dt).collect(),
+        step_seconds: vec![step_seconds as f32; times.len()],
+        computation_times: (0..=end / dt)
+            .map(|k| clock.instant(model.start, k * dt))
+            .collect(),
         times,
         storage_connection,
         // SWE-ELM does not route two-mesh links.
@@ -1315,7 +1357,8 @@ fn record_warmup_row(
 /// starting row, the last warmup sweep): `Face Flow` (the face discharge), `Face Water Surface`
 /// (the stage of the face section, floored at the invert on a perimeter face), `Face Shear
 /// Stress` and `Cell Velocity`. On the starting row a perimeter face reports its stage and shear
-/// through [`starting_perimeter_section`]. Before any sweep the stage, flow and shear are zero.
+/// through [`starting_perimeter_section`], a stage-boundary face through [`starting_stage_face`].
+/// Before any sweep the stage, flow and shear are zero.
 fn record_face_outputs(
     output: &mut AreaOutput,
     area: &FlowArea,
@@ -1327,7 +1370,7 @@ fn record_face_outputs(
     let mesh = &area.mesh;
     let velocity = engine.output_velocity();
     let faces = velocity.len();
-    let starting: Vec<_> = if additional.needs_swe_face_tracking() {
+    let mut starting: Vec<_> = if additional.needs_swe_face_tracking() {
         (0..faces)
             .map(|face| {
                 initial
@@ -1338,34 +1381,29 @@ fn record_face_outputs(
     } else {
         Vec::new()
     };
-    let flow = engine.output_discharge();
-    if additional.face_flow {
-        // On the starting row HEC-RAS 7.0.2 writes a stage-boundary face's `Face Flow` as its
-        // written `Face Velocity` times the face area at its starting `Face Water Surface` (the
-        // own-cell section), not its boundary flow: within 0.023 cfs of the native value on the
-        // Chippewa_2D SWE-ELM Courant reference, where the boundary flow differs by 24 cfs.
-        let mut starting_flow: Vec<Option<f32>> = vec![None; if initial { faces } else { 0 }];
-        if initial {
-            for (_, line) in engine.boundary_samples() {
-                for face in line {
-                    if matches!(face.prescription, Prescription::Stage)
-                        && let Some((_, section, _)) = &starting[face.index]
-                    {
-                        let written = f64::from(velocity[face.index] as f32);
-                        starting_flow[face.index] = Some((written * section.area) as f32);
-                    }
+    // On the starting row HEC-RAS 7.0.2 writes a stage-boundary face's `Face Flow` as its written
+    // `Face Velocity` times the face area at its starting `Face Water Surface`, not its boundary
+    // flow: within 0.023 cfs of the native value on the Chippewa_2D SWE-ELM Courant reference,
+    // where the boundary flow differs by 24 cfs.
+    let mut flow = std::borrow::Cow::Borrowed(engine.output_discharge());
+    if initial && !starting.is_empty() {
+        let stages = &engine.state().stage;
+        for (_, line) in engine.boundary_samples() {
+            for face in line {
+                if !matches!(face.prescription, Prescription::Stage) {
+                    continue;
                 }
+                let ghost = mesh.faces[face.index].cells[usize::from(face.outward_sign > 0)];
+                let stage = starting_stage_face(area, face.index, stages[face.cell], stages[ghost]);
+                let (section, radius) = table_section(area, face.index, stage);
+                let written = f64::from(velocity[face.index] as f32);
+                flow.to_mut()[face.index] = written * section.area;
+                starting[face.index] = Some((stage, section, radius));
             }
         }
-        output
-            .face_flow
-            .extend(flow.iter().enumerate().map(|(face, &q)| {
-                starting_flow
-                    .get(face)
-                    .copied()
-                    .flatten()
-                    .unwrap_or(q as f32)
-            }));
+    }
+    if additional.face_flow {
+        output.face_flow.extend(flow.iter().map(|&q| q as f32));
     }
     if additional.face_water_surface {
         match engine.output_face_stage() {
@@ -1463,6 +1501,7 @@ pub(crate) fn record(
     dss: bool,
     initial: bool,
     prior: Option<&PriorState>,
+    rules: LineRules,
 ) {
     record_with_start(
         output,
@@ -1474,16 +1513,16 @@ pub(crate) fn record(
         dss,
         initial,
         prior,
-        LineRules::default(),
+        rules,
     );
 }
 
 /// How [`record_with_start`] writes the boundary lines of a run.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct LineRules {
+pub(crate) struct LineRules {
     /// The first row reports the imposed flows of the last combined warm-up step.
     flows_at_start: bool,
-    /// The first row follows combined warm-up steps under area rain, so a line that carries zero
+    /// The first row follows combined warm-up steps of an area without connections, so a line that carries zero
     /// flow already reports the boundary section stage of the last sweep, as every later row does
     /// (HEC-RAS 7.0.2, 138k-cell plan).
     warm_section: bool,
@@ -1498,9 +1537,18 @@ pub(super) struct LineRules {
     precipitation: bool,
 }
 
-#[cfg(feature = "gpu-amg")]
 impl LineRules {
+    /// The first row of a Courant-stepped area.
+    pub(super) fn courant_start(model: &Model) -> Self {
+        Self {
+            flows_at_start: unconnected_warmup(model),
+            warm_section: unconnected_warmup(model),
+            ..Self::default()
+        }
+    }
+
     /// The rules of every row after the first; the other two are the first row's.
+    #[cfg(feature = "gpu-amg")]
     pub(super) fn later_rows(model: &Model) -> Self {
         Self {
             precipitation: model.precipitation_group,
@@ -1759,25 +1807,7 @@ fn starting_profile(stage: &[f64], velocity: &[f64]) -> (Vec<f32>, Vec<f32>) {
     (stage, velocity)
 }
 
-pub(crate) fn record_summary(
-    summary: &mut AreaSummary,
-    area: &FlowArea,
-    engine: &SweElm<'_>,
-    elapsed: i64,
-    diagnostic: AreaIteration,
-    velocity_started: &mut [bool],
-) {
-    record_summary_at(
-        summary,
-        area,
-        engine,
-        elapsed as f64,
-        diagnostic,
-        velocity_started,
-    );
-}
-
-/// [`record_summary`] at an elapsed time in seconds that need not be whole (Courant steps).
+/// Record the summary envelopes at an elapsed time in seconds, which need not be whole.
 pub(crate) fn record_summary_at(
     summary: &mut AreaSummary,
     area: &FlowArea,
@@ -1942,8 +1972,36 @@ impl<'a> RainRun<'a> {
         self.workers = workers;
     }
 
+    /// Rain at `rate` (ft/s) for one combined warm-up step of `seconds`: the loss layer takes its
+    /// part, and the gross depth joins the cumulative total. The rain clock stands still.
+    pub(super) fn warm_step(&mut self, rate: f64, seconds: f64) -> Result<(), String> {
+        self.volumes.fill(rate);
+        if let Some(loss) = &mut self.loss {
+            loss.route_trial_in(self.workers.as_deref(), seconds, &mut self.volumes)?;
+            loss.accept_trial();
+        }
+        for (volume, area) in self.volumes.iter_mut().zip(&self.cell_areas) {
+            *volume = *volume * seconds * area;
+        }
+        for total in &mut self.totals {
+            *total += rate * seconds;
+        }
+        Ok(())
+    }
+
     fn sample(&mut self, workers: Option<&ThreadPool>, seconds: f64) -> Result<(), String> {
         self.sample_to(workers, self.hours + seconds / 3600.0, seconds)
+    }
+
+    /// What sampling a step changes, to be given to [`Self::redo_step`].
+    pub(super) fn before_step(&self) -> (RainState, f64) {
+        (self.state.clone(), self.hours)
+    }
+
+    /// Forget a step that was sampled and not accepted.
+    pub(super) fn redo_step(&mut self, (state, hours): (RainState, f64)) {
+        self.state = state;
+        self.hours = hours;
     }
 
     /// Sample the step from the last sampled hour to `end` hours, `seconds` long. A Courant step
@@ -2074,7 +2132,7 @@ impl VolumeTally {
             } else {
                 for face in &line.faces {
                     let (_, sign) = area.mesh.boundary_cell(face.index).unwrap();
-                    self.add(f64::from(sign) * engine.booked_discharge(face.index) * seconds);
+                    self.add(f64::from(sign) * engine.output_discharge()[face.index] * seconds);
                 }
             }
         }
@@ -2123,6 +2181,40 @@ impl VolumeTally {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the actual process setting without mutating the parallel test runner's environment.
+    #[test]
+    fn line_watch_uses_solver_switch_grammar_and_defaults_on() {
+        const EXPECT: &str = "FU_TEST_LINE_WATCH_EXPECT";
+        const VAR: &str = "FAST_UNSTEADY_GPU_SWE_LINE_WATCH";
+        if let Ok(expected) = std::env::var(EXPECT) {
+            assert_eq!(line_watch_enabled(), expected == "true");
+            return;
+        }
+        for (value, expected) in [
+            (None, true),
+            (Some("true"), true),
+            (Some("false"), false),
+            (Some("on"), true),
+            (Some("off"), false),
+            (Some("0"), false),
+            (Some("1"), true),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.arg("line_watch_uses_solver_switch_grammar_and_defaults_on")
+                .env(EXPECT, expected.to_string())
+                .env_remove(VAR);
+            if let Some(value) = value {
+                cmd.env(VAR, value);
+            }
+            let child = cmd.output().unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{value:?}: {child:?}"
+            );
+        }
+    }
 
     /// Kalamazoo p35: 7 h of 5 min rows end on a row; p41's 37 min window with 15 min rows ends on
     /// the 30 min row, while the steps go on to its end.
@@ -2181,6 +2273,34 @@ mod tests {
         ] {
             assert_eq!(&series[4..8], &series[8..12]);
         }
+    }
+
+    /// A combined warm-up step rains through the loss layer and leaves the rain clock alone.
+    #[test]
+    fn a_warm_step_rains_through_the_loss_layer() {
+        let geometry = crate::geometry::Geometry {
+            areas: vec![crate::forcing::tests::two_cell_area()],
+        };
+        let area = &geometry.areas[0];
+        let date = "01Jan2000 00:00:00";
+        let rain = GriddedRain::read_area_hydrograph(
+            fast_unsteady_bundle::precipitation_hydrograph::AreaPrecipitation {
+                area: area.name.clone(),
+                start_date: date.into(),
+                ordinates: vec![[0., 0.], [0.125, 2.]],
+            },
+            &geometry,
+            fast_unsteady_results::time::parse_datetime(date).unwrap(),
+        )
+        .unwrap();
+        let loss = InfiltrationLoss::fully_pervious_curve_numbers(&[50., 100.]);
+        let mut run = RainRun::new(area, &rain, Some(&loss));
+        run.warm_step(0.001, 30.0).unwrap();
+        assert_eq!(run.volumes[0], 0.0);
+        let through = 0.03 * run.cell_areas[1];
+        assert!((run.volumes[1] / through - 1.0).abs() < 1e-6);
+        assert!(run.totals.iter().all(|&depth| (depth - 0.03).abs() < 1e-12));
+        assert_eq!(run.hours, 0.0);
     }
 
     /// A deficit-and-constant layer under SWE-ELM: while the deficit takes the rain, nothing
@@ -2303,7 +2423,14 @@ mod tests {
                     diagnostic = result.diagnostic;
                 }
                 let summary = output.summary.as_mut().unwrap();
-                record_summary(summary, &area, &engine, 2 * k, diagnostic, &mut started);
+                record_summary_at(
+                    summary,
+                    &area,
+                    &engine,
+                    2.0 * k as f64,
+                    diagnostic,
+                    &mut started,
+                );
                 record(
                     &mut output,
                     &area,
@@ -2314,6 +2441,7 @@ mod tests {
                     true,
                     k == 0,
                     None,
+                    LineRules::default(),
                 );
             }
             output
@@ -2647,13 +2775,6 @@ mod tests {
     }
 
     #[test]
-    fn warm_up_rain_on_a_loss_layer_is_refused() {
-        assert!(super::refuse_warm_losses(1e-6, true).is_err());
-        assert!(super::refuse_warm_losses(1e-6, false).is_ok());
-        assert!(super::refuse_warm_losses(0.0, true).is_ok());
-    }
-
-    #[test]
     fn precipitation_excess_is_booked_once_in_the_water_balance() {
         let volume = VolumeTally {
             start: ACRE_FOOT,
@@ -2705,6 +2826,7 @@ mod tests {
                 false,
                 k == 0,
                 None,
+                LineRules::default(),
             );
             let cells = area.mesh.cells.len();
             let phys = area.mesh.physical_cell_count;

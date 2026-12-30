@@ -10,7 +10,11 @@ use std::collections::HashMap;
 /// HEC-RAS 7.0.2 adds the step to a clock that starts at `-rows * step` hours, so the values are
 /// not the multiples of the step (BaldEagleDamBrk p18 and Chippewa_2D p02, bitwise).
 pub fn warmup_days(rows: usize, seconds: i64) -> Vec<f64> {
-    time::fixed_step_days(rows, seconds, -(rows as f64) * (seconds as f64 / 3600.0))
+    time::fixed_step_days(
+        rows,
+        seconds as f64,
+        -(rows as f64) * (seconds as f64 / 3600.0),
+    )
 }
 
 /// Put the `rows` rows that `warm` holds of each Base Output time series in front of the rows of

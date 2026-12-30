@@ -17,6 +17,9 @@ pub struct MeshLinkGeometry {
     /// tailwater cell of each of its barrels.
     pub culvert: Option<Vec<(String, [Vec<i32>; 2])>>,
     pub equation_weir: bool,
+    /// The connection has an outlet rating curve beside its gate group: `Structure Variables`
+    /// then ends with its flow.
+    pub outlet_curve: bool,
     pub node_pointer: i32,
     pub starting_station: f32,
     pub reference_station: f32,
@@ -52,7 +55,9 @@ pub struct MeshLinkSample {
     pub gate: [f32; 6],
     /// One `Culvert Groups` row per culvert group of the geometry, in its order.
     pub culvert: Option<Vec<[f32; 5]>>,
-    pub structure: [f32; 5],
+    /// Total and weir flow, head-water and tail-water stage, gate (or culvert) flow and outlet
+    /// rating curve flow. A connection writes as many of them as it has columns.
+    pub structure: [f32; 6],
     pub weir: [f32; 9],
     pub segment_flows: Vec<f32>,
     /// Headwater and tailwater perimeter cell stages.
@@ -320,6 +325,10 @@ fn add_connection(
             } else if g.culvert.is_some() {
                 structure_columns.push(("Total Culvert Flow", "cfs"));
             }
+            // HEC-RAS 7.0.2 on a gated connection with a curve: the sixth column, after the gate flow.
+            if g.outlet_curve {
+                structure_columns.push(("Rating Curve Flow", "cfs"));
+            }
             let width = structure_columns.len();
             add(
                 format!("{conn}/Structure Variables"),
@@ -411,6 +420,7 @@ mod tests {
             gate_name: "Gate #1".into(),
             culvert: None,
             equation_weir: false,
+            outlet_curve: false,
             node_pointer: 1,
             starting_station: 0.0,
             reference_station: 50.0,
@@ -430,7 +440,7 @@ mod tests {
             breach: None,
             gate: [0.0; 6],
             culvert: None,
-            structure: [0.0; 5],
+            structure: [0.0; 6],
             weir: [0.0; 9],
             segment_flows: vec![0.0; 3],
             cells: [vec![650.0], vec![640.0, 641.0]],
@@ -511,6 +521,7 @@ mod same_mesh_layout_tests {
             gate_name: gate_name.into(),
             culvert: None,
             equation_weir: false,
+            outlet_curve: false,
             node_pointer: 1,
             starting_station: 0.0,
             reference_station: 50.0,
@@ -534,7 +545,7 @@ mod same_mesh_layout_tests {
             breach: None,
             gate: [1.0; 6],
             culvert: None,
-            structure: [2.0; 5],
+            structure: [2.0; 6],
             weir: [3.0; 9],
             segment_flows: vec![4.0; 3],
             cells: [vec![650.0, 651.0], vec![640.0, 641.0]],

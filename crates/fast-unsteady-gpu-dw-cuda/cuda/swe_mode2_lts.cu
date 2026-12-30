@@ -413,9 +413,11 @@ struct BodySpecial {
         // The stretch an open breach has taken out of the crest.
         D cut0 = 0.0, cut1 = 0.0;
         if (o[0] > 1.5) {
-            const D reach = D(0.5) * D(o[1]) + D(o[3]) * (high(link[6], o[2]) - D(o[2]));
-            cut0 = D(link[3]) - reach;
-            cut1 = D(link[3]) + reach;
+            const D depth = high(link[6], o[2]) - D(o[2]);
+            const D reach_left = D(0.5) * D(o[1]) + D(o[3]) * depth;
+            const D reach_right = D(0.5) * D(o[1]) + D(o[4]) * depth;
+            cut0 = D(link[3]) - reach_left;
+            cut1 = D(link[3]) + reach_right;
         }
         for (uint32_t j = d.sp_piece_ptr[k]; j < d.sp_piece_ptr[k + 1]; ++j) {
             const double* p = d.sp_piece + (size_t)PIECE_VALUES * j;

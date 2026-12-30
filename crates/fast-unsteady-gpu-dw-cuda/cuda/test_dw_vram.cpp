@@ -2483,6 +2483,7 @@ struct TestLink {
     bool tangent = false;
     int32_t returned = 1;
     int32_t calls = 0;
+    int32_t restless_calls = 0;  // calls that report a moving flow whatever the flow did
     double last_flow = std::numeric_limits<double>::infinity();
     FuGpuDwTransfer full{};
 };
@@ -2503,7 +2504,8 @@ static int32_t test_link_flow(void* user, int32_t phase, int32_t, const double* 
     t.slope_b = link.tangent ? -link.k : 0.0;
     t.entry_a = stage[0];
     t.entry_b = stage[1];
-    *moving = !link.tangent && std::fabs(t.flow - link.last_flow) > 1e-7;
+    *moving = (!link.tangent && std::fabs(t.flow - link.last_flow) > 1e-7) ||
+              link.calls <= link.restless_calls;
     link.last_flow = t.flow;
     if (phase == FU_GPU_DW_LINK_FULL || phase == FU_GPU_DW_LINK_START) link.full = t;
     out[0] = t;
@@ -2681,6 +2683,47 @@ static int run_structure_test() {
     const double start = volume(mesh.initial_stage, -1, 0.0);
     error = std::fabs(volume(crest.stage, -1, 0.0) - start) / start;
     check("and keeps the volume", error < 1e-9, error, "relative");
+
+    // HEC-RAS 6.6 rule: with nothing left to seed a local grid, a flow that still moves holds a 7.0
+    // step open and ends a 6.6 step at the third outer iteration.
+    FuGpuDwStepOutput ended[2]{};
+    std::vector<double> reached[2];
+    TestLink restless[2] = {between(cell_a, cell_b, -1), between(cell_a, cell_b, -1)};
+    for (int on = 0; on < 2; ++on) {
+        FuGpuDwHandle* h66 = nullptr;
+        const int32_t cells[2] = {cell_a, cell_b};
+        restless[on].q0 = 1.0;
+        restless[on].restless_calls = 8;
+        FuGpuDwStepInput loose{};
+        loose.uniform_rain_rate = -1.0;
+        loose.dt = 15.0;
+        loose.theta = 1.0;
+        loose.stage_tolerance = 0.5;
+        loose.volume_tolerance = 0.5;
+        loose.max_iterations = 60;
+        const FuGpuDwLinks moving{test_link_flow, &restless[on], 1, 0};
+        reached[on].assign(static_cast<size_t>(mesh.num_cells), 0.0);
+        const bool ran =
+            fu_gpu_dw_create(&mdesc, &cfg, &h66) == FU_GPU_AGMG_OK &&
+            fu_gpu_dw_set_watch(h66, 2, cells, 0, nullptr) == FU_GPU_AGMG_OK &&
+            fu_gpu_dw_set_empty_grid_rule(h66, on) == FU_GPU_AGMG_OK &&
+            fu_gpu_dw_step_linked(h66, &loose, &ended[on], &moving) == FU_GPU_AGMG_OK &&
+            fu_gpu_dw_read_state(h66, reached[on].data(), nullptr) == FU_GPU_AGMG_OK;
+        if (!ran) {
+            std::fprintf(stderr, "  [FAIL] empty-grid rule %d: %s\n", on, fu_gpu_dw_last_error(h66));
+            ++failures;
+        }
+        fu_gpu_dw_destroy(h66);
+    }
+    check("7.0: a moving flow holds the step open",
+          ended[0].active_cells >= 0 && ended[0].outer_iterations >= 6,
+          ended[0].outer_iterations, "outer iterations");
+    check("6.6: an empty local grid ends it",
+          ended[1].active_cells == -1 && ended[1].outer_iterations == 3 && ended[1].converged,
+          ended[1].outer_iterations, "outer iterations");
+    d = worst(reached[0], reached[1]);
+    check("6.6: at a stage inside the tolerance", d < 0.5 && restless[1].calls < restless[0].calls, d,
+          "ft");
 
     // What the engine cannot take is refused.
     FuGpuDwHandle* h = nullptr;

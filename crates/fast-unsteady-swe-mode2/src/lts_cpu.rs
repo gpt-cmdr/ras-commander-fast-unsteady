@@ -17,8 +17,8 @@ use crate::mesh::{FaceTable, Mesh};
 use crate::proved::{donor, ktab};
 use crate::quarantine::{Mode2Error, UnqualifiedMode2Token};
 use crate::structures::{
-    Drawn, DriveEnds, KIND_FLOW, KIND_SLOPE, KIND_STAGE, Opening, face_velocity, inner_section,
-    link_flow, special_conductance,
+    BREACH_VALUES, Drawn, DriveEnds, KIND_FLOW, KIND_SLOPE, KIND_STAGE, Opening, face_velocity,
+    inner_section, link_flow, special_conductance,
 };
 
 /// Stage of an imposed cell: linear in time over the window, in integers up to the one division.
@@ -457,7 +457,7 @@ impl LtsCpu {
                 open0: vec![0.0; mesh.specials.series],
                 open1: vec![0.0; mesh.specials.series],
             },
-            breach: vec![[0.0; 5]; mesh.specials.links.len()],
+            breach: vec![[0.0; BREACH_VALUES]; mesh.specials.links.len()],
             follow: vec![0.0; driven],
             shear: vec![0.0; ec],
             visc: vec![0.0; ef],

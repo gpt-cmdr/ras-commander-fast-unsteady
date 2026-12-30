@@ -62,7 +62,7 @@ impl FvLateralModel {
             .unwrap_or_default();
         if warmup_steps > 0.0
             && warmup_hours > 0.0
-            && (warmup_hours as f32) * 3600.0 != mesh.base_step_seconds as f32
+            && (warmup_hours as f32) * 3600.0 != mesh.base_step_seconds() as f32
         {
             return Err(
                 "FV lateral exchange requires the computation interval during warm-up".into(),
@@ -127,7 +127,7 @@ impl FvLateralModel {
             receivers.push(mapped);
             maps.push(LateralOutputMap::new(weir, exchange_map.edges())?);
         }
-        let dss = DssIntervals::read(bundle, mesh.base_step_seconds)?;
+        let dss = DssIntervals::read(bundle, mesh.base_step_seconds())?;
         Ok(Self {
             mesh,
             xs,
@@ -185,7 +185,7 @@ impl FvLateralModel {
         };
         run.area.output.volume_accounting = run.area.volume.finish(mesh_balance.end);
         let output = Output {
-            step_seconds: vec![model.base_step_seconds as f32; times.len()],
+            step_seconds: vec![model.base_step_seconds() as f32; times.len()],
             times,
             computation_times: run.computation_times,
             storage_connection: Vec::new(),
@@ -296,7 +296,7 @@ impl MeshLateral for FvMeshRun<'_> {
         let mesh = &self.area.geometry.mesh;
         let elapsed = trial
             .main_step
-            .map_or(0, |step| step as i64 * model.mesh.base_step_seconds);
+            .map_or(0, |step| step as i64 * model.mesh.base_step_seconds());
         let seconds = trial.time.dt_seconds;
         let mut held = self.empty_rows(None);
         sample_tailwater(mesh, &model.receivers, &self.area.state.stage, &mut held);

@@ -933,7 +933,8 @@ impl InlineOverflow {
         let last = Opening {
             width: record.final_width,
             bottom: record.final_invert,
-            side_slope: record.side_slope,
+            left_slope: record.left_slope,
+            right_slope: record.right_slope,
             top: None,
         };
         if cut_crest(&self.embankment, record.station, last).is_none() {
@@ -2482,7 +2483,8 @@ mod tests {
         let pipe = Opening {
             width: 10.0,
             bottom: 615.0,
-            side_slope: 0.0,
+            left_slope: 0.0,
+            right_slope: 0.0,
             top: Some(625.0),
         };
         let flow = breach_flow(&inline, Some(pipe), 660.0);
@@ -2501,7 +2503,8 @@ mod tests {
         let open = Opening {
             width: 40.0,
             bottom: 640.0,
-            side_slope: 0.5,
+            left_slope: 0.5,
+            right_slope: 0.5,
             top: None,
         };
         let flow = breach_flow(&inline, Some(open), 660.0);

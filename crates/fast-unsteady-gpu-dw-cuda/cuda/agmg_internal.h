@@ -85,6 +85,10 @@ void lend_parts(FuGpuAgmgHandle* h, SolverParts* parts);
 
 /* Enable or disable VRAM-active buffer deduplication and 32-row active-tile masks on `h`. */
 void set_vram_active(FuGpuAgmgHandle* h, bool active);
+struct RefreshCounts { uint64_t full = 0, skipped = 0, retries = 0; };
+void set_selective_refresh(FuGpuAgmgHandle* h, bool on);
+RefreshCounts refresh_counts(const FuGpuAgmgHandle* h);
+cudaError_t upper_drift(int n, const double* saved, const double* current, double* result, cudaStream_t stream);
 
 /*
  * Point-Jacobi PCG on `h` in place of the multigrid cycle: z = r / diag(A), the same fine matrix, the
@@ -117,7 +121,7 @@ JacobiStats jacobi_stats(const FuGpuAgmgHandle* h);
 // Import holds these on the host until the first level upload has allocated d_x.
 struct JacobiSeed {
     std::vector<double> x;
-    int32_t last = 0, last_full = 0, base = 0, failures = 0, sticky_solves = 0;
+    int32_t last = 0, last_full = 0, base = 0, failures = 0, sticky_solves = 0, next_check = 0;
     bool has_base = false, has_full_base = false, sticky = false;
     double scale = 1.0;
 };

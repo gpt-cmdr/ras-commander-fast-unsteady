@@ -15,7 +15,7 @@ use crate::model::exchange::{
 };
 use crate::swe_elm::model::fixed_step_controls;
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
-use crate::swe_elm::model::{VolumeTally, record, record_summary, total_storage};
+use crate::swe_elm::model::{VolumeTally, record, record_summary_at, total_storage};
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 use crate::swe_elm::step::SweElm;
 use fast_unsteady_bundle::Bundle;
@@ -158,11 +158,11 @@ impl LateralCoupledModel {
                 if clock.main_step == Some(1) {
                     volume.start = total_storage(area, &swe.state().stage);
                     output.iterations.push(diagnostic);
-                    record_summary(
+                    record_summary_at(
                         output.summary.as_mut().expect("requested SWE-ELM summary"),
                         area,
                         &swe,
-                        0,
+                        0.0,
                         diagnostic,
                         &mut velocity_started,
                     );
@@ -176,6 +176,7 @@ impl LateralCoupledModel {
                         true,
                         true,
                         None,
+                        Default::default(),
                     );
                     computation_times.push(model.start);
                     transfers.push(flow_by_piece.clone());
@@ -196,7 +197,7 @@ impl LateralCoupledModel {
                 sample_tailwater(mesh, &self.receivers, &start_stage, &mut tailwater);
                 let elapsed = clock
                     .main_step
-                    .map_or(0, |step| step as i64 * model.base_step_seconds);
+                    .map_or(0, |step| step as i64 * model.base_step_seconds());
                 let seconds = f64::from(clock.seconds);
                 let trial_controls = crate::swe_elm::step::StepControls {
                     seconds,
@@ -341,11 +342,11 @@ impl LateralCoupledModel {
                     volume.accept(area, boundaries, &swe, elapsed as f64, seconds);
                     coupling_retries.push(retries);
                     output.iterations.push(diagnostic);
-                    record_summary(
+                    record_summary_at(
                         output.summary.as_mut().expect("requested SWE-ELM summary"),
                         area,
                         &swe,
-                        elapsed,
+                        elapsed as f64,
                         diagnostic,
                         &mut velocity_started,
                     );
@@ -361,6 +362,7 @@ impl LateralCoupledModel {
                             hydrograph,
                             false,
                             None,
+                            Default::default(),
                         );
                     }
                     if base {
@@ -381,7 +383,7 @@ impl LateralCoupledModel {
         volume.outflow += internal_outflow_ft3;
         output.volume_accounting = volume.finish(end_storage);
         let mesh = Output {
-            step_seconds: vec![model.base_step_seconds as f32; times.len()],
+            step_seconds: vec![model.base_step_seconds() as f32; times.len()],
             times,
             computation_times,
             storage_connection: Vec::new(),

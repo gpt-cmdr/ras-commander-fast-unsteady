@@ -8,20 +8,24 @@ mod fd32;
 pub use fd32::FaerFd32;
 
 use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
-use faer::linalg::solvers::Solve;
-use faer::sparse::{SparseColMat, Triplet};
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::perm::PermRef;
+use faer::sparse::linalg::colamd;
+use faer::sparse::linalg::lu::simplicial::{self, SimplicialLu};
+use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
+use faer::{Conj, MatMut, Par};
 
-/// The high-level faer calls here take their thread count from faer's process-wide setting,
-/// which faer's `rayon` feature (our `faer-parallel`) sets to every core. These solves are
-/// single-threaded (module docs), so the setting is pinned before each.
-fn pin_one_thread() {
-    faer::set_global_parallelism(faer::Par::Seq);
-}
-
+/// Pure-Rust sparse LU using `faer`'s simplicial LU (`lu::simplicial`) directly, avoiding
+/// `lu::supernodal` so zero FMA (`pulp::x86::V3`) instructions are emitted into the binary.
 #[derive(Default)]
 pub struct FaerSolver {
     pattern: Option<CsrPattern>,
-    lu: Option<faer::sparse::linalg::solvers::Lu<usize, f64>>,
+    col_perm_fwd: Vec<usize>,
+    col_perm_inv: Vec<usize>,
+    row_perm_fwd: Vec<usize>,
+    row_perm_inv: Vec<usize>,
+    lu: Option<SimplicialLu<usize, f64>>,
+    buffer: Option<MemBuffer>,
 }
 
 impl FaerSolver {
@@ -37,8 +41,30 @@ impl LinearSolver for FaerSolver {
 
     fn analyze(&mut self, pattern: &CsrPattern) -> Result<(), SolverError> {
         pattern.validate()?;
+        let n = pattern.n;
+        let sym =
+            SymbolicSparseColMatRef::new_checked(n, n, &pattern.row_ptr, None, &pattern.col_idx);
+        let mut col_perm_fwd = vec![0usize; n];
+        let mut col_perm_inv = vec![0usize; n];
+        let mut ord_buf = MemBuffer::new(colamd::order_scratch::<usize>(n, n, pattern.nnz()));
+        colamd::order(
+            &mut col_perm_fwd,
+            &mut col_perm_inv,
+            sym,
+            Default::default(),
+            MemStack::new(&mut ord_buf),
+        )
+        .map_err(|e| SolverError::Backend(format!("faer COLAMD: {e:?}")))?;
+        let scratch = simplicial::factorize_simplicial_numeric_lu_scratch::<usize, f64>(n, n).or(
+            simplicial::solve_transpose_in_place_scratch::<usize, f64>(n, 1, Par::Seq),
+        );
         self.pattern = Some(pattern.clone());
+        self.col_perm_fwd = col_perm_fwd;
+        self.col_perm_inv = col_perm_inv;
+        self.row_perm_fwd = vec![0usize; n];
+        self.row_perm_inv = vec![0usize; n];
         self.lu = None;
+        self.buffer = Some(MemBuffer::new(scratch));
         Ok(())
     }
 
@@ -52,18 +78,26 @@ impl LinearSolver for FaerSolver {
                 "pattern differs from analysis".into(),
             ));
         }
-        let mut triplets = Vec::with_capacity(p.nnz());
-        for i in 0..p.n {
-            for k in p.row_ptr[i]..p.row_ptr[i + 1] {
-                triplets.push(Triplet::new(i, p.col_idx[k], matrix.values[k]));
-            }
-        }
-        let a = SparseColMat::<usize, f64>::try_new_from_triplets(p.n, p.n, &triplets)
-            .map_err(|e| SolverError::Backend(format!("faer assembly: {e:?}")))?;
-        pin_one_thread();
-        let lu = a
-            .sp_lu()
-            .map_err(|e| SolverError::Backend(format!("faer LU: {e:?}")))?;
+        let n = p.n;
+        // Compressed rows of A already have the compressed-column layout of A^T; factoring A^T and
+        // solving A = (A^T)^T avoids a triplet/transpose copy on every factorization.
+        let sym = SymbolicSparseColMatRef::new_checked(n, n, &p.row_ptr, None, &p.col_idx);
+        let mat_t = SparseColMatRef::new(sym, &matrix.values);
+        let col_perm = PermRef::new_checked(&self.col_perm_fwd, &self.col_perm_inv, n);
+        let mut lu = self.lu.take().unwrap_or_default();
+        let buf = self
+            .buffer
+            .as_mut()
+            .ok_or(SolverError::OutOfOrder("factor before analyze"))?;
+        simplicial::factorize_simplicial_numeric_lu(
+            &mut self.row_perm_fwd,
+            &mut self.row_perm_inv,
+            &mut lu,
+            mat_t,
+            col_perm,
+            MemStack::new(buf),
+        )
+        .map_err(|e| SolverError::Backend(format!("faer LU: {e:?}")))?;
         self.lu = Some(lu);
         Ok(())
     }
@@ -74,15 +108,24 @@ impl LinearSolver for FaerSolver {
             .as_ref()
             .ok_or(SolverError::OutOfOrder("solve before factor"))?;
         let n = rhs.len();
-        if x.len() != n {
+        if x.len() != n || self.row_perm_fwd.len() != n {
             return Err(SolverError::DimensionMismatch("vector length".into()));
         }
-        let b = faer::Mat::<f64>::from_fn(n, 1, |i, _| rhs[i]);
-        pin_one_thread();
-        let sol = lu.solve(&b);
-        for (i, xi) in x.iter_mut().enumerate() {
-            *xi = sol[(i, 0)];
-        }
+        let buf = self
+            .buffer
+            .as_mut()
+            .ok_or(SolverError::OutOfOrder("solve before factor"))?;
+        let row_perm = PermRef::new_checked(&self.row_perm_fwd, &self.row_perm_inv, n);
+        let col_perm = PermRef::new_checked(&self.col_perm_fwd, &self.col_perm_inv, n);
+        x.copy_from_slice(rhs);
+        lu.solve_transpose_in_place_with_conj(
+            row_perm,
+            col_perm,
+            Conj::No,
+            MatMut::from_column_major_slice_mut(x, n, 1),
+            Par::Seq,
+            MemStack::new(buf),
+        );
         // faer's simplicial LU returns Ok on an exact zero pivot (faer issue #339 on Codeberg).
         if let Some(row) = x.iter().position(|v| !v.is_finite()) {
             return Err(SolverError::ZeroPivot { row });

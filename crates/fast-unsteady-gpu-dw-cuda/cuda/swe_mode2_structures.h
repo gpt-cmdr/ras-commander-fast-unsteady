@@ -10,7 +10,7 @@ namespace fu_m2_engine {
 
 const uint32_t KIND_STAGE = 0, KIND_FLOW = 1, KIND_SLOPE = 2, KIND_LINK = 3;
 const uint32_t NO_FACE = 0xffffffffu;
-const int GATE_VALUES = 6, PIECE_VALUES = 4, LINK_VALUES = 7, BREACH_VALUES = 5;
+const int GATE_VALUES = 6, PIECE_VALUES = 4, LINK_VALUES = 7, BREACH_VALUES = 6;
 
 M2_HD D high(D a, D b) { return a < b ? b : a; }
 M2_HD D low(D a, D b) { return a < b ? a : b; }
@@ -109,7 +109,7 @@ M2_HD D gate_flow(D g, const double* gate, D open, D pool, D tail) {
 // Flow through a breach that is still a pipe.
 M2_HD D pipe_flow(D g, const double* link, const double* o, D pool, D tail) {
     const Sides s = sides(pool, tail);
-    const D width = o[1], bottom = o[2], top = o[4];
+    const D width = o[1], bottom = o[2], top = o[5];
     const D depth = s.up - bottom;
     const D height = top - bottom;
     if (!(depth > 0.0) || !(s.up > s.down) || !(height > 0.0)) return 0.0;
@@ -131,8 +131,14 @@ M2_HD D pipe_flow(D g, const double* link, const double* o, D pool, D tail) {
 M2_HD Drawn open_flow(const double* link, const double* o, D pool, D from_x, D from_z, D to_x, D to_z) {
     const D width = o[1], bottom = o[2], rim = high(link[6], o[2]);
     const D half = D(0.5) * width;
-    const D wing = D(o[3]) * (rim - bottom);
-    const D xs[4] = {D(link[3]) - (half + wing), D(link[3]) - half, D(link[3]) + half, D(link[3]) + (half + wing)};
+    const D wing_left = D(o[3]) * (rim - bottom);
+    const D wing_right = D(o[4]) * (rim - bottom);
+    const D xs[4] = {
+        D(link[3]) - (half + wing_left),
+        D(link[3]) - half,
+        D(link[3]) + half,
+        D(link[3]) + (half + wing_right),
+    };
     const D zs[4] = {rim, bottom, bottom, rim};
     Drawn sum = {D(0.0), D(0.0)};
     for (int i = 0; i < 3; ++i) {

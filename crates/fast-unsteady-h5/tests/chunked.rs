@@ -55,7 +55,7 @@ fn fast_chunked_read_matches_the_reader_on_written_layouts() {
     let mut f = File::default();
     let values = |n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32).sin() * 1e3).collect() };
     // (shape, chunk, deflate)
-    let cases: [(&[u64], &[u64], Option<u32>); 8] = [
+    let cases: [(&[u64], &[u64], Option<u32>); 12] = [
         (&[1000, 23], &[1, 23], Some(1)),
         (&[1000, 23], &[64, 23], Some(1)),
         (&[1001, 7], &[100, 3], Some(6)),
@@ -65,6 +65,13 @@ fn fast_chunked_read_matches_the_reader_on_written_layouts() {
         (&[433, 4026], &[12, 4026], Some(1)),
         // Cross the tiled scratch batch boundary with two clipped dimensions.
         (&[1031, 1031], &[64, 127], None),
+        // One column per chunk, as HEC-RAS stores its property tables: small (read by one
+        // thread), then large enough for the codec pool, in many bands and in one.
+        (&[1001, 4], &[100, 1], Some(1)),
+        (&[90_001, 4], &[137, 1], Some(1)),
+        (&[90_001, 4], &[100_000, 1], Some(1)),
+        // Chunks two columns wide, the last one past the end of the row.
+        (&[501, 3], &[10, 2], Some(1)),
     ];
     for (i, (shape, chunk, deflate)) in cases.iter().enumerate() {
         let n = shape.iter().product::<u64>() as usize;

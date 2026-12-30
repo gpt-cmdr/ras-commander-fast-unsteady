@@ -32,7 +32,8 @@ struct Structure {
 }
 
 /// What `select` depends on besides the fixed mesh, full pattern and backend: which cells are
-/// wet (stage above the cell invert), the boundary cells and the internal-structure cells.
+/// wet (stage above the cell invert) or take in water from a source such as rain, the boundary
+/// cells and the internal-structure cells.
 #[derive(Default, PartialEq, Eq)]
 struct Key {
     wet: Vec<u64>,
@@ -41,8 +42,15 @@ struct Key {
 }
 
 impl Key {
-    /// `beds` holds the bed of each physical cell.
-    fn refresh(&mut self, beds: &[f64], stage: &[f64], boundaries: &[usize], structures: &[usize]) {
+    /// `beds` holds the bed and `sources` the source rate of each physical cell.
+    fn refresh(
+        &mut self,
+        beds: &[f64],
+        stage: &[f64],
+        sources: &[f64],
+        boundaries: &[usize],
+        structures: &[usize],
+    ) {
         self.wet.clear();
         self.wet.resize(stage.len().div_ceil(64), 0);
         for ((word, stage), beds) in self
@@ -53,6 +61,11 @@ impl Key {
         {
             for (bit, (&elevation, &bed)) in stage.iter().zip(beds).enumerate() {
                 *word |= u64::from(elevation > bed) << bit;
+            }
+        }
+        for (word, sources) in self.wet.iter_mut().zip(sources.chunks(64)) {
+            for (bit, &source) in sources.iter().enumerate() {
+                *word |= u64::from(source > 0.0) << bit;
             }
         }
         self.boundaries.clear();
@@ -107,15 +120,20 @@ impl ActiveDomain {
         mesh: &Mesh,
         beds: &[f64],
         stage: &[f64],
+        sources: &[f64],
         boundaries: &[usize],
         structures: &[usize],
         full: &CsrPattern,
         backend: &str,
     ) -> Option<Self> {
         if !crate::tuning::switches().active_reuse {
-            return Self::select(mesh, beds, stage, boundaries, structures, full, backend);
+            return Self::select(
+                mesh, beds, stage, sources, boundaries, structures, full, backend,
+            );
         }
-        cache.scratch.refresh(beds, stage, boundaries, structures);
+        cache
+            .scratch
+            .refresh(beds, stage, sources, boundaries, structures);
         let recycled = match cache.last.take() {
             Some(Cached::None(last)) if last == cache.scratch => {
                 cache.last = Some(Cached::None(last));
@@ -141,9 +159,7 @@ impl ActiveDomain {
             None => Key::default(),
         };
         let key = std::mem::replace(&mut cache.scratch, recycled);
-        match Self::select_with_key(
-            mesh, beds, stage, boundaries, structures, full, backend, key,
-        ) {
+        match Self::select_with_key(mesh, boundaries, structures, full, backend, key) {
             Ok(domain) => Some(domain),
             Err(key) => {
                 cache.last = Some(Cached::None(key));
@@ -153,28 +169,27 @@ impl ActiveDomain {
     }
 
     /// `beds` holds the bed of each physical cell: a cell is wet when its stage is above it.
+    /// `sources` holds the source rate of each physical cell. HEC-RAS 7.0.2 seeds a dry cell that
+    /// rain starts to fill like a wet one. Without it the solve would reach beyond the grid.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn select(
         mesh: &Mesh,
         beds: &[f64],
         stage: &[f64],
+        sources: &[f64],
         boundaries: &[usize],
         structures: &[usize],
         full: &CsrPattern,
         backend: &str,
     ) -> Option<Self> {
-        let key = Key::default();
-        Self::select_with_key(
-            mesh, beds, stage, boundaries, structures, full, backend, key,
-        )
-        .ok()
+        let mut key = Key::default();
+        key.refresh(beds, stage, sources, boundaries, structures);
+        Self::select_with_key(mesh, boundaries, structures, full, backend, key).ok()
     }
 
-    /// The selection; `Err` gives the key back when there is no domain.
-    #[allow(clippy::too_many_arguments)]
+    /// The selection from a refreshed key; `Err` gives the key back when there is no domain.
     fn select_with_key(
         mesh: &Mesh,
-        beds: &[f64],
-        stage: &[f64],
         boundaries: &[usize],
         structures: &[usize],
         full: &CsrPattern,
@@ -194,9 +209,9 @@ impl ActiveDomain {
         let mut levels = vec![u8::MAX; n];
         let mut queue = VecDeque::new();
         let mut reached = 0_usize;
-        for (cell, &elevation) in stage.iter().enumerate() {
-            if elevation > beds[cell] {
-                levels[cell] = 0;
+        for (cell, level) in levels.iter_mut().enumerate() {
+            if key.wet[cell / 64] >> (cell % 64) & 1 != 0 {
+                *level = 0;
                 queue.push_back(cell);
                 reached += 1;
             }
@@ -378,18 +393,20 @@ mod tests {
     const BACKEND: &str = "faer-sparse-cholesky";
     /// The level beds of the strip.
     const BEDS: &[f64] = &[0.0; 100];
+    /// No cell has a source.
+    const NONE: &[f64] = &[0.0; 100];
 
     #[test]
     fn key_refresh_reuses_storage_and_clears_old_bits() {
         let mut key = Key::default();
-        key.refresh(BEDS, &[1.0; 100], &[1, 2], &[3, 4]);
+        key.refresh(BEDS, &[1.0; 100], NONE, &[1, 2], &[3, 4]);
         assert_eq!(key.wet, [u64::MAX, (1 << 36) - 1]);
         let buffers = (
             key.wet.as_ptr(),
             key.boundaries.as_ptr(),
             key.structures.as_ptr(),
         );
-        key.refresh(BEDS, &stage(100, 63..65), &[7], &[6]);
+        key.refresh(BEDS, &stage(100, 63..65), NONE, &[7], &[6]);
         assert_eq!(key.wet, [1 << 63, 1]);
         assert_eq!(key.boundaries, [7]);
         assert_eq!(key.structures, [6]);
@@ -475,7 +492,7 @@ mod tests {
     fn wet_cells_seed_the_grid_without_boundary_cells() {
         let (mesh, full) = strip(100);
         let wet = stage(100, [50]);
-        let domain = ActiveDomain::select(&mesh, BEDS, &wet, &[], &[], &full, BACKEND)
+        let domain = ActiveDomain::select(&mesh, BEDS, &wet, NONE, &[], &[], &full, BACKEND)
             .expect("a small wet set is within the limit");
         assert_eq!(domain.structure.cells, (45..=55).collect::<Vec<_>>());
         assert_eq!(domain.percent(100), 11.0);
@@ -485,7 +502,7 @@ mod tests {
     fn boundary_cells_seed_a_dry_area_one_hop_out() {
         let (mesh, full) = strip(100);
         let dry = stage(100, []);
-        let domain = ActiveDomain::select(&mesh, BEDS, &dry, &[0], &[], &full, BACKEND)
+        let domain = ActiveDomain::select(&mesh, BEDS, &dry, NONE, &[0], &[], &full, BACKEND)
             .expect("boundary seeds are within the limit");
         assert_eq!(domain.structure.cells, (0..5).collect::<Vec<_>>());
         // The fringe ghost before cell 0 belongs to the grid and its size.
@@ -497,13 +514,49 @@ mod tests {
         let (mesh, full) = strip(100);
         // A same-mesh connection cell is a level-0 seed: five hops each way, not four.
         let dry = stage(100, []);
-        let domain = ActiveDomain::select(&mesh, BEDS, &dry, &[], &[50], &full, BACKEND)
+        let domain = ActiveDomain::select(&mesh, BEDS, &dry, NONE, &[], &[50], &full, BACKEND)
             .expect("structure seeds are within the limit");
         assert_eq!(domain.structure.cells, (45..=55).collect::<Vec<_>>());
         // A cell that is both a boundary and a structure cell keeps level 0.
-        let both = ActiveDomain::select(&mesh, BEDS, &dry, &[0], &[0], &full, BACKEND)
+        let both = ActiveDomain::select(&mesh, BEDS, &dry, NONE, &[0], &[0], &full, BACKEND)
             .expect("seeds are within the limit");
         assert_eq!(both.structure.cells, (0..=5).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_dry_cell_that_rain_fills_seeds_the_grid_like_a_wet_one() {
+        let (mesh, full) = strip(100);
+        let dry = stage(100, []);
+        let mut rain = vec![0.0; 100];
+        rain[50] = 1e-9;
+        let domain = ActiveDomain::select(&mesh, BEDS, &dry, &rain, &[0], &[], &full, BACKEND)
+            .expect("a small grid");
+        assert_eq!(
+            domain.structure.cells,
+            (0..5).chain(45..=55).collect::<Vec<_>>()
+        );
+        // The set is part of the cache key: rain that spreads chooses a new grid.
+        let mut cache = ActiveCache::default();
+        let mut cached = |rain: &[f64]| {
+            let domain = ActiveDomain::select_cached(
+                &mut cache,
+                &mesh,
+                BEDS,
+                &dry,
+                rain,
+                &[],
+                &[],
+                &full,
+                BACKEND,
+            );
+            let cells = domain.as_ref().map(|domain| domain.structure.cells.len());
+            cache.park(domain);
+            cells
+        };
+        assert_eq!(cached(&rain), Some(11));
+        rain[51] = 1e-9;
+        assert_eq!(cached(&rain), Some(12));
+        assert_eq!(cached(NONE), None);
     }
 
     #[test]
@@ -511,9 +564,20 @@ mod tests {
         let (mesh, full) = strip(100);
         let mut cache = ActiveCache::default();
         let stage = stage(100, []);
-        assert!(ActiveDomain::select(&mesh, BEDS, &stage, &[], &[], &full, BACKEND).is_none());
-        let cached =
-            ActiveDomain::select_cached(&mut cache, &mesh, BEDS, &stage, &[], &[], &full, BACKEND);
+        assert!(
+            ActiveDomain::select(&mesh, BEDS, &stage, NONE, &[], &[], &full, BACKEND).is_none()
+        );
+        let cached = ActiveDomain::select_cached(
+            &mut cache,
+            &mesh,
+            BEDS,
+            &stage,
+            NONE,
+            &[],
+            &[],
+            &full,
+            BACKEND,
+        );
         assert!(cached.is_none());
     }
 
@@ -524,10 +588,20 @@ mod tests {
         let (mesh, full) = strip(100);
         let mut cache = ActiveCache::default();
         let mut cached = |wet: &[f64]| {
-            ActiveDomain::select_cached(&mut cache, &mesh, BEDS, wet, &[], &[], &full, BACKEND)
+            ActiveDomain::select_cached(
+                &mut cache,
+                &mesh,
+                BEDS,
+                wet,
+                NONE,
+                &[],
+                &[],
+                &full,
+                BACKEND,
+            )
         };
         let wet = stage(100, 0..31);
-        assert!(ActiveDomain::select(&mesh, BEDS, &wet, &[], &[], &full, BACKEND).is_none());
+        assert!(ActiveDomain::select(&mesh, BEDS, &wet, NONE, &[], &[], &full, BACKEND).is_none());
         assert!(cached(&wet).is_none());
         // The same wet set again is the cached refusal.
         assert!(cached(&wet).is_none());
@@ -542,7 +616,16 @@ mod tests {
         let (mesh, full) = strip(100);
         // Cells 0..=24 plus the leading ghost: 26 grid cells, accepted.
         let select = |wet: std::ops::Range<usize>| {
-            ActiveDomain::select(&mesh, BEDS, &stage(100, wet), &[], &[], &full, BACKEND)
+            ActiveDomain::select(
+                &mesh,
+                BEDS,
+                &stage(100, wet),
+                NONE,
+                &[],
+                &[],
+                &full,
+                BACKEND,
+            )
         };
         let accepted = select(0..20);
         assert_eq!(accepted.map(|domain| domain.grid_cells().len()), Some(26));

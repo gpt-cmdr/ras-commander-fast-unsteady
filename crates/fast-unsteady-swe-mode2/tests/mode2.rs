@@ -8,7 +8,7 @@ use fast_unsteady_swe_mode2::analytic::{GridSpec, grid};
 use fast_unsteady_swe_mode2::island::kron_solve;
 use fast_unsteady_swe_mode2::problems::{OnCpu, ponds_run, sheet_run, square_run, stoker_run};
 use fast_unsteady_swe_mode2::{
-    Config, Engine, FORMAL_PROOF_PACKS, Mode2Error, Mode2Provenance, NATIVE_702_PARITY_TIER,
+    Config, Engine, HLL_PROOF_PACKS, Mode2Error, Mode2Provenance, NATIVE_702_PARITY_TIER,
     PhysicsMode, REFUSAL_EXIT_CODE, State, UnqualifiedMode2Token, output,
 };
 
@@ -448,7 +448,7 @@ fn every_result_says_it_is_not_parity_qualified() {
     assert_eq!(attrs["PhysicsMode"], "swe-hll-tsg");
     assert_eq!(attrs["RegulatoryParityQualified"], "0");
     assert_eq!(attrs["Native702ParityTier"], NATIVE_702_PARITY_TIER);
-    assert_eq!(attrs["FormalProofPacks"], FORMAL_PROOF_PACKS);
+    assert_eq!(attrs["FormalProofPacks"], HLL_PROOF_PACKS);
     assert_eq!(attrs["Engine"], "cpu");
     let stages = output::read_stage(&path).unwrap();
     assert_eq!(
@@ -457,6 +457,16 @@ fn every_result_says_it_is_not_parity_qualified() {
     );
     // A result is never written over another file.
     assert!(output::write_results(&path, &mesh, &state, &provenance).is_err());
+    // Nor under the name of another physics or of an engine there is none of.
+    let other = dir.join("crossed.hdf");
+    let crossed = Mode2Provenance::new(&token(PhysicsMode::Ras2025Explicit), "cpu");
+    let mut unknown = provenance.clone();
+    unknown.engine = "opencl".into();
+    for (by, say) in [(crossed, "swe-hll-tsg or swe-sx"), (unknown, "opencl")] {
+        let e = output::write_results(&other, &mesh, &state, &by).unwrap_err();
+        assert!(e.is_refusal() && e.to_string().contains(say), "{e}");
+        assert!(!other.exists());
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

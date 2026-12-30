@@ -174,7 +174,7 @@ at its previous row.
 - Volume = storage / 43560.
 - Volume Error = `(storage − storage snapshot) + net outflow rate × dt`, in ft³.
 
-At the first row of each block, the perimeter rates are the latest step's float32 rates, Net
+In HEC-RAS 7.0.2 the first row of each block gives the latest step's float32 perimeter rates, Net
 Inflow - Internal is the negated internal total (`-0`), and Volume Error is zero. After a
 connection warm-up (the combined connection warm-up or the two-mesh warm-up) the latest step is
 the last warm-up step, evaluated at the warm-up's final stage; the totals still start at model
@@ -183,6 +183,13 @@ on that row. On a diffusion-wave area whose only warm-up is its initial-conditio
 without a warm-up, the rates are zero: HEC-RAS 7.0.2 on derived Silver Creek p10 (a 1 h ramp, no
 connection, 19 regions) writes 0 in every region. The SWE-ELM writer keeps the last warm-up sweep's
 rates (BaldEagle p01).
+
+For a diffusion-wave area that takes its own combined warm-up steps, the 6.6 rule set
+carries the volumes from those steps into both output blocks. The first row holds the
+volumes and the first interval includes them again. On BaldEagle p03 the initial inflow
+is 14,632.2 ft³. Over 600 s this adds 24.39 cfs to the interval's 29.42 cfs, giving
+53.81 cfs. The area's initial-condition ramp contributes nothing to those totals.
+Linked areas that warm up together retain the 7.0.2 behavior pending a 6.6 comparison.
 
 An internal boundary-condition line (`bc.2d_internal_line`) is a cell source: the flow it puts
 into member cells joins the internal term, so `Net Inflow - Internal` carries it (Silver Creek p10:

@@ -26,6 +26,7 @@ use fast_unsteady_bundle::{
     Bundle,
     hdf::{H5, Value},
     ruleset::RuleSet,
+    units::UnitSystem,
 };
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 use fast_unsteady_linalg::LinearSolver;
@@ -42,6 +43,7 @@ mod physics;
 
 pub use crate::restart_output::RestartOutput;
 use admission::{BuildOptions, Gate, RouteCounts};
+pub use direct::drains_into_area;
 
 /// Opt-out switch for 2D reference-location output.
 pub const REFERENCE_OUTPUT_ENV: &str = crate::reference_output::SWITCH;
@@ -67,7 +69,9 @@ pub const LATERAL_GATE_2D: &str = "structure.lateral_gate_to_2d";
 /// Land-cover calibration regions; one row per region.
 const CALIBRATION_REGIONS: &str = "Geometry/Land Cover (Manning's n)/Attributes";
 
-pub use physics::{PHYSICS_NOT_WIRED, PHYSICS_SWE_HLL_TSG, PHYSICS_SWE_SX, PhysicsMode};
+pub use physics::{
+    PHYSICS_NOT_WIRED, PHYSICS_RAS2025_EXPLICIT, PHYSICS_SWE_HLL_TSG, PHYSICS_SWE_SX, PhysicsMode,
+};
 
 /// A qualified 2D engine path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +248,16 @@ impl Backend {
     /// The parity backend (linked oneMKL) when built, otherwise faer.
     pub fn default_available() -> Option<Self> {
         [Self::Mkl, Self::Faer].into_iter().find(|b| b.available())
+    }
+
+    /// The backend of a run that names none. faer solves the standalone diffusion wave several
+    /// times faster than oneMKL at the same L2 parity, so it comes first there; every other
+    /// engine keeps the parity backend.
+    pub fn default_for(engine: Engine) -> Option<Self> {
+        match engine {
+            Engine::DiffusionWave => [Self::Faer, Self::Mkl].into_iter().find(|b| b.available()),
+            _ => Self::default_available(),
+        }
     }
 }
 
@@ -2014,6 +2028,91 @@ pub const UNQUALIFIED_DW_RESTART: &str = "ic.2d_startup_mode";
 pub const UNQUALIFIED_RAIN: &str = "event.2d_rainfall";
 /// Experimental 7.0 diffusion-wave breach of a storage-to-2D, same-mesh or two-mesh connection.
 pub const UNQUALIFIED_BREACH: &str = crate::breach::CAPABILITY_KEY;
+
+/// What [`fixed_step_gap`] reads of a plan.
+#[derive(Debug, Clone, Copy)]
+struct FixedStepPlan<'a> {
+    two_d_only: bool,
+    ruleset: Option<RuleSet>,
+    us_customary: bool,
+    equations: &'a [String],
+    areas: u64,
+    courant: bool,
+    precipitation: bool,
+    bridges: bool,
+    computed_start: bool,
+}
+
+/// Why an active breach, or a same-mesh connection without gates, needs its opt-in, or `None` for
+/// the plan form in which both run without it: a fixed-step HEC-RAS 7.0 plan in US Customary units with one diffusion-wave area, no 1D reach,
+/// no precipitation, no 2D bridge and a computed start. With one 2D area the breach is of a
+/// connection inside the area or from the storage area into it; the model read refuses any other
+/// record. The form of the connection itself keeps its own admission ([`crate::same_mesh`]).
+fn fixed_step_gap(plan: FixedStepPlan) -> Option<&'static str> {
+    if !plan.two_d_only {
+        Some("with 1D elements")
+    } else if plan.ruleset != Some(RuleSet::Hecras70) {
+        Some("outside the HEC-RAS 7.0 rule set")
+    } else if !plan.us_customary {
+        Some("outside US Customary units")
+    } else if plan.equations != ["Diffusion Wave"] {
+        Some("outside the diffusion-wave equation set")
+    } else if plan.areas != 1 {
+        Some("with more than one 2D flow area")
+    } else if plan.courant {
+        Some("with Courant-controlled steps")
+    } else if plan.precipitation {
+        Some("with precipitation")
+    } else if plan.bridges {
+        Some("beside a 2D bridge")
+    } else if !plan.computed_start {
+        Some("from a start other than computed initial conditions")
+    } else {
+        None
+    }
+}
+
+/// Whether the plan has an active breach that runs without `plan.breach` on the CPU solvers
+/// ([`fixed_step_gap`]; docs/2d-breach.md). The caller excludes the GPU solvers.
+pub fn breach_by_default(bundle: &Bundle) -> Result<bool, String> {
+    Ok(crate::breach::present(bundle)? && plan_fixed_step_gap(bundle, false)?.is_none())
+}
+
+/// Whether gridded rain is the plan's only precipitation input and no area has an infiltration or
+/// percent-impervious layer.
+fn gridded_rain_alone(bundle: &Bundle) -> Result<bool, String> {
+    Ok(has_gridded_rain(bundle)?
+        && !fast_unsteady_bundle::precipitation_hydrograph::present(bundle)?
+        && area_infiltration(bundle)?
+            .iter()
+            .all(|a| a.layer.is_none() && a.impervious.is_none()))
+}
+
+/// [`fixed_step_gap`] of the plan in `bundle`. With `gridded_rain` the form includes gridded rain
+/// without a loss layer: a connection without gates was compared with it, a breach was not.
+pub(crate) fn plan_fixed_step_gap(
+    bundle: &Bundle,
+    gridded_rain: bool,
+) -> Result<Option<&'static str>, String> {
+    let parameters = &bundle.summary.plan_parameters;
+    Ok(fixed_step_gap(FixedStepPlan {
+        two_d_only: parameters.get("2D Only").and_then(Value::as_text) == Some("True"),
+        ruleset: bundle.summary.ruleset,
+        us_customary: UnitSystem::of(&bundle.summary.units_system) == Some(UnitSystem::UsCustomary),
+        equations: &texts(parameters.get("2D Equation Set")),
+        areas: rows(bundle, AREAS)?,
+        courant: NativeCourantControls::read(&bundle.h5)?.is_some(),
+        precipitation: precipitation_input(bundle)?
+            && !(gridded_rain && gridded_rain_alone(bundle)?),
+        bridges: !crate::bridge::refusal_details(bundle)?.is_empty(),
+        computed_start: bundle
+            .h5
+            .attrs("Event Conditions/Unsteady/Initial Conditions")?
+            .get("Startup Mode")
+            .and_then(Value::as_text)
+            == Some("Computed"),
+    }))
+}
 /// Refusal key for a 2D normal-depth line in a plan that holds a `Precipitation` group without
 /// gridded rain. The line's written stage rule follows the group, not the rain; no HEC-RAS run
 /// confirms that case, so it has no opt-in.
@@ -2058,6 +2157,9 @@ pub const UNQUALIFIED_PARTIAL_STRUCTURE_SEEDS: &str = "dw.native_partial_structu
 /// (`solver.vram_resident_unavailable`), and with it the resident driver still admits only
 /// qualifying standalone forms. Unqualified: no accuracy tier is claimed.
 pub const UNQUALIFIED_GPU_DW_VRAM: &str = "solver.gpu_dw_vram";
+
+/// Refusal key of a plan, build or request the VRAM-resident path does not take.
+pub const VRAM_RESIDENT_UNAVAILABLE: &str = "solver.vram_resident_unavailable";
 /// Opt-in key of the stricter volume test of a diffusion-wave step, which
 /// [`crate::dw::STRICT_VOLUME_ENV`] asks for: its dry cells count too. It waives no refusal. The
 /// test changes results, so the variable alone is refused, and a run with both records the key.
@@ -2116,7 +2218,7 @@ pub(crate) fn has_gridded_rain(bundle: &Bundle) -> Result<bool, String> {
 
 /// Whether the plan holds any active precipitation input: an active `Precipitation` group
 /// (`Mode != "None"`) or an area precipitation record.
-fn precipitation_input(bundle: &Bundle) -> Result<bool, String> {
+pub(crate) fn precipitation_input(bundle: &Bundle) -> Result<bool, String> {
     Ok(crate::precipitation::has_active_group(&bundle.h5)?
         || fast_unsteady_bundle::precipitation_hydrograph::present(bundle)?)
 }
@@ -2182,7 +2284,7 @@ fn impervious_without_loss_admitted(
 /// The plan scope in which gridded rainfall and Courant-controlled stepping can be admitted by
 /// default (qualified against HEC-RAS 7.0.2 on HEC example projects; see
 /// `docs/2d-rain-adaptive.md`). Everything outside it keeps the typed refusals.
-pub const QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 and 6.6 2D-only diffusion-wave plans with one 2D area, no structures other than qualified gated same-mesh connections, and no storage areas";
+pub const QUALIFIED_FORM: &str = "qualified only on HEC-RAS 7.0 and 6.6 2D-only diffusion-wave plans with one 2D area, no structures other than qualified same-mesh connections, and no storage areas";
 
 /// The SWE-ELM part of the default scope: Courant-controlled stepping of one standalone SWE-ELM
 /// area, with or without gridded rainfall (`plan.2d_adaptive_time_step` in `docs/known-gaps.md`).
@@ -3108,6 +3210,47 @@ pub fn planned_restart_write(
     })
 }
 
+/// Why `solve` would refuse the standalone diffusion-wave plan `build` routed on the
+/// VRAM-resident backend, asked of the model `build` read under the switches `solve` applies to
+/// it, so `capabilities` and `solve` agree. `None` when the plan form qualifies, for another
+/// engine, or for a bundle `build` did not read. A build or card without the engine is the
+/// backend's own refusal and is not asked here.
+pub fn planned_resident_refusal(
+    bundle: &Bundle,
+    engine: Engine,
+    corrections: crate::corrections::Corrections,
+    dw_opt_ins: crate::dw::DwOptIns,
+) -> Result<Option<String>, String> {
+    if engine != Engine::DiffusionWave {
+        return Ok(None);
+    }
+    let rules = crate::assumed_rules::AssumedRules::from_env()?;
+    #[cfg(feature = "gpu-amg")]
+    return Ok(ROUTED_MODEL.with(|m| {
+        let mut slot = m.borrow_mut();
+        let (instance, model) = slot.as_mut()?;
+        if *instance != bundle.instance() {
+            return None;
+        }
+        // The stashed model is restored as `build` left it.
+        let caps: Vec<_> = model.areas.iter().map(|area| area.step).collect();
+        let built = (model.rules, model.corrections);
+        (model.rules, model.corrections) = (rules, corrections);
+        model.set_dw_opt_ins(dw_opt_ins);
+        let refusal = model.resident_plan_refusal();
+        (model.rules, model.corrections) = built;
+        for (area, step) in model.areas.iter_mut().zip(caps) {
+            area.step = step;
+        }
+        refusal
+    }));
+    #[cfg(not(feature = "gpu-amg"))]
+    {
+        let _ = (bundle, corrections, dw_opt_ins, rules);
+        Ok(None)
+    }
+}
+
 /// The model `build` read for this bundle, if any (taken: each is used once).
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 fn take_model(bundle: &Bundle) -> Option<Model> {
@@ -3345,10 +3488,15 @@ pub struct Solved {
     pub truncated_hours: Option<f64>,
     /// What this solve's own linear solvers reused, whatever ran beside it.
     pub spd_reuse: fast_unsteady_linalg::spd_reuse::CacheStats,
+    /// The direct solver's analyses, factorizations and solves.
+    pub solver_work: fast_unsteady_linalg::spd_reuse::WorkStats,
     /// The peak of each area, in an envelope-only run (else empty).
     pub envelopes: Vec<AreaEnvelope>,
     /// How the run came by its warmed-up state; `None` without [`Switches::warmup_fork`].
     pub warmup: Option<crate::swe_elm::warmup_fork::Warmup>,
+    /// The steps that did not converge at first; `None` on a 1D-2D coupled route, which always
+    /// accepts them as HEC-RAS does.
+    pub redone: Option<crate::RedoneSteps>,
 }
 
 /// The line-stage warnings of every 2D area of a run.
@@ -3358,6 +3506,32 @@ fn line_stage_warnings(areas: &[crate::model::AreaOutput]) -> Vec<String> {
         .iter()
         .flat_map(crate::model::AreaOutput::line_stage_warnings)
         .collect()
+}
+
+/// The warnings of a standalone diffusion-wave run: [`line_stage_warnings`], the areas whose
+/// water balance is off, and the steps that did not converge; and the record of those steps.
+#[cfg(any(feature = "faer", feature = "mkl-link"))]
+fn area_warnings(
+    model: &Model,
+    areas: &[crate::model::AreaOutput],
+) -> (Vec<String>, Option<crate::RedoneSteps>) {
+    let mut warnings = line_stage_warnings(areas);
+    let named = model.geometry.areas.iter().zip(areas);
+    warnings.extend(named.filter_map(|(area, output)| output.volume_warning(&area.name)));
+    let redone = redone_steps(model, areas);
+    warnings.extend(redone.as_ref().and_then(crate::RedoneSteps::warning));
+    (warnings, redone)
+}
+
+/// The record of the steps that did not converge at first: every area steps with the others and
+/// holds the same one.
+pub(crate) fn redone_steps(
+    model: &Model,
+    areas: &[crate::model::AreaOutput],
+) -> Option<crate::RedoneSteps> {
+    let mut redone = areas.first()?.redone.clone();
+    redone.follows_ras = model.redo_halvings == 0;
+    Some(redone)
 }
 
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
@@ -3396,8 +3570,9 @@ impl Drop for FixedMklThreads {
 
 /// oneMKL threads a 2D MKL solve of `engine` on a mesh of `cells` cells uses (the CLI reports
 /// it): the count the process asked for ([`fast_unsteady_linalg::request_mkl_threads`]) on the
-/// standalone diffusion-wave engine and, from [`SWE_MKL_THREADS_MIN_CELLS`] cells, on the
-/// standalone SWE-ELM and SWE-LIA engines. One on every other engine.
+/// standalone diffusion-wave engine, at most [`DW_SMALL_MESH_THREADS`] below
+/// [`DW_THREADS_MIN_CELLS`] cells, and, from [`SWE_MKL_THREADS_MIN_CELLS`] cells, on the standalone
+/// SWE-ELM and SWE-LIA engines. One on every other engine.
 ///
 /// [`SWE_MKL_THREADS_ENV`] overrides the mesh rule of the SWE engines. The requested count is one
 /// by default (`--threads 1`), so a default run keeps one-thread oneMKL everywhere.
@@ -3418,6 +3593,25 @@ pub const SWE_MKL_THREADS_ENV: &str = "FAST_UNSTEADY_2D_SWE_MKL_THREADS";
 /// eight threads were 1.3 times slower than one.
 pub const SWE_MKL_THREADS_MIN_CELLS: u64 = 50_000;
 
+/// Smallest mesh whose diffusion-wave loops and oneMKL solves take more than
+/// [`DW_SMALL_MESH_THREADS`] threads.
+pub const DW_THREADS_MIN_CELLS: u64 = 10_000;
+
+/// Most threads of the diffusion-wave loops and oneMKL solves below [`DW_THREADS_MIN_CELLS`] cells. BaldEagle p19 took
+/// longer on eight threads than on four: a loop over a few thousand cells is shorter than the time
+/// the last workers take to wake.
+pub const DW_SMALL_MESH_THREADS: usize = 4;
+
+/// Threads the loops of a standalone diffusion-wave solve on `cells` cells use when `requested`
+/// are asked for. The results do not depend on them.
+pub fn dw_loop_threads(cells: usize, requested: usize) -> usize {
+    if (cells as u64) < DW_THREADS_MIN_CELLS {
+        requested.min(DW_SMALL_MESH_THREADS)
+    } else {
+        requested
+    }
+}
+
 fn mkl_threads_for(
     engine: Engine,
     cells: Option<u64>,
@@ -3430,7 +3624,9 @@ fn mkl_threads_for(
         _ => cells.is_some_and(|n| n >= SWE_MKL_THREADS_MIN_CELLS),
     };
     match engine {
-        Engine::DiffusionWave => requested,
+        Engine::DiffusionWave => {
+            cells.map_or(requested, |n| dw_loop_threads(n as usize, requested))
+        }
         Engine::SweElm | Engine::SweLia if swe() => requested,
         _ => 1,
     }
@@ -3438,7 +3634,9 @@ fn mkl_threads_for(
 
 #[cfg(test)]
 mod mkl_threads_tests {
-    use super::{Engine, SWE_MKL_THREADS_MIN_CELLS, mkl_threads_for};
+    use super::{
+        DW_THREADS_MIN_CELLS, Engine, SWE_MKL_THREADS_MIN_CELLS, dw_loop_threads, mkl_threads_for,
+    };
 
     const LARGE: Option<u64> = Some(SWE_MKL_THREADS_MIN_CELLS);
     const SMALL: Option<u64> = Some(SWE_MKL_THREADS_MIN_CELLS - 1);
@@ -3457,6 +3655,18 @@ mod mkl_threads_tests {
             assert_eq!(mkl_threads_for(Engine::SweElm, cells, 8, None), 1);
             assert_eq!(mkl_threads_for(Engine::SweLia, cells, 8, None), 1);
             assert_eq!(mkl_threads_for(Engine::DiffusionWave, cells, 8, None), 8);
+        }
+    }
+
+    #[test]
+    fn small_diffusion_wave_meshes_take_few_threads() {
+        let cells = DW_THREADS_MIN_CELLS;
+        for (cells, expected) in [(cells - 1, 4), (cells, 8)] {
+            let mkl = |asked| mkl_threads_for(Engine::DiffusionWave, Some(cells), asked, None);
+            assert_eq!(mkl(8), expected);
+            assert_eq!(mkl(2), 2);
+            assert_eq!(dw_loop_threads(cells as usize, 8), expected);
+            assert_eq!(dw_loop_threads(cells as usize, 2), 2);
         }
     }
 
@@ -3481,7 +3691,7 @@ fn dw_solver(backend: Backend) -> Result<(MakeSolver, &'static str), String> {
         #[cfg(feature = "mkl-link")]
         LinearMethod::Mkl => Ok((crate::dw::mkl_solver, "mkl-pardiso-native-spd")),
         #[cfg(feature = "faer")]
-        LinearMethod::Faer => Ok((crate::dw::faer_solver, "faer-sparse-cholesky")),
+        LinearMethod::Faer => Ok((crate::dw::faer_mesh_solver, "faer-sparse-cholesky")),
         LinearMethod::Amg => Ok((crate::dw::amg_solver, "amg-spd")),
         #[cfg(feature = "gpu-amg")]
         LinearMethod::GpuAmg => Ok((
@@ -3594,6 +3804,17 @@ pub struct Switches {
     /// The physics to solve. In the library the switch is itself the request; the command line
     /// asks for the mode's opt-in key as well.
     pub physics: PhysicsMode,
+    /// Accept every step as HEC-RAS 7.0.2 does, also one that did not converge, instead of
+    /// taking that one again in smaller pieces ([`FOLLOW_RAS_EXACTLY_FLAG`]).
+    pub follow_ras_exactly: bool,
+}
+
+impl Switches {
+    /// Whether the switch or its environment form ([`crate::FOLLOW_RAS_EXACTLY_ENV`]) asks to
+    /// follow HEC-RAS also in the steps that do not converge.
+    pub fn follows_ras_exactly(&self) -> bool {
+        self.follow_ras_exactly || crate::pieces::follow_ras_exactly_from_env()
+    }
 }
 
 /// Refuse a diagnostic this run cannot give: a volume test its loop does not have, a water balance
@@ -3624,6 +3845,35 @@ pub fn refuse_diagnostics(
         crate::volume_balance::refuse(engine.name())?;
     }
     Ok(())
+}
+
+/// Refuse a correction that the engine, the solver or the plan does not have, so that no run seems
+/// corrected ([`crate::corrections::refuse`]). `capabilities` and `solve` both ask before a file is
+/// begun. The plan is the model the router read for this bundle; without one, and in every solve,
+/// the engine asks again once it has its model.
+pub fn refuse_corrections(
+    bundle: &Bundle,
+    engine: Engine,
+    backend: Option<Backend>,
+    corrections: crate::corrections::Corrections,
+) -> Result<(), String> {
+    crate::corrections::refuse(Some(engine), corrections)?;
+    if !corrections.drying_cell_mass {
+        return Ok(());
+    }
+    let gap = if backend.is_some_and(Backend::is_resident) {
+        Some("the VRAM-resident engine")
+    } else {
+        ROUTED_MODEL.with(|routed| match &*routed.borrow() {
+            Some((instance, model)) if *instance == bundle.instance() => {
+                model.drying_correction_gap()
+            }
+            _ => None,
+        })
+    };
+    gap.map_or(Ok(()), |gap| {
+        Err(crate::corrections::drying_cell_mass_refusal(gap))
+    })
 }
 
 /// Take some steps of a plan and record them ([`crate::step_stats::Probe`]). What a probe computes
@@ -3679,6 +3929,8 @@ pub fn probe(
 
 /// Names [`Switches::warmup_fork`] in errors.
 pub const WARMUP_FORK: &str = "run.warmup_fork";
+/// The command-line flag for [`Switches::follow_ras_exactly`].
+pub const FOLLOW_RAS_EXACTLY_FLAG: &str = "--follow-ras-exactly";
 /// The command-line flag for `Switches::unverified_first_row`.
 pub const UNVERIFIED_FIRST_ROW_FLAG: &str = "--experimental-first-row-rule";
 /// The key a run with that switch lists among its unqualified features.
@@ -3694,6 +3946,7 @@ pub(crate) fn result_with_peaks(
 ) -> Result<(ResultsTree, Vec<AreaEnvelope>), String> {
     use fast_unsteady_h5::build::{attr_str, f32_dataset};
     use fast_unsteady_results::twod::{Extremum, add_restarted_area_summary};
+    let _phase = crate::phases::enter(crate::phases::Phase::Results);
     let mut tree = if switches.envelope_only {
         ResultsTree::default()
     } else {
@@ -3808,6 +4061,7 @@ pub fn solve_with(
     if let Some(refused) = switches.physics.refusal(|_| true) {
         return Err(format!("{}: {}", refused.key, refused.detail));
     }
+    crate::corrections::refuse(Some(engine), corrections)?;
     // An SI plan is computed in US Customary units, as HEC-RAS computes it
     // ([`fast_unsteady_bundle::units`]), and written in SI units: the rows streamed during the
     // run by the stage, everything else by one pass over the finished tree.
@@ -3826,6 +4080,7 @@ pub fn solve_with(
             )
         })
     };
+    let phase = crate::phases::enter(crate::phases::Phase::Session);
     let mut outcome = if si {
         fast_unsteady_h5::stage::converting_rows(
             fast_unsteady_results::si::streamed_row_factor,
@@ -3834,8 +4089,10 @@ pub fn solve_with(
     } else {
         run()
     }?;
+    drop(phase);
     if let Outcome::Solved(solved) = &mut outcome {
         solved.spd_reuse = reuse.stats();
+        solved.solver_work = reuse.work();
         if si {
             fast_unsteady_results::si::to_si(&mut solved.tree)?;
         }
@@ -3848,7 +4105,6 @@ pub fn solve_with(
 /// envelope-only profile and the slab checkpoint hold US Customary values.
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 fn si_plan(bundle: &Bundle, engine: Engine, switches: &Switches) -> Result<bool, String> {
-    use fast_unsteady_bundle::units::UnitSystem;
     match UnitSystem::of(&bundle.summary.units_system) {
         Some(UnitSystem::UsCustomary) => Ok(false),
         Some(UnitSystem::Si) => {
@@ -3898,6 +4154,7 @@ fn run_engine(
         ));
     }
     refuse_diagnostics(engine, backend, &switches)?;
+    refuse_corrections(bundle, engine, Some(backend), corrections)?;
     // A backend the engine cannot run is refused here as well as by the dispatcher, so a caller
     // that skips the capability report gets the same verdict.
     if let Some(refused) = admission::solver_refusal(engine, backend) {
@@ -3955,11 +4212,20 @@ fn run_engine(
                     engine.name()
                 ));
             }
+            if corrections.drying_cell_mass
+                && let Some(gap) = model.drying_correction_gap()
+            {
+                return Err(crate::corrections::drying_cell_mass_refusal(gap));
+            }
             model.corrections = corrections;
             model.rules = crate::assumed_rules::AssumedRules::from_env()?;
             model.set_dw_opt_ins(dw_opt_ins);
             model.unverified_first_row = switches.unverified_first_row;
             model.strict_volume = switches.strict_volume;
+            model.redo_halvings = crate::pieces::halvings(switches.follows_ras_exactly());
+            let cells = model.geometry.areas.iter();
+            let cells = cells.map(|area| area.mesh.physical_cell_count).sum();
+            let threads = dw_loop_threads(cells, threads);
             model.hydraulic_threads = threads;
             // Before any reader of the window (restart targets, clocks, result axes).
             let mut truncated_hours = None;
@@ -3981,16 +4247,22 @@ fn run_engine(
                     crate::reference_output::explicitly_requested()?,
                 )?;
             }
-            // ND-1 (the face Courant record) exists only under Courant stepping, and ND-3 (the
-            // gravity of an SI plan) only in the SWE-ELM equations.
-            let applied = if model.native_courant.is_some() {
+            // ND-1 (the face Courant record) exists only under Courant stepping, ND-2 (withdrawals)
+            // on every step, and ND-3 (the gravity of an SI plan) only in the SWE-ELM equations.
+            let courant = model.native_courant.is_some();
+            let applied = if courant || corrections.bc_withdrawal_volume {
                 crate::corrections::Corrections {
+                    face_courant_record: courant && corrections.face_courant_record,
                     si_swe_gravity: false,
                     ..corrections
                 }
                 .applied()
             } else {
-                Vec::new()
+                crate::corrections::Corrections {
+                    drying_cell_mass: corrections.drying_cell_mass,
+                    ..Default::default()
+                }
+                .applied()
             };
             let mut unqualified_used = Vec::new();
             unqualified_used.extend(jacobi.then_some(UNQUALIFIED_CPU_JACOBI));
@@ -4015,7 +4287,7 @@ fn run_engine(
                     "{HDF_OUTPUT_FLAG}: {HDF_WRITE_WARMUP} = True: the VRAM-resident backend does not write the warm-up rows; use a CPU solver"
                 ));
             }
-            let (run_s, tree, warnings, restart_output) = if backend.is_resident() {
+            let (run_s, tree, warnings, redone, restart_output) = if backend.is_resident() {
                 // Explicitly selected experimental backend: it runs its qualifying
                 // standalone fixed-step form or the run is refused. The hybrid solver is
                 // never substituted.
@@ -4058,7 +4330,7 @@ fn run_engine(
                         let restart_output = writer.map(|writer| {
                             writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)
                         });
-                        let warnings = line_stage_warnings(&output.areas);
+                        let (warnings, redone) = area_warnings(&model, &output.areas);
                         (
                             run_s,
                             {
@@ -4070,12 +4342,13 @@ fn run_engine(
                                 tree
                             },
                             warnings,
+                            redone,
                             restart_output,
                         )
                     } else if host_steps {
                         // Only the pattern is analysed by the host solver. DeviceArea
                         // owns the sole CUDA allocation and all volume solves.
-                        let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
+                        let dss = DssIntervals::read(bundle, model.base_step)?;
                         let output = model.run_fixed_step_outputs_with_threads(
                             crate::dw::amg_solver,
                             dss.hydrograph_seconds,
@@ -4086,7 +4359,7 @@ fn run_engine(
                         let restart_output = writer.map(|writer| {
                             writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)
                         });
-                        let warnings = line_stage_warnings(&output.areas);
+                        let (warnings, redone) = area_warnings(&model, &output.areas);
                         (
                             run_s,
                             {
@@ -4098,10 +4371,11 @@ fn run_engine(
                                 tree
                             },
                             warnings,
+                            redone,
                             restart_output,
                         )
                     } else {
-                        let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
+                        let dss = DssIntervals::read(bundle, model.base_step)?;
                         let output = model
                             .try_run_fixed_step_vram(
                                 dss.hydrograph_seconds,
@@ -4118,7 +4392,7 @@ fn run_engine(
                         let restart_output = writer.map(|writer| {
                             writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)
                         });
-                        let warnings = line_stage_warnings(&output.areas);
+                        let (warnings, redone) = area_warnings(&model, &output.areas);
                         (
                             run_s,
                             {
@@ -4130,6 +4404,7 @@ fn run_engine(
                                 tree
                             },
                             warnings,
+                            redone,
                             restart_output,
                         )
                     }
@@ -4163,7 +4438,7 @@ fn run_engine(
                 let restart_output = writer.map(|writer| {
                     writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)
                 });
-                let warnings = line_stage_warnings(&output.areas);
+                let (warnings, redone) = area_warnings(&model, &output.areas);
                 (
                     run_s,
                     {
@@ -4175,10 +4450,11 @@ fn run_engine(
                         tree
                     },
                     warnings,
+                    redone,
                     restart_output,
                 )
             } else {
-                let dss = DssIntervals::read(bundle, model.base_step_seconds)?;
+                let dss = DssIntervals::read(bundle, model.base_step)?;
                 let output = model.run_fixed_step_outputs_with_threads(
                     make,
                     dss.hydrograph_seconds,
@@ -4188,7 +4464,7 @@ fn run_engine(
                 let restart_output = writer.map(|writer| {
                     writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)
                 });
-                let warnings = line_stage_warnings(&output.areas);
+                let (warnings, redone) = area_warnings(&model, &output.areas);
                 (
                     run_s,
                     {
@@ -4200,6 +4476,7 @@ fn run_engine(
                         tree
                     },
                     warnings,
+                    redone,
                     restart_output,
                 )
             };
@@ -4218,6 +4495,7 @@ fn run_engine(
                 unqualified_used,
                 truncated_hours,
                 envelopes,
+                redone,
                 ..Solved::default()
             }
             .into())
@@ -4294,6 +4572,7 @@ fn run_engine(
             let mut same_mesh_cap_rows = None;
             let mut envelopes = Vec::new();
             let mut warmup = None;
+            let mut redone = None;
             // ND-3 (the gravity of an SI plan) exists only on the standalone engines' SI plans.
             let plan_gravity = corrections.si_swe_gravity
                 && engine != Engine::CoupledSweElm
@@ -4317,6 +4596,7 @@ fn run_engine(
                 same_mesh_cap_rows = run.same_mesh_cap_rows;
                 envelopes = run.envelopes;
                 warmup = run.warmup;
+                redone = run.redone;
                 run.tree
             };
             Ok(Solved {
@@ -4336,7 +4616,11 @@ fn run_engine(
                     ..Default::default()
                 }
                 .applied(),
-                warnings: Vec::new(),
+                warnings: (redone.as_ref())
+                    .and_then(crate::RedoneSteps::warning)
+                    .into_iter()
+                    .collect(),
+                redone,
                 assumption_switches: Vec::new(),
                 same_mesh_cap_rows,
                 unqualified_used: (engine == Engine::CoupledSweElm)
@@ -4481,11 +4765,12 @@ pub fn solve(
 #[cfg(test)]
 mod tests {
     use super::{
-        AreaInfiltration, Engine, INFILTRATION, INFILTRATION_DEFICIT_CONSTANT,
+        AreaInfiltration, Engine, FixedStepPlan, INFILTRATION, INFILTRATION_DEFICIT_CONSTANT,
         INFILTRATION_GREEN_AMPT, INITIAL_CONDITIONS, InfiltrationContext, PERCENT_IMPERVIOUS,
         QUALIFIED_FORM, RainCourantScope, SWE_CORIOLIS, SWE_COURANT_EVIDENCE, SWE_QUALIFIED_FORM,
-        admitted, curve_number_without_precipitation_admitted, impervious_without_loss_admitted,
-        infiltration_refusals, model_rejection, swe_coriolis_refusals,
+        admitted, curve_number_without_precipitation_admitted, fixed_step_gap,
+        impervious_without_loss_admitted, infiltration_refusals, model_rejection,
+        swe_coriolis_refusals,
     };
     use fast_unsteady_bundle::hdf::Value;
     use fast_unsteady_bundle::ruleset::RuleSet;
@@ -4502,6 +4787,81 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), v.clone()))
             .collect()
+    }
+
+    /// A breach needs no opt-in only in the graded form; each condition alone brings it back.
+    #[test]
+    fn a_breach_runs_by_default_only_in_the_graded_form() {
+        let (dw, swe, lia) = (["Diffusion Wave"], ["SWE-ELM"], ["SWE-LIA"]);
+        let [dw, swe, lia] = [dw, swe, lia].map(|e| e.map(str::to_owned));
+        let mixed = [dw[0].clone(), swe[0].clone()];
+        let form = FixedStepPlan {
+            two_d_only: true,
+            ruleset: Some(RuleSet::Hecras70),
+            us_customary: true,
+            equations: &dw,
+            areas: 1,
+            courant: false,
+            precipitation: false,
+            bridges: false,
+            computed_start: true,
+        };
+        assert_eq!(fixed_step_gap(form), None);
+        let outside = [
+            FixedStepPlan {
+                two_d_only: false,
+                ..form
+            },
+            FixedStepPlan {
+                ruleset: Some(RuleSet::Hecras66),
+                ..form
+            },
+            FixedStepPlan {
+                ruleset: None,
+                ..form
+            },
+            FixedStepPlan {
+                us_customary: false,
+                ..form
+            },
+            FixedStepPlan {
+                equations: &swe,
+                ..form
+            },
+            FixedStepPlan {
+                equations: &lia,
+                ..form
+            },
+            FixedStepPlan {
+                equations: &mixed,
+                ..form
+            },
+            FixedStepPlan {
+                equations: &[],
+                ..form
+            },
+            FixedStepPlan { areas: 0, ..form },
+            FixedStepPlan { areas: 2, ..form },
+            FixedStepPlan {
+                courant: true,
+                ..form
+            },
+            FixedStepPlan {
+                precipitation: true,
+                ..form
+            },
+            FixedStepPlan {
+                bridges: true,
+                ..form
+            },
+            FixedStepPlan {
+                computed_start: false,
+                ..form
+            },
+        ];
+        for plan in outside {
+            assert!(fixed_step_gap(plan).is_some(), "{plan:?}");
+        }
     }
 
     /// A library solve hands every end back to its caller, who may be a long-lived process.

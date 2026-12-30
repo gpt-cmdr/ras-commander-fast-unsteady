@@ -370,6 +370,14 @@ type SweCreateFn = unsafe extern "C" fn(
     *const CudaSweConfig,
     *mut *mut FuGpuSweHandle,
 ) -> i32;
+type SweIrStatsFn =
+    unsafe extern "C" fn(*const FuGpuSweHandle, *mut u64, *mut u64, *mut u64) -> i32;
+type SweCreateSplitFn = unsafe extern "C" fn(
+    *const CudaSweMeshDesc,
+    *const CudaSweConfig,
+    *const f32,
+    *mut *mut FuGpuSweHandle,
+) -> i32;
 type SweStepFn = unsafe extern "C" fn(
     *mut FuGpuSweHandle,
     *const CudaSweStepInput,
@@ -381,6 +389,8 @@ type SweImportFn = unsafe extern "C" fn(*mut FuGpuSweHandle, *const std::ffi::c_
 type SweFreeFn = unsafe extern "C" fn(*mut std::ffi::c_void);
 type SweReadStateFn =
     unsafe extern "C" fn(*mut FuGpuSweHandle, *mut f64, *mut f64, *mut f64, *mut f64) -> i32;
+type SweThetaFn = unsafe extern "C" fn(*mut FuGpuSweHandle, f64) -> i32;
+type SweUndoFn = unsafe extern "C" fn(*mut FuGpuSweHandle) -> i32;
 type SweMomentumFn =
     unsafe extern "C" fn(*mut FuGpuSweHandle, f64, f64, f64, f64, i32, i32, *const f64, i32) -> i32;
 type SweReadSectionsFn = unsafe extern "C" fn(*mut FuGpuSweHandle, i32, *mut f64, *mut f64) -> i32;
@@ -394,8 +404,13 @@ type SweLastErrorFn = unsafe extern "C" fn(*const FuGpuSweHandle) -> *const c_ch
 #[derive(Clone, Copy)]
 struct SweSymbols {
     fn_create: SweCreateFn,
+    fn_create_split: Option<SweCreateSplitFn>,
+    fn_ir_stats: Option<SweIrStatsFn>,
     fn_step: SweStepFn,
     fn_read_state: SweReadStateFn,
+    fn_theta: Option<SweThetaFn>,
+    /// `fu_gpu_swe_keep_start` and `fu_gpu_swe_undo_step`, together or not at all.
+    fn_undo: Option<[SweUndoFn; 2]>,
     fn_momentum: Option<SweMomentumFn>,
     fn_read_sections: Option<SweReadSectionsFn>,
     fn_set_cut_faces: Option<SweSetCutFacesFn>,
@@ -676,6 +691,8 @@ type DwSetCnStateFn = unsafe extern "C" fn(
     *const f64,
 ) -> i32;
 type DwReadCnRatesFn = unsafe extern "C" fn(*mut FuGpuDwHandle, *mut f64, *mut f64) -> i32;
+type DwKeepStartFn = unsafe extern "C" fn(*mut FuGpuDwHandle, i32) -> i32;
+type DwUndoStepFn = unsafe extern "C" fn(*mut FuGpuDwHandle) -> i32;
 type DwReadOuterStageFn = unsafe extern "C" fn(*mut FuGpuDwHandle, *mut f64) -> i32;
 type DestroyFn = unsafe extern "C" fn(*mut FuGpuAgmgHandle);
 type LastErrorFn = unsafe extern "C" fn(*const FuGpuAgmgHandle) -> *const c_char;
@@ -813,6 +830,7 @@ struct DwDeviceSymbols {
 type DwSetActiveSeedsFn =
     unsafe extern "C" fn(*mut FuGpuDwHandle, i32, *const i32, i32, *const i32) -> i32;
 type DwSetIterationCapFn = unsafe extern "C" fn(*mut FuGpuDwHandle, i32) -> i32;
+type DwSetEmptyGridRuleFn = unsafe extern "C" fn(*mut FuGpuDwHandle, i32) -> i32;
 type DwSetWatchFn =
     unsafe extern "C" fn(*mut FuGpuDwHandle, i32, *const i32, i32, *const i32) -> i32;
 type DwReadWatchFn = unsafe extern "C" fn(*mut FuGpuDwHandle, *mut f64, *mut f64, *mut f64) -> i32;
@@ -1019,8 +1037,22 @@ pub(crate) struct RawEnvelope {
 /// `FU_GPU_IO_ABI_VERSION`.
 pub(crate) const IO_ABI_VERSION: u32 = 1;
 
+fn watch_count(n: usize) -> Result<i32, (FfiStatus, String)> {
+    i32::try_from(n).map_err(|_| (FfiStatus::InvalidArg, "watch count exceeds i32".to_owned()))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SweWatchMode {
+    Basic,
+    Lines,
+    Points,
+}
+
+type SweClearWatchFn = unsafe extern "C" fn(*mut FuGpuSweHandle) -> i32;
 type SweSetWatchFn =
     unsafe extern "C" fn(*mut FuGpuSweHandle, i32, *const i32, i32, *const i32) -> i32;
+type SweReadLineWatchFn =
+    unsafe extern "C" fn(*mut FuGpuSweHandle, i32, *mut f64, i32, *mut f64) -> i32;
 type SweReadWatchFn =
     unsafe extern "C" fn(*mut FuGpuSweHandle, *mut f64, *mut f64, *mut f64) -> i32;
 type SweEnvelopeFn = unsafe extern "C" fn(*mut FuGpuSweHandle, *const RawEnvelope) -> i32;
@@ -1034,7 +1066,10 @@ type SweSnapshotFn = unsafe extern "C" fn(*mut FuGpuSweHandle, *mut RawIoRing, *
 struct SweIoSymbols {
     ring: IoRingSymbols,
     fn_set_watch: SweSetWatchFn,
+    clear_watch: Option<SweClearWatchFn>,
     fn_read_watch: SweReadWatchFn,
+    line_watch: Option<(SweSetWatchFn, SweReadLineWatchFn)>,
+    reference_watch: Option<(SweSetWatchFn, SweReadWatchFn)>,
     fn_envelope_start: SweEnvelopeFn,
     fn_envelope_update: SweEnvelopeUpdateFn,
     fn_envelope_read: SweEnvelopeFn,
@@ -1079,16 +1114,20 @@ pub struct AgmgLibrary {
     fn_dw_hierarchy_stats: Option<DwHierarchyStatsFn>,
     fn_dw_solver_stats: Option<DwSolverStatsFn>,
     fn_dw_enclosure_stats: Option<DwEnclosureStatsFn>,
+    fn_dw_refresh_stats: Option<DwEnclosureStatsFn>,
     fn_set_warm_scale: Option<SetWarmScaleFn>,
     fn_dw_read_cn_state: Option<DwReadCnStateFn>,
     fn_dw_set_cn_state: Option<DwSetCnStateFn>,
     fn_dw_read_cn_rates: Option<DwReadCnRatesFn>,
     fn_dw_read_outer_stage: Option<DwReadOuterStageFn>,
+    /// Present together or not at all.
+    fn_dw_undo: Option<(DwKeepStartFn, DwUndoStepFn)>,
     dw_region_syms: Option<DwRegionSymbols>,
     ens_syms: Option<EnsSymbols>,
     dw_envelope_syms: Option<DwEnvelopeSymbols>,
     dw_velocity_envelope_syms: Option<DwVelocityEnvelopeSymbols>,
     fn_dw_set_dry_step_skip: Option<DwSetDryStepSkipFn>,
+    fn_dw_set_empty_grid_rule: Option<DwSetEmptyGridRuleFn>,
     fn_dw_set_active_seeds: Option<DwSetActiveSeedsFn>,
     dw_volume_audit_syms: Option<DwVolumeAuditSymbols>,
     dw_connection_syms: Option<DwConnectionSymbols>,
@@ -1360,8 +1399,6 @@ impl AgmgLibrary {
         };
 
         // Optional hinted solve / hierarchy telemetry exports (older plugins lack them).
-        // SAFETY: signatures match `fu_gpu_agmg_factor_solve_hinted`,
-        // `fu_gpu_agmg_hierarchy_stats` and `fu_gpu_dw_hierarchy_stats` in the header.
         let (
             fn_factor_solve_hinted,
             fn_hierarchy_stats,
@@ -1373,7 +1410,11 @@ impl AgmgLibrary {
             fn_dw_set_cn_state,
             fn_dw_read_cn_rates,
             fn_dw_read_outer_stage,
+            fn_dw_undo,
         ) = unsafe {
+            // SAFETY: `lib.handle` is the loaded library, which outlives these pointers in the
+            // same struct, and each type is the C signature that `cuda/agmg_plugin.h` declares
+            // for the symbol beside it. A symbol an older plugin lacks is `None`.
             (
                 load_sym_opt::<FactorSolveHintedFn>(lib.handle, "fu_gpu_agmg_factor_solve_hinted"),
                 load_sym_opt::<HierarchyStatsFn>(lib.handle, "fu_gpu_agmg_hierarchy_stats"),
@@ -1385,6 +1426,9 @@ impl AgmgLibrary {
                 load_sym_opt::<DwSetCnStateFn>(lib.handle, "fu_gpu_dw_set_cn_state"),
                 load_sym_opt::<DwReadCnRatesFn>(lib.handle, "fu_gpu_dw_read_cn_rates"),
                 load_sym_opt::<DwReadOuterStageFn>(lib.handle, "fu_gpu_dw_read_outer_stage"),
+                load_sym_opt::<DwKeepStartFn>(lib.handle, "fu_gpu_dw_keep_start").zip(
+                    load_sym_opt::<DwUndoStepFn>(lib.handle, "fu_gpu_dw_undo_step"),
+                ),
             )
         };
 
@@ -1481,6 +1525,10 @@ impl AgmgLibrary {
         // SAFETY: signature matches `fu_gpu_dw_set_active_seeds` in the header.
         let fn_dw_set_active_seeds =
             unsafe { load_sym_opt::<DwSetActiveSeedsFn>(lib.handle, "fu_gpu_dw_set_active_seeds") };
+        // SAFETY: signature matches `fu_gpu_dw_set_empty_grid_rule` in the header.
+        let fn_dw_set_empty_grid_rule = unsafe {
+            load_sym_opt::<DwSetEmptyGridRuleFn>(lib.handle, "fu_gpu_dw_set_empty_grid_rule")
+        };
         // SAFETY: signature matches `fu_gpu_dw_set_dry_step_skip` in the header.
         let fn_dw_set_dry_step_skip = unsafe {
             load_sym_opt::<DwSetDryStepSkipFn>(lib.handle, "fu_gpu_dw_set_dry_step_skip")
@@ -1577,6 +1625,8 @@ impl AgmgLibrary {
                     Some(fn_destroy),
                     Some(fn_last_error),
                 ) => Some(SweSymbols {
+                    fn_create_split: load_sym_opt(lib.handle, "fu_gpu_swe_create_split"),
+                    fn_ir_stats: load_sym_opt(lib.handle, "fu_gpu_swe_ir_stats"),
                     snapshot: match (
                         load_sym_opt::<SweExportFn>(lib.handle, "fu_gpu_swe_export_state"),
                         load_sym_opt::<SweImportFn>(lib.handle, "fu_gpu_swe_import_state"),
@@ -1588,6 +1638,13 @@ impl AgmgLibrary {
                     fn_create,
                     fn_step,
                     fn_read_state,
+                    fn_theta: load_sym_opt::<SweThetaFn>(lib.handle, "fu_gpu_swe_set_theta"),
+                    fn_undo: load_sym_opt::<SweUndoFn>(lib.handle, "fu_gpu_swe_keep_start")
+                        .zip(load_sym_opt::<SweUndoFn>(
+                            lib.handle,
+                            "fu_gpu_swe_undo_step",
+                        ))
+                        .map(|(keep, undo)| [keep, undo]),
                     fn_momentum: load_sym_opt::<SweMomentumFn>(
                         lib.handle,
                         "fu_gpu_swe_set_momentum",
@@ -1677,9 +1734,29 @@ impl AgmgLibrary {
                     Some(fn_ring),
                     Some(fn_snapshot),
                 ) => Some(SweIoSymbols {
+                    reference_watch: load_sym_opt::<SweSetWatchFn>(
+                        lib.handle,
+                        "fu_gpu_swe_set_reference_watch",
+                    )
+                    .zip(load_sym_opt::<SweReadWatchFn>(
+                        lib.handle,
+                        "fu_gpu_swe_read_reference_watch",
+                    )),
                     ring,
                     fn_set_watch,
                     fn_read_watch,
+                    clear_watch: load_sym_opt::<SweClearWatchFn>(
+                        lib.handle,
+                        "fu_gpu_swe_clear_watch",
+                    ),
+                    line_watch: load_sym_opt::<SweSetWatchFn>(
+                        lib.handle,
+                        "fu_gpu_swe_set_line_watch",
+                    )
+                    .zip(load_sym_opt::<SweReadLineWatchFn>(
+                        lib.handle,
+                        "fu_gpu_swe_read_line_watch",
+                    )),
                     fn_envelope_start,
                     fn_envelope_update,
                     fn_envelope_read,
@@ -1694,6 +1771,8 @@ impl AgmgLibrary {
             fn_dw_set_shared_sessions,
             fn_dw_shared_peak,
             dw_device_syms,
+            // SAFETY: the optional refresh counters have the same signature as the enclosure counters.
+            fn_dw_refresh_stats: unsafe { load_sym_opt(lib.handle, "fu_gpu_dw_refresh_stats") },
             _lib: lib,
             loaded_path,
             fn_probe,
@@ -1710,6 +1789,7 @@ impl AgmgLibrary {
             fn_dw_set_cn_state,
             fn_dw_read_cn_rates,
             fn_dw_read_outer_stage,
+            fn_dw_undo,
             fn_dw_hierarchy_stats,
             fn_dw_solver_stats,
             fn_dw_enclosure_stats,
@@ -1718,6 +1798,7 @@ impl AgmgLibrary {
             dw_envelope_syms,
             dw_velocity_envelope_syms,
             fn_dw_set_dry_step_skip,
+            fn_dw_set_empty_grid_rule,
             fn_dw_set_active_seeds,
             dw_volume_audit_syms,
             dw_connection_syms,
@@ -1764,6 +1845,18 @@ impl AgmgLibrary {
             .into_owned()
     }
 
+    pub(crate) fn has_ir_stats(&self) -> bool {
+        self.swe_syms.is_some_and(|s| s.fn_ir_stats.is_some())
+    }
+
+    pub(crate) fn has_refresh_stats(&self) -> bool {
+        self.fn_dw_refresh_stats.is_some()
+    }
+
+    pub(crate) fn has_split_tables(&self) -> bool {
+        self.swe_syms.is_some_and(|s| s.fn_create_split.is_some())
+    }
+
     /// Create a VRAM-resident SWE engine handle.
     ///
     /// # Safety
@@ -1773,6 +1866,19 @@ impl AgmgLibrary {
         &'static self,
         mesh: &CudaSweMeshDesc,
         cfg: &CudaSweConfig,
+    ) -> Result<GpuSweHandle, (FfiStatus, String)> {
+        // SAFETY: the original descriptor always supplies four columns.
+        unsafe { self.create_swe_tables(mesh, cfg, None) }
+    }
+
+    /// # Safety
+    /// As for create_swe. With tab_n, face_tab must have three floats per row and
+    /// tab_n must have one. All buffers must remain live through the call.
+    pub(crate) unsafe fn create_swe_tables(
+        &'static self,
+        mesh: &CudaSweMeshDesc,
+        cfg: &CudaSweConfig,
+        tab_n: Option<&[f32]>,
     ) -> Result<GpuSweHandle, (FfiStatus, String)> {
         let Some(syms) = self.swe_syms else {
             return Err((
@@ -1786,7 +1892,16 @@ impl AgmgLibrary {
         }
         let mut raw: *mut FuGpuSweHandle = std::ptr::null_mut();
         // SAFETY: caller guarantees `mesh` pointers are valid for the duration of this FFI call.
-        let rc = unsafe { (syms.fn_create)(mesh, cfg, &mut raw) };
+        let rc = unsafe {
+            if let Some(n) = tab_n {
+                let create = syms
+                    .fn_create_split
+                    .ok_or_else(|| (FfiStatus::AbiMismatch, "no split SWE tables".into()))?;
+                create(mesh, cfg, n.as_ptr(), &mut raw)
+            } else {
+                (syms.fn_create)(mesh, cfg, &mut raw)
+            }
+        };
         let status = FfiStatus::from_code(rc);
         if status == FfiStatus::Ok && !raw.is_null() {
             Ok(GpuSweHandle {
@@ -2007,6 +2122,15 @@ pub struct GpuDwHandle {
 unsafe impl Send for GpuDwHandle {}
 
 impl GpuDwHandle {
+    pub(crate) fn refresh_stats(&self) -> Option<[u64; 3]> {
+        let f = self.lib.fn_dw_refresh_stats?;
+        let mut counts = [0; 3];
+        let [a, b, c] = &mut counts;
+        // SAFETY: the live session writes three independent u64 counters.
+        let rc = unsafe { f(self.raw, a, b, c) };
+        (FfiStatus::from_code(rc) == FfiStatus::Ok).then_some(counts)
+    }
+
     /// Whether the plugin has the asynchronous output rows.
     pub fn has_io(&self) -> bool {
         self.lib.dw_io_syms.is_some()
@@ -2283,6 +2407,39 @@ impl GpuDwHandle {
     /// Whether the plugin exports outer-iteration reference stage readback.
     pub fn has_outer_stage(&self) -> bool {
         self.lib.fn_dw_read_outer_stage.is_some()
+    }
+
+    /// Whether the plugin can take a step back (`fu_gpu_dw_undo_step`).
+    pub fn can_undo(&self) -> bool {
+        self.lib.fn_dw_undo.is_some()
+    }
+
+    /// Keep what every later step changes, so that [`Self::undo_step`] can put it back.
+    pub fn keep_start(&mut self) -> Result<(), (FfiStatus, String)> {
+        // SAFETY: `raw` is the live session of this wrapper.
+        self.undo_call(|raw, (keep, _)| unsafe { keep(raw, 1) })
+    }
+
+    /// Take the session back to the start of its last step.
+    pub fn undo_step(&mut self) -> Result<(), (FfiStatus, String)> {
+        // SAFETY: `raw` is the live session of this wrapper.
+        self.undo_call(|raw, (_, undo)| unsafe { undo(raw) })
+    }
+
+    fn undo_call(
+        &mut self,
+        call: impl FnOnce(*mut FuGpuDwHandle, (DwKeepStartFn, DwUndoStepFn)) -> i32,
+    ) -> Result<(), (FfiStatus, String)> {
+        let Some(functions) = self.lib.fn_dw_undo else {
+            return Err((
+                FfiStatus::NoDevice,
+                "loaded CUDA plugin does not export fu_gpu_dw_undo_step".into(),
+            ));
+        };
+        match FfiStatus::from_code(call(self.raw, functions)) {
+            FfiStatus::Ok => Ok(()),
+            status => Err((status, self.lib.dw_last_error(self.raw))),
+        }
     }
 
     /// Read back the cell stages at the start of the last accepted outer iteration.
@@ -2684,6 +2841,17 @@ impl GpuDwHandle {
         self.check(rc)
     }
 
+    /// Turn the HEC-RAS 6.6 empty-grid rule on or off for later steps; `false` when the plugin has
+    /// no such entry point (the rule is then off).
+    pub fn set_empty_grid_rule(&mut self, on: bool) -> Result<bool, (FfiStatus, String)> {
+        let Some(set) = self.lib.fn_dw_set_empty_grid_rule else {
+            return Ok(false);
+        };
+        // SAFETY: `self.raw` is a live DW handle.
+        let rc = unsafe { set(self.raw, i32::from(on)) };
+        self.check(rc).map(|()| true)
+    }
+
     /// Register the watched cells and faces (once).
     pub fn set_watch(&mut self, cells: &[i32], faces: &[i32]) -> Result<(), (FfiStatus, String)> {
         let syms = self.connection_syms()?;
@@ -2848,7 +3016,56 @@ impl Drop for GpuSweSnapshot {
 }
 
 impl GpuSweHandle {
-    pub(crate) fn export_state(&mut self) -> Result<GpuSweSnapshot, String> {
+    pub(crate) fn ir_stats(&self) -> Option<[u64; 3]> {
+        let f = self.syms.fn_ir_stats?;
+        let mut counts = [0; 3];
+        let [a, b, c] = &mut counts;
+        // SAFETY: the live session writes three independent u64 counters.
+        let rc = unsafe { f(self.raw, a, b, c) };
+        (FfiStatus::from_code(rc) == FfiStatus::Ok).then_some(counts)
+    }
+
+    pub(crate) fn has_set_theta(&self) -> bool {
+        self.syms.fn_theta.is_some()
+    }
+
+    pub(crate) fn set_theta(&mut self, theta: f64) -> Result<(), (FfiStatus, String)> {
+        let set = self.syms.fn_theta.ok_or_else(|| {
+            (
+                FfiStatus::AbiMismatch,
+                "plugin lacks fu_gpu_swe_set_theta".into(),
+            )
+        })?;
+        // SAFETY: the handle is live and exclusively borrowed. Theta is a scalar.
+        self.check(unsafe { set(self.raw, theta) })
+    }
+
+    pub(crate) fn can_undo(&self) -> bool {
+        self.syms.fn_undo.is_some()
+    }
+
+    /// Keep what every later step changes, so that [`Self::undo_step`] can take it back.
+    pub(crate) fn keep_start(&mut self) -> Result<(), (FfiStatus, String)> {
+        self.undo_call(0)
+    }
+
+    /// Take the session back to the start of its last step.
+    pub(crate) fn undo_step(&mut self) -> Result<(), (FfiStatus, String)> {
+        self.undo_call(1)
+    }
+
+    fn undo_call(&mut self, which: usize) -> Result<(), (FfiStatus, String)> {
+        let functions = self.syms.fn_undo.ok_or_else(|| {
+            (
+                FfiStatus::AbiMismatch,
+                "plugin lacks fu_gpu_swe_undo_step".into(),
+            )
+        })?;
+        // SAFETY: the handle is live and exclusively borrowed.
+        self.check(unsafe { functions[which](self.raw) })
+    }
+
+    pub(crate) fn export_state(&mut self) -> Result<Option<GpuSweSnapshot>, String> {
         let (export, _, free) = self
             .syms
             .snapshot
@@ -2856,12 +3073,17 @@ impl GpuSweHandle {
         let mut raw = std::ptr::null_mut();
         // SAFETY: a live handle and writable out pointer, retained only on success.
         let rc = unsafe { export(self.raw, &mut raw) };
+        // A history-dependent state cannot be shared. It is still valid for
+        // the session that stepped it. CUDA and allocation errors stay fatal.
+        if FfiStatus::from_code(rc) == FfiStatus::OutOfOrder {
+            return Ok(None);
+        }
         self.check(rc).map_err(|(_, e)| e)?;
-        Ok(GpuSweSnapshot {
+        Ok(Some(GpuSweSnapshot {
             ptr: std::ptr::NonNull::new(raw).ok_or("missing SWE snapshot")?,
             lib: self.lib,
             free,
-        })
+        }))
     }
 
     pub(crate) fn import_state(&mut self, state: &GpuSweSnapshot) -> Result<(), String> {
@@ -3037,17 +3259,75 @@ impl GpuSweHandle {
         })
     }
 
-    /// Name the cells and faces every later step reports ([`Self::read_watch`]).
+    pub(crate) fn has_line_watch(&self) -> bool {
+        self.lib
+            .swe_io_syms
+            .is_some_and(|io| io.line_watch.is_some())
+    }
+
+    fn line_watch(&self) -> Result<(SweSetWatchFn, SweReadLineWatchFn), (FfiStatus, String)> {
+        self.io_syms()?.line_watch.ok_or_else(|| {
+            (
+                FfiStatus::AbiMismatch,
+                "plugin lacks the SWE reference-line watch".into(),
+            )
+        })
+    }
+
+    pub(crate) fn read_line_watch(
+        &mut self,
+        reference: &mut [f64],
+        areas: &mut [f64],
+    ) -> Result<(), (FfiStatus, String)> {
+        let (_, read) = self.line_watch()?;
+        let nc = watch_count(reference.len())?;
+        let nf = watch_count(areas.len())?;
+        // SAFETY: the slices hold the supplied lengths. The plugin also checks
+        // both lengths against the original registration before writing.
+        let rc = unsafe { read(self.raw, nc, reference.as_mut_ptr(), nf, areas.as_mut_ptr()) };
+        self.check(rc)
+    }
+
+    pub(crate) fn has_reference_watch(&self) -> bool {
+        self.lib
+            .swe_io_syms
+            .is_some_and(|s| s.reference_watch.is_some())
+    }
+
     pub fn set_watch(&mut self, cells: &[i32], faces: &[i32]) -> Result<(), (FfiStatus, String)> {
-        let syms = self.io_syms()?;
-        let count = |ids: &[i32]| {
-            i32::try_from(ids.len())
-                .map_err(|_| (FfiStatus::InvalidArg, "watch count exceeds i32".to_owned()))
+        self.register_watch(cells, faces, SweWatchMode::Basic)
+    }
+
+    pub(crate) fn clear_watch(&mut self) -> Result<(), (FfiStatus, String)> {
+        let Some(clear) = self.io_syms()?.clear_watch else {
+            // Older plugins retain their buffers until session destruction.
+            return Ok(());
         };
-        let (cell_count, face_count) = (count(cells)?, count(faces)?);
+        // SAFETY: the session owns this live handle and no watch read is in progress.
+        let rc = unsafe { clear(self.raw) };
+        self.check(rc)
+    }
+
+    pub(crate) fn register_watch(
+        &mut self,
+        cells: &[i32],
+        faces: &[i32],
+        mode: SweWatchMode,
+    ) -> Result<(), (FfiStatus, String)> {
+        let set = match mode {
+            SweWatchMode::Basic => self.io_syms()?.fn_set_watch,
+            SweWatchMode::Lines => self.line_watch()?.0,
+            SweWatchMode::Points => {
+                self.io_syms()?
+                    .reference_watch
+                    .ok_or_else(|| invalid("no SWE reference watch"))?
+                    .0
+            }
+        };
+        let (cell_count, face_count) = (watch_count(cells.len())?, watch_count(faces.len())?);
         // SAFETY: the slices hold the counts given; the plugin range-checks their values.
         let rc = unsafe {
-            (syms.fn_set_watch)(
+            set(
                 self.raw,
                 cell_count,
                 cells.as_ptr(),
@@ -3103,6 +3383,30 @@ impl GpuSweHandle {
             )
         };
         self.check(rc)
+    }
+
+    /// # Safety
+    /// The arrays must hold the registered cell count, face count and face count.
+    pub(crate) unsafe fn read_reference_watch(
+        &mut self,
+        reference: &mut [f64],
+        carry: &mut [f64],
+        area: &mut [f64],
+    ) -> Result<(), (FfiStatus, String)> {
+        let read = self
+            .io_syms()?
+            .reference_watch
+            .ok_or_else(|| invalid("no SWE reference watch"))?
+            .1;
+        // SAFETY: the caller supplies the registered lengths.
+        self.check(unsafe {
+            read(
+                self.raw,
+                reference.as_mut_ptr(),
+                carry.as_mut_ptr(),
+                area.as_mut_ptr(),
+            )
+        })
     }
 
     /// # Safety

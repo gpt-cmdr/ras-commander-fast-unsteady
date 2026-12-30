@@ -10,8 +10,8 @@ claim: the measured tables below say what was compared.
   *host loop*, the host keeps the forcing, connections and accounting and reads the state back at
   every step.
 
-Same-mesh breaches, gates, culverts and weir equations on the resident diffusion-wave engine came
-with a separate change and are not in this table ([gpu-dw-vram.md](gpu-dw-vram.md#breaches-gates-culverts-and-weir-equations)).
+Same-mesh breaches, gates, culverts and weir equations on the resident diffusion-wave engine, on a
+fixed step and on the Courant clock, came with separate changes and are not in this table ([gpu-dw-vram.md](gpu-dw-vram.md#breaches-gates-culverts-and-weir-equations)).
 
 ## Before and after
 
@@ -25,7 +25,8 @@ with a separate change and are not in this table ([gpu-dw-vram.md](gpu-dw-vram.m
 | Several areas, pools, two-mesh links and their breaches | runs | runs | fixed step, no rain | fixed or Courant step, rain (host loop) |
 | Mode-32 bridges | runs | runs | refused | runs (host loop) |
 | Face Courant correction, ordered rain sums | runs | runs | refused | runs (host loop) |
-| 6.6 rules, strict volume check, local-grid seeds, rain applied last | runs | runs | refused | refused, named |
+| 6.6 rules | runs | runs | refused | runs |
+| Strict volume check, local-grid seeds, rain applied last | runs | runs | refused | refused, named |
 | **SWE-ELM and SWE-LIA** | | | | |
 | Flow, stage, normal depth, rain, losses | refused | runs | runs | runs |
 | Coriolis, uniform wind, bridge drag | refused | runs | refused | runs |
@@ -93,7 +94,7 @@ On 39 of the 45 fixtures every GPU run is at L2 against the CPU; the other six a
 | Storage-area gate, SWE-ELM (BaldEagle p19) | 4 | 0.00659 ft | 0.537 ft, 3 of 4 at L2 | 0.537 ft, 3 of 4 at L2 | 0.00659 ft | 0.00415 ft |
 | Storage-area breach, SWE-ELM (BaldEagle p19) | 1 | 0.24 ft, misses | 0.224 ft, misses | 0.0948 ft, misses | 0.072 ft, misses | 0.234 ft, misses |
 | 1D reach and SWE-ELM area (Muncie p03) | 1 | 0.0369 ft, misses | – | – | 0.0369 ft, misses | 0.000732 ft |
-| 1D reach attached to an area (BaldEagle p15) | 1 | 0.0893 ft, misses | – | – | 0.0893 ft, misses | 6.1e-5 ft |
+| 1D reach attached to an area (BaldEagle p15) | 2 | 0.0068 ft | – | – | 0.0038 ft | 0.0059 ft |
 
 Where the CPU and the GPU miss L2 together, the cause is in the CPU engine and is listed in
 [Known gaps](known-gaps.md): a reported face or connection flow (additional outputs, the time-zero row
@@ -114,7 +115,9 @@ The GPU misses that the CPU does not share:
 - **Kalamazoo p52, SWE-ELM: 3 of 48,124 cells above 0.01 ft** on the CPU and both GPU solvers. The CPU
   and the GPU can put such a cell on different sides (0.0325 ft apart).
 - **BaldEagle p06, hybrid: refused at hour 46.** The pressure solve stalls at 1.7e-9, above the 1.2e-9 it
-  needs. The resident solver refuses the plan's additional outputs beside a same-mesh connection.
+  needs. When this table was measured the resident solver refused the plan's additional outputs beside
+  a same-mesh connection. It now runs the plan; no run on a card has been graded yet
+  ([gpu-dw-vram.md](gpu-dw-vram.md#checked-without-a-gpu-baldeagle-p06)).
 - **The storage-area breach (SWE-ELM p19)** differs between any two solvers by up to 0.23 ft after the
   breach opens, as the CPU does from HEC-RAS.
 

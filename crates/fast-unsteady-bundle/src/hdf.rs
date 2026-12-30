@@ -13,6 +13,25 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone, Copy, PartialEq)]
+enum Comparison {
+    Exact,
+    Mesh,
+    Topology,
+}
+
+fn area_group(path: &str) -> bool {
+    path.strip_prefix("Geometry/2D Flow Areas/")
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+}
+
+fn storm_layer(parent: &str, member: &str) -> bool {
+    (parent == "Geometry" && matches!(member, "Infiltration" | "Land Cover (Manning's n)"))
+        || (area_group(parent) && matches!(member, "Infiltration" | "Percent Impervious"))
+}
+
+const FACE_TABLE: &str = "Faces Area Elevation Values";
+
 pub type Result<T> = std::result::Result<T, String>;
 
 /// A decoded attribute value.
@@ -276,6 +295,38 @@ pub enum Node {
 /// into RAM. Smaller files keep the one-shot `std::fs::read` path.
 const MMAP_THRESHOLD_BYTES: u64 = 16 << 20;
 
+/// The values of a float dataset of `SIZE`-byte elements, decoded one at a time as the arrays of
+/// [`H5`] decode them, the conversion of an SI plan included.
+pub struct Values<const SIZE: usize> {
+    raw: Arc<Vec<u8>>,
+    columns: Option<&'static [Quantity]>,
+}
+
+impl<const SIZE: usize> Values<SIZE> {
+    /// The number of values.
+    pub fn count(&self) -> usize {
+        self.raw.len() / SIZE
+    }
+
+    fn quantity(&self, index: usize) -> Option<Quantity> {
+        self.columns.map(|columns| columns[index % columns.len()])
+    }
+}
+
+impl Values<4> {
+    pub fn get(&self, index: usize) -> f32 {
+        let value = f32::from_le_bytes(self.raw.as_chunks::<4>().0[index]);
+        self.quantity(index).map_or(value, |q| q.to_us_f32(value))
+    }
+}
+
+impl Values<8> {
+    pub fn get(&self, index: usize) -> f64 {
+        let value = f64::from_le_bytes(self.raw.as_chunks::<8>().0[index]);
+        self.quantity(index).map_or(value, |q| q.to_us(value))
+    }
+}
+
 impl H5 {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         if std::fs::metadata(path).map_err(err)?.len() >= MMAP_THRESHOLD_BYTES
@@ -467,7 +518,7 @@ impl H5 {
     /// bytes. Storage (chunking, compression, member order in the file) is not compared. Nothing
     /// read here is cached.
     pub fn difference(&self, other: &H5, path: &str) -> Result<Option<String>> {
-        self.compare(other, path, false)
+        self.compare(other, path, Comparison::Exact)
     }
 
     /// As [`H5::difference`], except that an attribute named in [`COMPILE_STAMPS`] is skipped
@@ -476,7 +527,38 @@ impl H5 {
     /// geometry at different times are then on one mesh; a stamp with another value or type in
     /// one file is still a difference, as it is kept in that file only.
     pub fn mesh_difference(&self, other: &H5, path: &str) -> Result<Option<String>> {
-        self.compare(other, path, true)
+        self.compare(other, path, Comparison::Mesh)
+    }
+
+    /// As [`H5::mesh_difference`], allowing only the storm loss layers, land cover and
+    /// Manning's n (column 3 of a four-column f32 face table) to vary.
+    pub fn topology_difference(&self, other: &H5, path: &str) -> Result<Option<String>> {
+        self.compare(other, path.trim_matches('/'), Comparison::Topology)
+    }
+
+    /// Prefilter for the exact geometry cache. A Monte Carlo batch should not compare
+    /// every pair of large meshes. A hit still requires a full mesh comparison.
+    pub(crate) fn storm_hint(&self) -> Result<u64> {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut hash = DefaultHasher::new();
+        let (mut areas, _) = self.members("Geometry/2D Flow Areas")?;
+        areas.sort();
+        for area in areas {
+            for name in [FACE_TABLE, "Infiltration/Curve Number"] {
+                let path = format!("Geometry/2D Flow Areas/{area}/{name}");
+                if let Some(d) = self.dataset(&path)? {
+                    hash.write(&self.comparison_bytes(&d)?);
+                }
+            }
+        }
+        Ok(hash.finish())
+    }
+
+    fn comparison_bytes(&self, d: &Dataset) -> Result<Vec<u8>> {
+        match fast_unsteady_h5::chunked::read_v1_deflate(&self.file, d) {
+            Some(raw) => Ok(raw),
+            None => d.read_raw_bytes().map_err(err),
+        }
     }
 
     /// Append a record of the object at `path` to `out`, equal for two files exactly when
@@ -553,11 +635,11 @@ impl H5 {
         Ok(())
     }
 
-    fn compare(&self, other: &H5, path: &str, skip_stamps: bool) -> Result<Option<String>> {
+    fn compare(&self, other: &H5, path: &str, mode: Comparison) -> Result<Option<String>> {
         let at = |what: &str| Ok(Some(format!("{path}: {what}")));
         let attrs = |raw| {
             let mut attrs = raw_attrs(raw);
-            if skip_stamps {
+            if mode != Comparison::Exact {
                 attrs.retain(|name, attr| !is_compile_stamp(name, attr));
             }
             attrs
@@ -573,6 +655,9 @@ impl H5 {
                 let names = |g: &Group| -> Result<(Vec<String>, Vec<String>)> {
                     let (groups, datasets) = g.members().map_err(err)?;
                     let sorted = |mut v: Vec<String>| {
+                        if mode == Comparison::Topology {
+                            v.retain(|name| !storm_layer(path, name));
+                        }
                         v.sort();
                         v
                     };
@@ -591,7 +676,7 @@ impl H5 {
                     } else {
                         format!("{path}/{child}")
                     };
-                    if let Some(d) = self.compare(other, &child, skip_stamps)? {
+                    if let Some(d) = self.compare(other, &child, mode)? {
                         return Ok(Some(d));
                     }
                 }
@@ -603,19 +688,42 @@ impl H5 {
                 {
                     return at("attributes differ");
                 }
-                if a.raw_datatype().map_err(err)? != b.raw_datatype().map_err(err)? {
+                let dt = a.raw_datatype().map_err(err)?;
+                if dt != b.raw_datatype().map_err(err)? {
                     return at("datatypes differ");
                 }
                 if a.shape() != b.shape() {
                     return at("shapes differ");
                 }
-                let bytes = |file: &Hdf5File, d: &Dataset| -> Result<Vec<u8>> {
-                    match fast_unsteady_h5::chunked::read_v1_deflate(file, d) {
-                        Some(raw) => Ok(raw),
-                        None => d.read_raw_bytes().map_err(err),
+                let left = self.comparison_bytes(&a)?;
+                let right = other.comparison_bytes(&b)?;
+                if mode == Comparison::Topology
+                    && path
+                        .rsplit_once('/')
+                        .is_some_and(|(parent, name)| area_group(parent) && name == FACE_TABLE)
+                {
+                    let [rows, 4] = a.shape() else {
+                        return at("expected four face table columns");
+                    };
+                    if dt.len() < 8
+                        || dt[0] & 0xf != 1
+                        || dt[4..8] != 4u32.to_le_bytes()
+                        || rows.checked_mul(16) != Some(left.len() as u64)
+                        || left.len() != right.len()
+                    {
+                        return at("expected f32 face table rows");
                     }
-                };
-                if bytes(&self.file, &a)? != bytes(&other.file, &b)? {
+                    // Compare bytes, including signed zero and the last row.
+                    if left
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .zip(right.as_chunks::<16>().0)
+                        .any(|(l, r)| l[..12] != r[..12])
+                    {
+                        return at("face elevation, area or wetted perimeter differs");
+                    }
+                } else if left != right {
                     return at("values differ");
                 }
                 Ok(None)
@@ -692,6 +800,28 @@ impl H5 {
             .map(|c| i32::from_le_bytes(*c))
             .collect();
         Ok((shape, v))
+    }
+
+    /// [`H5::f32_array`], undecoded: the reader decodes the values it wants, on any thread.
+    pub fn f32_values(&self, path: &str) -> Result<(Vec<u64>, Values<4>)> {
+        let (shape, raw) = self.numeric_raw(path, 1, 4)?;
+        let columns = self.si_columns(path, &shape)?;
+        Ok((shape, Values { raw, columns }))
+    }
+
+    /// [`H5::f64_array`], undecoded.
+    pub fn f64_values(&self, path: &str) -> Result<(Vec<u64>, Values<8>)> {
+        let (shape, raw) = self.numeric_raw(path, 1, 8)?;
+        let columns = self.si_columns(path, &shape)?;
+        Ok((shape, Values { raw, columns }))
+    }
+
+    /// Forget the decompressed bytes of a dataset that no reader is expected to ask for again; a
+    /// later read takes them from the file. The property tables of a large mesh are gigabytes.
+    pub fn release(&self, path: &str) {
+        if let Ok(mut cache) = self.raw_cache.lock() {
+            cache.remove(path);
+        }
     }
 
     fn numeric_raw(&self, path: &str, class: u8, size: usize) -> Result<(Vec<u64>, Arc<Vec<u8>>)> {

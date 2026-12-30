@@ -98,7 +98,10 @@ fn a_solve_and_its_batches_record_the_same_run() {
         "granted": [STRICT],
         "unqualified_features_used": [STRICT, SWITCH],
         "assumption_switches": [SWITCH],
+        "corrections": [],
         "rain_scale": 1.25,
+        "solver": "faer",
+        "accuracy_tier": "unqualified",
     });
     assert_eq!(receipt["provenance"], provenance);
     assert_eq!(
@@ -125,6 +128,144 @@ fn a_solve_and_its_batches_record_the_same_run() {
         ];
         assert_eq!(marks(&alone), expected);
         assert_eq!(marks(Path::new(entry["out"].as_str().unwrap())), expected);
+    }
+}
+
+/// A real solved HDF carries the four permanent attributes on `Results/Unsteady`, valid
+/// JSON provenance agreeing with the receipt, and the exact banner at the head of the
+/// compute messages — on a plain run and on an unqualified one alike.
+#[test]
+fn a_solved_hdf_carries_permanent_provenance_and_banner() {
+    let scratch = Scratch::new("provenance-hdf");
+    let plan = write_plan(&scratch.path("plan"), &plan(&wave(500.0)));
+    for (name, extra, settings) in [
+        ("plain.hdf", Vec::new(), Vec::new()),
+        ("named.hdf", vec!["--ruleset", "6.6"], Vec::new()),
+        (
+            "experimental.hdf",
+            vec![
+                "--allow-unqualified-feature",
+                STRICT,
+                "--rain-scale",
+                "1.25",
+            ],
+            vec![("FAST_UNSTEADY_STRICT_VOLUME", "1"), (SWITCH, "1")],
+        ),
+    ] {
+        let out = scratch.path(name);
+        let receipt = run(
+            &[&["solve", text(&plan), "--out", text(&out)][..], &extra].concat(),
+            &settings,
+        );
+        let h5 = H5::open(&out).unwrap();
+        let attrs = h5.attrs("Results/Unsteady").unwrap();
+        let get = |n: &str| {
+            attrs
+                .get(n)
+                .unwrap_or_else(|| panic!("{name}: {n}"))
+                .as_text()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(get("Fast Unsteady Solver"), "faer", "{name}");
+        assert_eq!(get("Fast Unsteady Execution Target"), "host", "{name}");
+        let tier = get("Fast Unsteady Accuracy Tier");
+        assert_eq!(
+            tier,
+            receipt["engine_report"]["accuracy_tier"].as_str().unwrap(),
+            "{name}: HDF tier and receipt tier agree"
+        );
+        assert_eq!(
+            tier,
+            receipt["provenance"]["accuracy_tier"].as_str().unwrap()
+        );
+        let parsed: Value = serde_json::from_str(&get("Fast Unsteady Provenance")).unwrap();
+        for (key, receipt_key) in [
+            ("physics", "physics"),
+            ("execution_target", "execution_target"),
+            ("accuracy_tier", "accuracy_tier"),
+            ("unqualified_features_used", "unqualified_features_used"),
+            ("assumption_switches", "assumption_switches"),
+            ("corrections", "corrections"),
+            ("rain_scale", "rain_scale"),
+        ] {
+            assert_eq!(
+                parsed[key], receipt["provenance"][receipt_key],
+                "{name}: {key}"
+            );
+        }
+        assert_eq!(parsed["linear_solver"], "faer", "{name}");
+        assert!(
+            parsed["producer"]
+                .as_str()
+                .unwrap()
+                .starts_with("ras-commander-fast-unsteady ")
+        );
+        // The banner heads the compute messages, byte for byte as documented.
+        let image = fast_unsteady_h5::image::read_image(&out).unwrap();
+        let raw = &image
+            .datasets
+            .iter()
+            .find(|d| d.name == "Results/Summary/Compute Messages (text)")
+            .unwrap()
+            .data;
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let messages = String::from_utf8(raw[..end].to_vec()).unwrap();
+        let version = parsed["producer"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("ras-commander-fast-unsteady ")
+            .unwrap();
+        let unqualified = receipt["provenance"]["unqualified_features_used"]
+            .as_array()
+            .unwrap();
+        if name == "named.hdf" {
+            assert_eq!(receipt["ruleset_requested"], true);
+            assert!(unqualified.contains(&json!("ruleset.named")));
+            assert_eq!(tier, "unqualified");
+        }
+        let experimental = tier == "unqualified" || !unqualified.is_empty();
+        let mut lines = messages.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            format!(
+                "[ras-commander-fast-unsteady {version} | solver=faer | target=host | physics={} | tier={tier}{}]",
+                receipt["provenance"]["physics"].as_str().unwrap(),
+                if experimental { " (EXPERIMENTAL)" } else { "" }
+            ),
+            "{name}"
+        );
+        if experimental {
+            let listed: Vec<&str> = unqualified.iter().map(|v| v.as_str().unwrap()).collect();
+            assert_eq!(
+                lines.next().unwrap(),
+                format!(
+                    "*** EXPERIMENTAL / UNQUALIFIED RUN *** (unqualified=[{}], corrections=[])",
+                    listed.join(", ")
+                ),
+                "{name}"
+            );
+        } else {
+            assert!(!messages.contains("(EXPERIMENTAL)"), "{name}");
+        }
+        if name == "experimental.hdf" {
+            assert!(experimental && !unqualified.is_empty());
+        }
+        // Standard identity on the standalone 2D tree, and no stale prototype mark.
+        assert_eq!(get("Program Name"), "ras-commander-fast-unsteady", "{name}");
+        assert_eq!(get("Type of Run"), "Unsteady Flow Analysis", "{name}");
+        assert!(attrs.contains_key("Simulation Time Window"), "{name}");
+        assert!(attrs.contains_key("Plan Title"), "{name}");
+        assert!(!attrs.contains_key("Fast Unsteady Not Computed"), "{name}");
+        let names: Vec<&str> = image.datasets.iter().map(|d| d.name.as_str()).collect();
+        assert!(
+            names.contains(&"Results/Summary/Compute Messages (rtf)"),
+            "{name}"
+        );
+        assert!(
+            names.contains(&"Results/Summary/Compute Processes"),
+            "{name}"
+        );
     }
 }
 

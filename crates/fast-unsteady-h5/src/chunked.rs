@@ -29,6 +29,7 @@ thread_local! {
     #[cfg(feature = "simd-deflate")]
     static LIBDEFLATE_INFLATE: std::cell::RefCell<Option<libdeflater::Decompressor>> =
         const { std::cell::RefCell::new(None) };
+    static BAND_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     static UNSHUFFLE_BUF: std::cell::RefCell<Vec<u8>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -86,6 +87,30 @@ fn unshuffle_into(src: &[u8], dst: &mut [u8], width: usize) {
                 }
             }
             dst[count * width..].copy_from_slice(&src[count * width..]);
+        }
+    }
+}
+
+/// Copies the rows of a decoded chunk, `width` bytes each, to byte `from` of each row of `band`.
+/// The chunk's rows below the band and its columns past the row are padding.
+fn scatter(chunk: &[u8], width: usize, band: &mut [u8], row_bytes: usize, from: usize) {
+    fn fixed<const N: usize>(chunk: &[u8], band: &mut [u8], row_bytes: usize, from: usize) {
+        let values = chunk.as_chunks::<N>().0;
+        for (row, value) in band.chunks_exact_mut(row_bytes).zip(values) {
+            row[from..from + N].copy_from_slice(value);
+        }
+    }
+    let kept = width.min(row_bytes - from);
+    match width {
+        4 if kept == width => fixed::<4>(chunk, band, row_bytes, from),
+        8 if kept == width => fixed::<8>(chunk, band, row_bytes, from),
+        _ => {
+            for (row, value) in band
+                .chunks_exact_mut(row_bytes)
+                .zip(chunk.chunks_exact(width))
+            {
+                row[from..from + kept].copy_from_slice(&value[..kept]);
+            }
         }
     }
 }
@@ -280,6 +305,58 @@ pub fn read_v1_deflate(file: &Hdf5File, dataset: &RDataset) -> Option<Vec<u8>> {
             tail.copy_from_slice(&scratch[..tail.len()]);
         }
         return Some(out);
+    }
+
+    // The tables of a large mesh store one column per chunk. Chunks at one row offset fill one
+    // band of rows, and bands do not overlap, so each is decoded and scattered on its own.
+    if rank == 2 {
+        let across = counts[1] as usize;
+        let row_bytes = shape[1] as usize * elem;
+        let band_bytes = layout.chunk[0] as usize * row_bytes;
+        let fill = |(chunks, band): (&[(u64, usize)], &mut [u8])| -> Option<()> {
+            BAND_BUF.with(|cell| {
+                let mut bytes = cell.borrow_mut();
+                bytes.resize(chunk_bytes, 0);
+                for (column, chunk) in chunks.iter().enumerate() {
+                    decode(chunk, &mut bytes)?;
+                    let from = column * layout.chunk[1] as usize * elem;
+                    scatter(
+                        &bytes,
+                        layout.chunk[1] as usize * elem,
+                        band,
+                        row_bytes,
+                        from,
+                    );
+                }
+                Some(())
+            })
+        };
+        #[cfg(feature = "parallel")]
+        let alone = if let Some(pool) = &pool {
+            // With fewer bands than threads, the path below shares out the chunks instead.
+            if counts[0] as usize >= pool.current_num_threads() {
+                use rayon::prelude::*;
+                pool.install(|| {
+                    chunks
+                        .par_chunks(across)
+                        .zip(out.par_chunks_mut(band_bytes))
+                        .try_for_each(fill)
+                })?;
+                return Some(out);
+            }
+            false
+        } else {
+            true
+        };
+        #[cfg(not(feature = "parallel"))]
+        let alone = true;
+        if alone {
+            chunks
+                .chunks(across)
+                .zip(out.chunks_mut(band_bytes))
+                .try_for_each(fill)?;
+            return Some(out);
+        }
     }
 
     // Tiles can interleave in the destination. Reuse a bounded batch of

@@ -8,7 +8,7 @@ use crate::forcing::tests::two_cell_area;
 
 /// A one-face connection on the interior face 2 of the two-cell test area (head water in cell 0,
 /// tail water in cell 1) whose table ends at the knot `last`.
-pub(super) fn link(last: f32, stepped: bool, gated: bool) -> (SameMeshLink, FlowArea) {
+pub(crate) fn link(last: f32, stepped: bool, gated: bool) -> (SameMeshLink, FlowArea) {
     let layout = SameMeshLayout {
         name: "BaldEagleCr Sayers Dam".into(),
         structure: 0,
@@ -41,6 +41,7 @@ pub(super) fn link(last: f32, stepped: bool, gated: bool) -> (SameMeshLink, Flow
     let link = SameMeshLink {
         layout,
         gate: gate.map(Arc::new),
+        outlet: None,
         culvert: None,
         equation_overflow: None,
         user_curve: None,
@@ -156,7 +157,8 @@ fn a_stepped_face_read_above_its_last_knot_stops_with_the_key() {
         "geometry.same_mesh_crest_above_last_knot: BaldEagleCr Sayers Dam: the crest table of \
          mesh face 2 would be read 1.0000 ft above its last knot (101.00000 ft) in the step \
          starting 12.5000 h after the simulation start (0 in a warm-up step). The section above \
-         the last knot is not established, so the run stops here and writes no results."
+         the last knot has not been compared with HEC-RAS in this kind of plan, so the run stops \
+         here and writes no results."
     );
     // Unequal stages: the face reads the upper cell's stage.
     let stages = [101.5, 100.9, 101.5, 100.9];

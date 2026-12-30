@@ -330,7 +330,8 @@ typedef struct FuGpuDwStepOutput {
     double max_courant;
     int32_t max_courant_face;
     /* Physical cells of the grid the step solved last: its accepted local grid, else its
-     * step-start active grid. 0 = the whole mesh, or fu_gpu_dw_set_active_seeds not called. */
+     * step-start active grid. 0 = the whole mesh, or fu_gpu_dw_set_active_seeds not called.
+     * -1 = an empty local grid ended the step (fu_gpu_dw_set_empty_grid_rule). */
     int32_t active_cells;
     /* This step's boundary inflow / outflow volumes (ft^3, both >= 0) over the stage and
      * normal-depth boundary faces, theta-weighted between the previous and current face
@@ -369,6 +370,13 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_read_state(FuGpuDwHandle *h,
  * Output rows rebuild that step's boundary forcing from these stages on the host. */
 FU_GPU_AGMG_API int32_t fu_gpu_dw_read_prev_stage(FuGpuDwHandle *h,
                                                   double *out_stage);
+
+/* `on` != 0: every later step first keeps what it changes, so that fu_gpu_dw_undo_step can take the
+ * session back to the start of its last step. Off by default. Optional exports. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_keep_start(FuGpuDwHandle *h, int32_t on);
+/* Take the session back to the start of its last step. One step can be undone, before the envelope
+ * update that follows it. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_undo_step(FuGpuDwHandle *h);
 
 /* Read back the cell stages at the start of the last accepted outer iteration (length num_cells).
  * Used at base output rows when `Cell Water Surface Error` is requested. Optional export. */
@@ -504,6 +512,13 @@ FU_GPU_AGMG_API int32_t fu_gpu_dw_set_bridges(FuGpuDwHandle *h, int32_t count, c
  * once all of its solves (local-grid solves included) reach that count, accepted there instead of
  * failing. Optional export. */
 FU_GPU_AGMG_API int32_t fu_gpu_dw_set_iteration_cap(FuGpuDwHandle *h, int32_t on);
+
+/* HEC-RAS 6.6 rule (`on` nonzero; off by default, the 7.0 rule): from the third outer iteration of
+ * a linked step on, a local grid that no cell seeds ends the step at the stage and the structure
+ * flows reached, although a flow still moves. Such a step reports active_cells = -1, no residual or
+ * correction cell, and counts the empty grid as one more outer iteration of one solve. Optional
+ * export. */
+FU_GPU_AGMG_API int32_t fu_gpu_dw_set_empty_grid_rule(FuGpuDwHandle *h, int32_t on);
 
 /* Choose a step-start active grid in every later step, as the host does: the wet cells, the
  * registered structure cells and everything within five hops of them, with the registered
@@ -718,11 +733,11 @@ FU_GPU_AGMG_API const char *fu_gpu_dw_last_error(const FuGpuDwHandle *h);
 /* ============================================================================
  * VRAM-resident SWE-ELM / SWE-LIA step engine C ABI (`fu_gpu_swe_*`, optional exports)
  *
- * One unit-theta 2D area. The host prescribes the boundary faces of each step (flow, normal
- * depth, stage, structure connection) and optional per-cell rain volumes; the outer sweeps (face
- * sections, momentum, friction, continuity targets, inner Newton pressure solves on the
- * embedded AGMG, face velocities, terminal velocity fit, partial-grid reselection) and the
- * acceptance run on the device.
+ * One 2D area (theta in [0.5, 1] for SWE-ELM; unit theta for SWE-LIA and coupled runs). The host
+ * prescribes the boundary faces of each step (flow, normal depth, stage, structure connection)
+ * and optional per-cell rain volumes; the outer sweeps (face sections, momentum, friction,
+ * continuity targets, inner Newton pressure solves on the embedded AGMG, face velocities,
+ * terminal velocity fit, partial-grid reselection) and the acceptance run on the device.
  * ============================================================================ */
 
 #define FU_GPU_SWE_ABI_VERSION 1u
@@ -857,10 +872,36 @@ typedef struct FuGpuSweStepOutput {
     uint64_t vram_used_bytes;
 } FuGpuSweStepOutput;
 
+/* Optional. Set the SWE-ELM implicit weight in [0.5, 1] (a new session defaults to 1).
+ * May be called on a fresh session or between accepted timesteps (for example when
+ * transitioning from warm-up steps at theta = 1 to the main run at theta < 1).
+ * Non-unit theta requires SWE-ELM (`local_inertia == 0`). */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_set_theta(FuGpuSweHandle *h, double theta);
+
+/* Optional. Keep what every later step changes, so that fu_gpu_swe_undo_step can take the session
+ * back to the start of its last step. */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_keep_start(FuGpuSweHandle *h);
+/* Take the session back to the start of its last step, before the envelope update that follows it.
+ * One step can be undone; the reference stage of the undone step stays. */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_undo_step(FuGpuSweHandle *h);
+
 /* Create the engine: uploads the mesh, tables, stencils and starting state once. */
 FU_GPU_AGMG_API int32_t fu_gpu_swe_create(const FuGpuSweMeshDesc *mesh,
                                           const FuGpuSweConfig *cfg,
                                           FuGpuSweHandle **out);
+
+/* Optional session counters for mixed precision and selective refresh. */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_ir_stats(const FuGpuSweHandle *h, uint64_t *attempts,
+                                            uint64_t *certified, uint64_t *fallbacks);
+FU_GPU_AGMG_API int32_t fu_gpu_dw_refresh_stats(const FuGpuDwHandle *h, uint64_t *full,
+                                                uint64_t *skipped, uint64_t *retries);
+
+/* Optional split upload. mesh->face_tab supplies tab_geom (elevation, area, wetted
+ * perimeter, 3 floats per knot), tab_n supplies one Manning n per knot. The original
+ * creation entry point continues to accept four interleaved floats per knot. */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_create_split(const FuGpuSweMeshDesc *mesh,
+                                                const FuGpuSweConfig *cfg, const float *tab_n,
+                                                FuGpuSweHandle **out);
 
 /* Advance one timestep. `out_normal_stage` (num_boundary, may be NULL) receives the stage each
  * normal-depth face took in the accepted sweep (NaN for the other kinds). */
@@ -900,12 +941,30 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_set_watch(FuGpuSweHandle *h,
                                              int32_t num_faces,
                                              const int32_t *faces);
 
+/* Optional. Stop gathering and release the watch if asynchronous output falls back. */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_clear_watch(FuGpuSweHandle *h);
+/* Optional pair. Register instead of set_watch. read_watch still supplies its
+ * ordinary values. read_reference_watch also returns one sweep-start stage per
+ * cell and the carried velocity and accepted section area per face. */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_set_reference_watch(FuGpuSweHandle *h, int32_t nc, const int32_t *cells,
+                                                       int32_t nf, const int32_t *faces);
+FU_GPU_AGMG_API int32_t fu_gpu_swe_read_reference_watch(FuGpuSweHandle *h, double *reference,
+                                                        double *carry, double *area);
+
 /* The watched values of the last step, in the order they were named, and the accepted and the
  * reference stage of the step's correction cell (`out_correction`, 2; NaN without one). */
 FU_GPU_AGMG_API int32_t fu_gpu_swe_read_watch(FuGpuSweHandle *h,
                                               double *out_stage,
                                               double *out_velocity,
                                               double *out_correction);
+
+/* Optional pair. Register instead of set_watch to also gather the start-of-sweep
+ * cell stages and accepted face areas. read_watch still supplies the usual values.
+ * read_line_watch requires the same counts and returns values in registration order. */
+FU_GPU_AGMG_API int32_t fu_gpu_swe_set_line_watch(FuGpuSweHandle *h, int32_t nc, const int32_t *cells,
+                                                  int32_t nf, const int32_t *faces);
+FU_GPU_AGMG_API int32_t fu_gpu_swe_read_line_watch(FuGpuSweHandle *h, int32_t nc, double *reference,
+                                                   int32_t nf, double *area);
 
 /* Keep a run's extremes on the device. `seed` holds host arrays (num_physical cells, num_faces
  * faces) with the extremes so far; its NULL records are not kept. The arrays share one device

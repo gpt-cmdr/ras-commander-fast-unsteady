@@ -10,7 +10,9 @@ or flows at cells that don't settle.
 
 1. **Converged runs only.** HEC-RAS must accept every step within the plan's
    `2D Water Surface Tolerance` (`Outer Max Water Surface Correction` in the Computation Block).
-   Otherwise the verdict is `not graded`. Rerun both engines with a shorter computation step.
+   Otherwise the verdict is `not graded`. Rerun both engines with a shorter computation step. By default the engine
+   redoes the steps that HEC-RAS accepts over its tolerance, so compare such a plan with
+   [`--follow-ras-exactly`](converged-steps.md).
 2. **Settled cells decide.** Every settled cell must be within `--wse-tol` (0.01 ft) at every saved
    time. Output must be saved at least every minute.
 3. **Cells that don't settle are listed, not graded.** A flip-flop cell turns around at least 3 times,
@@ -24,7 +26,8 @@ or flows at cells that don't settle.
 
 A 2D flow series that is over the L2 flow tolerance only at faces of ungraded cells is listed with its
 largest difference, not graded. It fails if it is over the tolerance at any other face, or if its values
-can't be traced to faces (such as the total flow through a boundary). The volume check and the 1D checks
+can't be traced to faces (such as the total flow through a boundary, or the flow column of a
+boundary line's table). The volume check and the 1D checks
 are the same as for L2.
 
 With an unconverged HEC-RAS run, or over the 5% limit, the verdict is `not graded` only if every L2

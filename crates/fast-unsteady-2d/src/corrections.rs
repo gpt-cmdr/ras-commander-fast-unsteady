@@ -2,7 +2,11 @@
 //!
 //! By default the engine reproduces HEC-RAS, defects included, so results can be checked
 //! against native output. Each known defect that HEC has not fixed has one correction, off by
-//! default; a run records the corrections it applied.
+//! default; a run records the corrections it applied, and a route without a correction refuses it.
+
+mod coverage;
+
+pub use coverage::{REFUSAL_KEYS, drying_cell_mass_refusal, refuse};
 
 /// The CLI flag that selects the corrected face Courant record (native defect ND-1).
 pub const CORRECT_FACE_COURANT_RECORD: &str = "--correct-face-courant-record";
@@ -13,6 +17,14 @@ pub const CORRECT_BC_WITHDRAWAL_VOLUME: &str = "--correct-bc-withdrawal-volume";
 /// The CLI flag that solves the SWE-ELM equations of an SI plan with the plan's gravity as the
 /// interface wrote it, 32.174 ft/s^2 (native defect ND-3).
 pub const CORRECT_SI_SWE_GRAVITY: &str = "--correct-si-swe-gravity";
+
+/// The CLI flag that keeps a draining diffusion-wave cell from giving more water than it holds
+/// (native defect ND-4).
+pub const CORRECT_DRYING_CELL_MASS: &str = "--correct-drying-cell-mass";
+
+/// The CLI flag that applies the 2D boundary-condition lines whose `Node Index` is the number of
+/// no 2D flow area (native defect ND-5).
+pub const CORRECT_BC_NODE_INDEX: &str = "--correct-bc-node-index";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Corrections {
@@ -26,6 +38,14 @@ pub struct Corrections {
     /// Native converts that value from metres to feet a second time and solves with
     /// 105.558 ft/s^2 (32.174 m/s^2).
     pub si_swe_gravity: bool,
+    /// ND-4: a diffusion-wave cell that drains gives no more water than it holds, and every step
+    /// books the water its faces carried. Native raises a cell drained below its bed back to the
+    /// bed and keeps the difference as new water.
+    pub drying_cell_mass: bool,
+    /// ND-5: apply the 2D boundary-condition lines whose `Node Index` is the number of no 2D flow
+    /// area. Native leaves them out. The bundle does this
+    /// (`Bundle::apply_every_boundary_line`), so a run lists it only when it has such a line.
+    pub bc_node_index: bool,
 }
 
 impl Corrections {
@@ -40,6 +60,12 @@ impl Corrections {
         }
         if self.si_swe_gravity {
             out.push("ND-3 SWE-ELM of an SI plan solved with the plan's gravity");
+        }
+        if self.drying_cell_mass {
+            out.push("ND-4 draining diffusion-wave cells give no more water than they hold");
+        }
+        if self.bc_node_index {
+            out.push(fast_unsteady_bundle::node_index::CORRECTION);
         }
         out
     }
@@ -108,6 +134,24 @@ mod tests {
             fix.applied(),
             ["ND-2 flow-hydrograph withdrawals booked as outflow"]
         );
+    }
+
+    #[test]
+    fn drying_cell_mass_correction_is_listed() {
+        let fix = Corrections {
+            drying_cell_mass: true,
+            ..Corrections::default()
+        };
+        assert_eq!(
+            fix.applied(),
+            ["ND-4 draining diffusion-wave cells give no more water than they hold"]
+        );
+    }
+
+    #[test]
+    fn the_bundle_names_the_same_node_index_flag() {
+        use fast_unsteady_bundle::node_index;
+        assert_eq!(CORRECT_BC_NODE_INDEX, node_index::CORRECT_BC_NODE_INDEX);
     }
 
     #[test]

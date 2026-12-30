@@ -113,6 +113,7 @@ fn parse() -> Result<Args, String> {
             "--lmax" => a.cfg.l_max = num(value()?)? as usize,
             "--halo" => a.cfg.halo = num(value()?)? as u8,
             "--cfl" => a.cfg.f_cfl = num(value()?)?,
+            "--accept-unstable-levels" => a.cfg.accept_unstable_levels = true,
             "--film" => film = Some(num(value()?)?),
             "--rings" => a.cfg.rings = num(value()?)? as u8,
             "--front" => a.cfg.front = num(value()?)?,
@@ -251,7 +252,11 @@ fn march<L: LtsLaunch>(
         return lts_real_run(on, loaded, rows, &a.spec, cfg);
     }
     let native = native_drive::read(&a.hdf, a.sidecar.as_deref(), loaded, a.spec.row0)?;
-    let also = a.also.as_ref().map(|p| loaded.rows(Some(p))).transpose()?;
+    let also = a
+        .also
+        .as_ref()
+        .map(|p| loaded.states(Some(p)))
+        .transpose()?;
     driven_run(on, loaded, rows, &native, also.as_ref(), &a.spec, cfg)
 }
 

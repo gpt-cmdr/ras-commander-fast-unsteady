@@ -582,10 +582,13 @@ impl PoolConnection {
                     return Err("breach station is off the structure crest".into());
                 };
                 let last = input.growth;
-                let half_top = last.final_width * 0.5 + last.side_slope * (top - last.final_invert);
+                let half_left =
+                    last.final_width * 0.5 + last.left_slope * (top - last.final_invert);
+                let half_right =
+                    last.final_width * 0.5 + last.right_slope * (top - last.final_invert);
                 if top <= last.final_invert
-                    || input.station - half_top < start
-                    || input.station + half_top > end
+                    || input.station - half_left < start
+                    || input.station + half_right > end
                 {
                     return Err("breach cut must lie within one level crest span".into());
                 }
@@ -1078,12 +1081,14 @@ impl PoolConnection {
                 sample.weighted_submergence = transfer.weighted_submergence;
                 (running[0], running[1], transfer.derivative)
             };
-            let side_slope = opening.top.map_or(opening.side_slope, |_| f32::NAN);
+            let [left_slope, right_slope] = opening
+                .top
+                .map_or([opening.left_slope, opening.right_slope], |_| [f32::NAN; 2]);
             sample.values[2..].copy_from_slice(&[
                 opening.width,
                 opening.bottom,
-                side_slope,
-                side_slope,
+                left_slope,
+                right_slope,
                 flow,
                 if area > 0.0 { flow / area } else { 0.0 },
                 area,

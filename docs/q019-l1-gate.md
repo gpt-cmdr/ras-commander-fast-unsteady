@@ -1,34 +1,16 @@
 # Q-019 Windows L1 gate: design note
 
 The gate decides whether the Windows build solves the broad-crested sluice cases (Q-019) at the
-bitwise comparator tier (L1) against the retained Windows natives. It is a dispatch-only job in
-`.github/workflows/ci.yml` (`q019-l1`) driven by `harness/q019-l1.ps1`. Nothing is claimed for a
-head until the job has run on that head; the Linux solves in the receipts carry no L1 credit
-(Q-079). The job runs the engine binary only. It never starts HEC-RAS, `Ras.exe` or any other HEC
-executable.
+bitwise comparator tier (L1) against the retained Windows natives. Run the gate locally on Windows with
+`harness/q019-l1.ps1`. Public CI has no model inputs. Only a successful comparison
+on the candidate commit gives L1 credit. The harness runs the engine binary only and never
+starts HEC-RAS. Missing inputs leave the gate unverified.
 
-## Runners
-
-The job runs in the private development repository only, on CLB's self-hosted Windows runners
-(`[self-hosted, Windows, X64, clb-ci-windows]`). Those runners carry exactly these labels. In the
-public repository the job is skipped.
-
-## Input probe: skipped, not passed
-
-A separate job, `q019-inputs`, runs first on the same runner labels. It checks only that the
-inputs are present: the manifest, the data root (it can be listed) or the pinned tarball, and the
-Intel libm at its pinned path. Each probe has 60 s, so an unreachable share counts as absent
-instead of hanging the job. When any of them is absent, the gate job `q019-l1` is **skipped**,
-not passed. The probe's summary then reads "inputs not available on this runner, see receipt",
-and the comparison's result lives in the receipt of the lane that ran it where the inputs are
-(the Windows lane). Empty dispatch inputs are a dispatch error and fail the probe. The probe
-never hashes anything: the gate job below checks every SHA-256 and fails closed on a mismatch.
-
-## Steps of the gate job, in order
+## Local qualification
 
 1. Checkout.
 2. **Intel libm check** (`harness/check_intel_libm.ps1`). The manifest's own SHA-256 is checked
-   against the dispatch input. The path is the one `harness/release-parity.ps1` uses
+   against the supplied checksum. The path is the one `harness/release-parity.ps1` uses
    (`C:\Program Files (x86)\HEC\HEC-RAS\7.0.2\x64\libmmd.dll`, or the manifest's
    `intel_libm.path`). The DLL's SHA-256 is printed to the log and compared with the manifest's
    `intel_libm.sha256`. A missing pin, a missing file or a different build stops the job with
@@ -44,8 +26,7 @@ never hashes anything: the gate job below checks every SHA-256 and fails closed 
 The data root is read in place from a network share of the native corpus, laid out as `<label>/bundle` and
 `<label>/native`. The script probes it first (the folder exists and can be listed) and stops with
 a clear error when it cannot be read. If the runners cannot read the share, the same four case
-folders are staged from a tarball that the manifest pins: `-Tarball` (dispatch input
-`q019_tarball`) names it, its SHA-256 is checked against `tarball.sha256`, it is unpacked under
+folders are staged from a tarball that the manifest pins: `-Tarball` names it, its SHA-256 is checked against `tarball.sha256`, it is unpacked under
 the work folder with `tar.exe`, and the staging step then re-checks every extracted file against
 its manifest SHA-256. Every file, from the share or the tarball, is hashed at the source, copied
 into the runner temp folder and hashed again before any solve; one mismatch stops the run.
@@ -89,12 +70,8 @@ the comparator's flow datasets and over the true flow datasets alone (cumulative
 excluded), and the volume-accounting gap as a percentage of the native inflow. The L2 bounds are
 0.01 ft, 1e-3 relative and 0.1% of inflow.
 
-## Dispatch
+## Local command
 
-One run per head, one head at a time:
+Run from the checkout with the input paths and the pinned manifest digest.
 
-```
-gh workflow run ci.yml --ref <branch> -f qualify=false -f q019_l1=true \
-  -f q019_data_root=<share path> -f q019_manifest=<path on the runner> \
-  -f q019_manifest_sha256=<sha256> [-f q019_tarball=<path on the runner>]
-```
+    ./harness/q019-l1.ps1 -DataRoot $data -Manifest $manifest -ManifestSha256 $digest -Exe target/release/fast-unsteady.exe -OutRoot $out -WorkRoot $work

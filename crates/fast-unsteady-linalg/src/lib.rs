@@ -30,6 +30,8 @@ pub mod spd_reuse;
 pub mod pardiso;
 
 #[cfg(feature = "faer")]
+mod faer_0fma;
+#[cfg(feature = "faer")]
 pub mod faer_backend;
 #[cfg(feature = "faer")]
 pub mod faer_spd;
@@ -55,9 +57,14 @@ const MKL_THREADING_GNU: i32 = 3;
 /// Above one thread the GNU OpenMP layer (`libmkl_gnu_thread`, `libgomp`) is selected, on
 /// Linux only; other platforms keep the sequential layer, as the staged runtime has no other.
 /// Every oneMKL call stays on one thread unless its caller raises the thread-local count.
+///
+/// The count is at most the CPUs this process may use. OpenMP threads that share a CPU spin
+/// against each other at every barrier: the diffusion-wave run of BaldEagle p19 took 40 s on
+/// 4 CPUs with 4 threads and 1,792 s with 8.
 pub fn request_mkl_threads(threads: usize) {
     if cfg!(target_os = "linux") {
-        MKL_THREADS_REQUESTED.store(threads.max(1), Relaxed);
+        let cpus = std::thread::available_parallelism().map_or(threads, usize::from);
+        MKL_THREADS_REQUESTED.store(threads.min(cpus).max(1), Relaxed);
     }
 }
 

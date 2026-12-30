@@ -64,7 +64,7 @@ fn numbers(name: &str, dtype: H5Type, values: usize, bytes: Vec<u8>) -> Attr {
     Attr::numbers(name, dtype, values, bytes)
 }
 
-fn f32_attr(name: &str, values: &[f32]) -> Attr {
+pub fn f32_attr(name: &str, values: &[f32]) -> Attr {
     let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     numbers(name, F32, values.len(), bytes)
 }
@@ -521,6 +521,105 @@ pub fn plan_on(long: usize, wide: usize, flow: &[f32]) -> File {
         line("Out", &faces.across[long]),
     ));
     file
+}
+
+/// The opt-in of a plan with an [`internal_line`].
+pub const INTERNAL_LINE_KEY: &str = "bc.2d_internal_line";
+
+/// Adds an internal boundary line `Mid` over the first two cells, with a steady flow of 5 cfs.
+pub fn internal_line(file: &mut File) {
+    let float = |v: f32| v.to_le_bytes().to_vec();
+    let int = |v: i32| v.to_le_bytes().to_vec();
+    let attributes = "Geometry/Boundary Condition Lines/Attributes";
+    file.datasets.retain(|d| d.name != attributes);
+    let rows = [("In", "External"), ("Out", "External"), ("Mid", "Internal")];
+    file.datasets.push(records(
+        attributes,
+        &["Name", "SA-2D", "Type"],
+        &[("Length", F32)],
+        &rows.map(|(name, kind)| vec![padded(name), padded(AREA), padded(kind), float(200.0)]),
+    ));
+    file.datasets.push(records(
+        "Geometry/Boundary Condition Lines/Internal Cells",
+        &[],
+        &[
+            ("BC Line ID", I32),
+            ("Cell Index", I32),
+            ("Station Start", F32),
+            ("Station End", F32),
+        ],
+        &[0, 1].map(|k| {
+            let station = 100.0 * k as f32;
+            vec![int(2), int(k), float(station), float(station + 100.0)]
+        }),
+    ));
+    file.datasets.push(f32_dataset(
+        &format!("{FLOWS}/2D: Mesh BCLine: Mid"),
+        &[2, 2],
+        &[0.0, 5.0, days(ROWS - 1), 5.0],
+        vec![
+            attr_str("2D Flow Area", AREA),
+            attr_str("BC Line", "Mid"),
+            attr_str("Check TW Stage", "False"),
+            attr_str("Data Type", "INST-VAL"),
+            attr_str("Interval", "Days"),
+            attr_str("Start Date", "31Dec2019 2400"),
+            attr_str("End Date", "01Jan2020 0200"),
+        ],
+    ));
+}
+
+const SERIES: &str = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series";
+/// The group of the plan's gridded rain, and of the volume account of the mesh.
+pub const RAIN: &str = "Event Conditions/Meteorology/Precipitation";
+pub const ACCOUNT: &str = "Results/Unsteady/Summary/Volume Accounting/Volume Accounting 2D/Mesh";
+
+fn rows_of(file: &File, name: &str) -> u64 {
+    let path = format!("Geometry/2D Flow Areas/{AREA}/{name}");
+    let table = file.datasets.iter().find(|d| d.name == path).unwrap();
+    table.shape.as_ref().unwrap()[0]
+}
+
+/// Adds saved rows at the given minutes, as a finished run has them: water at rest 2 ft above the
+/// upper end of the channel.
+pub fn saved_rows(file: &mut File, minutes: &[f64]) {
+    let count = minutes.len() as u64;
+    let (cells, faces) = (
+        rows_of(file, "Cells Minimum Elevation"),
+        rows_of(file, "Faces Minimum Elevation"),
+    );
+    let days: Vec<f64> = minutes.iter().map(|m| m / 1440.0).collect();
+    let at = |name: &str| format!("{SERIES}/2D Flow Areas/{AREA}/{name}");
+    file.datasets.extend([
+        f64_dataset(&format!("{SERIES}/Time"), &[count], &days, Vec::new()),
+        f32_dataset(
+            &at("Water Surface"),
+            &[count, cells],
+            &vec![102.0; (count * cells) as usize],
+            Vec::new(),
+        ),
+        f32_dataset(
+            &at("Face Velocity"),
+            &[count, faces],
+            &vec![0.0; (count * faces) as usize],
+            Vec::new(),
+        ),
+    ]);
+}
+
+/// Adds a cumulative depth (`Cell Cumulative ... Depth`), one value in inches for each saved row.
+pub fn saved_depth(file: &mut File, name: &str, inches: &[f32]) {
+    let cells = rows_of(file, "Cells Minimum Elevation");
+    let values: Vec<f32> = inches
+        .iter()
+        .flat_map(|v| vec![*v; cells as usize])
+        .collect();
+    file.datasets.push(f32_dataset(
+        &format!("{SERIES}/2D Flow Areas/{AREA}/{name}"),
+        &[inches.len() as u64, cells],
+        &values,
+        vec![attr_str("Units", "in")],
+    ));
 }
 
 /// Replaces an attribute of a group, or adds it.

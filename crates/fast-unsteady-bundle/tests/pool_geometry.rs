@@ -292,3 +292,108 @@ fn a_group_record_changes_with_every_value_and_attribute_it_holds() {
     let base = record(&plan(&[1.0, 2.0], &[3.0, 4.0]), "h.hdf", &events);
     assert_eq!(base, record(&flow, "i.hdf", &events));
 }
+
+#[test]
+fn topology_excludes_only_storm_inputs_and_keeps_exact_geometry_separate() {
+    let scratch = Scratch::new("topology");
+    let pool = Pool::sharing_geometry();
+    let _entered = pool.enter();
+    let open = |name: &str, file: &File| {
+        Bundle::open_shared(&write_bundle(&scratch.0.join(name), file), None).unwrap()
+    };
+    let path = "Geometry/2D Flow Areas/Basin/Faces Area Elevation Values";
+    let mut file = plan(&CELLS, &FLOW);
+    file.datasets.push(f32_dataset(
+        path,
+        &[2, 4],
+        &[0., 0., 0., 0.02, 5., 8., 4., 0.05],
+        vec![],
+    ));
+    let first = open("first", &file);
+    let mut storm = file.clone();
+    storm.datasets.last_mut().unwrap().data[28..32].copy_from_slice(&0.08_f32.to_le_bytes());
+    let rough = open("rough", &storm);
+    for group in [
+        "Geometry/Infiltration",
+        "Geometry/Land Cover (Manning's n)",
+        "Geometry/2D Flow Areas/Basin/Infiltration",
+        "Geometry/2D Flow Areas/Basin/Percent Impervious",
+    ] {
+        storm.datasets.push(f32_dataset(
+            &format!("{group}/Values"),
+            &[1],
+            &[89.],
+            vec![],
+        ));
+    }
+    let wet = open("wet", &storm);
+    let copy = open("copy", &storm);
+    let mesh = |b: &Bundle| {
+        b.shared_topology::<_, String>("value", || Ok(b.instance()))
+            .unwrap()
+    };
+    let exact = |b: &Bundle| {
+        b.shared_geometry::<_, String>("value", || Ok(b.instance()))
+            .unwrap()
+    };
+    for b in [&rough, &wet, &copy] {
+        assert!(b.shares_topology_with(&first));
+        assert!(Arc::ptr_eq(&mesh(b), &mesh(&first)));
+        assert!(!b.shares_geometry_with(&first));
+        assert!(!Arc::ptr_eq(&exact(b), &exact(&first)));
+        assert_ne!(b.geometry_id(), first.geometry_id());
+        assert_eq!(b.h5.topology_difference(&first.h5, "/Geometry"), Ok(None));
+        assert!(
+            b.h5.mesh_difference(&first.h5, "Geometry")
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_ne!(rough.geometry_id(), wet.geometry_id());
+    assert_eq!(wet.geometry_id(), copy.geometry_id());
+    assert!(Arc::ptr_eq(&exact(&wet), &exact(&copy)));
+    assert_eq!(pool.stats().geometries, 3);
+    assert_eq!(pool.stats().topologies, 1);
+
+    for offset in [0, 4, 8, 16, 20, 24] {
+        let mut changed = file.clone();
+        changed.datasets.last_mut().unwrap().data[offset + 3] ^= 0x80; // includes +0 vs -0
+        let other = open(&format!("cell-{offset}"), &changed);
+        assert!(!first.shares_topology_with(&other));
+        assert!(
+            first
+                .h5
+                .topology_difference(&other.h5, "Geometry")
+                .unwrap()
+                .is_some()
+        );
+    }
+    for (name, path) in [
+        ("near", "Geometry/2D Flow Areas/Basin/Other/Infiltration"),
+        ("root", "Geometry/Percent Impervious"),
+        ("wrong", "Geometry/Other/Faces Area Elevation Values"),
+    ] {
+        let mut changed = file.clone();
+        changed
+            .datasets
+            .push(f32_dataset(path, &[1], &[0.], vec![]));
+        assert!(!first.shares_topology_with(&open(name, &changed)));
+    }
+    let mut changed = file.clone();
+    // Change the dimensions and their maxima together.
+    let dataset = changed.datasets.last_mut().unwrap();
+    dataset.shape = Some(vec![1, 8]);
+    dataset.max_shape = Some(vec![1, 8]);
+    assert!(!first.shares_topology_with(&open("shape", &changed)));
+    let mut changed = file.clone();
+    changed.datasets.last_mut().unwrap().dtype = fast_unsteady_h5::build::I32;
+    assert!(!first.shares_topology_with(&open("integer", &changed)));
+    let mut changed = file;
+    changed
+        .datasets
+        .last_mut()
+        .unwrap()
+        .attrs
+        .push(attr_i32("Scale", 2));
+    assert!(!first.shares_topology_with(&open("attribute", &changed)));
+}

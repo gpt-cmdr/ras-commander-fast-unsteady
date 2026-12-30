@@ -124,9 +124,6 @@ pub struct NativeStepController {
     /// whose step is the ladder period `D`.
     top_level: i32,
     low_courant_steps: u32,
-    /// Whether a step in which nothing moves restarts the count to double
-    /// ([`Self::restart_count_on_still_steps`]).
-    still_steps_restart_count: bool,
     /// The assumption switches; the ladder reads two of them.
     rules: AssumedRules,
 }
@@ -215,17 +212,8 @@ impl NativeStepController {
             start_level,
             top_level,
             low_courant_steps: 0,
-            still_steps_restart_count: false,
             rules,
         })
-    }
-
-    /// Set whether a step with a Courant number of 0 restarts the count of low steps instead of
-    /// adding to it: the HEC-RAS 6.6 rule. eBFE MIDG02 starts dry, with a count to double of 5 and
-    /// steps of 37.5 s. HEC-RAS 6.6 takes four steps in which nothing moves, and doubles after the
-    /// tenth step (375 s), not after the sixth (225 s).
-    pub(crate) fn restart_count_on_still_steps(&mut self, on: bool) {
-        self.still_steps_restart_count = on;
     }
 
     /// The ladder's state between steps: level and count of low-Courant steps (a slab
@@ -308,6 +296,18 @@ impl NativeStepController {
         }
     }
 
+    /// The longest step of the initial-conditions ramp, seconds: the starting step in hours times
+    /// 3600, whether or not the run's own steps are formed so ([`Self::next_seconds`]).
+    ///
+    /// A 20 s step cut from a 300 s window is 19.999999999999996 s that way, so a ramp counts one
+    /// step more than at a fixed 20 s step (`model::area_warmup_steps`). Derived BaldEagle p03
+    /// with stock p06's Courant controls (HEC-RAS 7.0.2, one core): after ramps of 0.5, 2, 6 and
+    /// 20 h it holds the inflow of exactly one more 20 s step than the same plan on a fixed step,
+    /// and with a 30 s step, which is exact both ways, it holds the same water.
+    pub fn ramp_step_seconds(&self) -> f64 {
+        self.next_hours() * 3600.0
+    }
+
     /// The next step in hours, as native accumulates its clock.
     pub fn next_hours(&self) -> f64 {
         (self.sync_seconds / 3600.0) / self.divisor()
@@ -355,13 +355,16 @@ impl NativeStepController {
     }
 
     /// Apply the limits to the following interval. The observed step remains accepted.
+    ///
+    /// A step in which nothing moves (Courant number 0) is not a low step: it restarts the count
+    /// to double. HEC-RAS 6.6 and 7.0.2 both hold their starting step while a dry mesh is still
+    /// (docs/2d-rain-adaptive.md, "Still steps").
     pub fn accept(&mut self, elapsed_ticks: i64, courant: f64) {
         let low = if self.rules.ladder_edges {
-            // Equal to the minimum is low (a binary32 test); a step in which nothing moves is
-            // not low and restarts the count.
+            // Equal to the minimum is low (a binary32 test).
             courant > 0.0 && courant <= f64::from(self.settings.minimum as f32)
         } else {
-            courant < self.settings.minimum && (courant > 0.0 || !self.still_steps_restart_count)
+            courant > 0.0 && courant < self.settings.minimum
         };
         if low {
             self.low_courant_steps = self.low_courant_steps.saturating_add(1);
@@ -470,31 +473,81 @@ mod tests {
         }
     }
 
-    /// The first Courant numbers of the HEC-RAS 6.6 result of eBFE MIDG02 (1 min base step, 15 min
-    /// mapping, two doublings) and the steps it took.
+    /// The ramp steps of derived BaldEagle p03 under stock p06's Courant controls: a 20 s step cut
+    /// from a 300 s window takes one step more than a fixed 20 s step, a 30 s step does not.
     #[test]
-    fn a_still_step_restarts_the_count_to_double_under_hecras66() {
-        let courant = [
-            0.0, 0.0, 0.0, 0.0, 0.0003674, 0.0656216, 0.0182536, 0.0999086, 0.0325600, 0.1155584,
-            0.0909143,
-        ];
-        let steps = |hecras66: bool| {
-            let mut clock = NativeStepController::new(controls(2, 2), 60, 900).unwrap();
-            clock.restart_count_on_still_steps(hecras66);
-            let mut ticks = 0;
-            courant.map(|value| {
+    fn a_ramp_step_is_formed_in_hours() {
+        use crate::model::area_warmup_steps;
+        let ramp = |base| {
+            let clock = NativeStepController::new(controls(1, 2), base, 600).unwrap();
+            assert_eq!(clock.next_seconds(), base as f64);
+            clock.ramp_step_seconds()
+        };
+        let (short, exact) = (ramp(20), ramp(30));
+        assert_eq!(short, 19.999_999_999_999_996);
+        assert_eq!(exact, 30.0);
+        for (seconds, steps) in [(1800, 89), (7200, 359), (21_600, 1079), (72_000, 3599)] {
+            assert_eq!(area_warmup_steps(seconds, 20.0), steps);
+            assert_eq!(area_warmup_steps(seconds, short), steps + 1);
+        }
+        assert_eq!(area_warmup_steps(72_000, exact), 2399);
+    }
+
+    /// The steps the ladder takes over the Courant numbers of a HEC-RAS result.
+    fn ladder(mut clock: NativeStepController, courant: &[f64]) -> Vec<f64> {
+        let mut ticks = 0;
+        courant
+            .iter()
+            .map(|&value| {
                 let step = clock.next_seconds();
                 ticks += clock.next_ticks();
                 clock.accept(ticks, value);
                 step
             })
+            .collect()
+    }
+
+    /// The first Courant numbers of the HEC-RAS 6.6 result of eBFE MIDG02 (1 min base step, 15 min
+    /// mapping, two doublings) and the steps it took.
+    #[test]
+    fn a_still_step_restarts_the_count_to_double_in_hecras66() {
+        let courant = [
+            0.0, 0.0, 0.0, 0.0, 0.0003674, 0.0656216, 0.0182536, 0.0999086, 0.0325600, 0.1155584,
+            0.0909143,
+        ];
+        let clock = NativeStepController::new(controls(2, 2), 60, 900).unwrap();
+        let steps = ladder(clock, &courant);
+        assert_eq!(steps[..10], [37.5; 10]);
+        assert_eq!(steps[10], 75.0);
+    }
+
+    /// HEC-RAS 7.0.2, derived Chippewa_2D p02 on diffusion wave with a dry mesh and no inflow for
+    /// the first 10 minutes (20 s base step, 10 min mapping, four doublings): 32 still steps, then
+    /// the Courant numbers of the filling mesh.
+    #[test]
+    fn a_dry_mesh_holds_the_starting_step_in_hecras702() {
+        let mut courant = vec![0.0; 32];
+        courant.extend([
+            0.0485159, 0.0607921, 0.0698382, 0.0760029, 0.0806024, 0.0846267, 0.1835553, 0.1958357,
+            0.2066585, 0.2165342, 0.2253046, 0.4792012,
+        ]);
+        let settings = NativeCourantControls {
+            minimum: 1.5,
+            maximum: 4.0,
+            count_to_double: 5,
+            max_doublings: 4,
+            max_halvings: 2,
         };
-        let native = steps(true);
-        assert_eq!(native[..10], [37.5; 10]);
-        assert_eq!(native[10], 75.0);
-        // The HEC-RAS 7.0 rule set is unchanged: still steps count as low.
-        let before = steps(false);
-        assert_eq!((before[5], before[6]), (37.5, 75.0));
+        // The sixth moving step ends on the doubled grid; the fifth, at 693.75 s, does not.
+        let native = [vec![18.75; 38], vec![37.5; 5], vec![75.0]].concat();
+        for ladder_edges in [false, true] {
+            let rules = AssumedRules {
+                ladder_edges,
+                ..AssumedRules::default()
+            };
+            let clock = NativeStepController::with_rules(settings, 20, 600, rules).unwrap();
+            assert_eq!(ladder(clock, &courant), native);
+        }
     }
 
     /// Chippewa_2D p02 Courant controls: 2 min mapping, four doublings, two halvings, count to
@@ -626,13 +679,13 @@ mod tests {
             with.accept(8, 0.5);
         }
         assert_eq!((without.next_ticks(), with.next_ticks()), (4, 8));
-        // A step in which nothing moves is low only without them.
+        // A step in which nothing moves is not low, with or without them.
         let (mut without, mut with) = pair();
         for _ in 0..5 {
             without.accept(8, 0.0);
             with.accept(8, 0.0);
         }
-        assert_eq!((without.next_ticks(), with.next_ticks()), (8, 4));
+        assert_eq!((without.next_ticks(), with.next_ticks()), (4, 4));
         // The window closes early by up to a quarter step, only under them.
         let (without, with) = pair();
         let step = with.next_hours();

@@ -15,7 +15,7 @@ use std::{
     io::{BufWriter, Seek, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -30,6 +30,7 @@ use std::{
 pub const STREAM_MIN_WIDTH: usize = 50_000;
 
 /// One finished output row of a base series.
+#[derive(Debug)]
 pub struct Row {
     path: String,
     number: usize,
@@ -57,7 +58,13 @@ impl Row {
     }
 }
 
-type Sender = mpsc::SyncSender<Vec<Row>>;
+/// The solve's end of a stage: its row queue, and what stopped the staging thread if an error did.
+#[derive(Debug, Clone)]
+struct Sender {
+    rows: mpsc::SyncSender<Vec<Row>>,
+    stopped: Arc<OnceLock<String>>,
+}
+
 thread_local! {
     static ACTIVE:std::cell::RefCell<Option<Sender>>=const{std::cell::RefCell::new(None)};
     static FACTOR:std::cell::Cell<Option<RowFactor>>=const{std::cell::Cell::new(None)};
@@ -149,16 +156,21 @@ impl Sink {
     }
 
     /// Hand complete, immutable rows to the staging thread, in row order per series. Blocks
-    /// while the staging thread is a batch behind, which bounds the rows held in memory. A
-    /// staging thread that stopped on an I/O error returns that error from [`Stage::finish`].
-    pub fn send(&self, mut rows: Vec<Row>) {
+    /// while the staging thread is a batch behind, which bounds the rows held in memory. The error
+    /// is what stopped the staging thread, a full disk for one: the solve cannot publish a result
+    /// any more and should end.
+    pub fn send(&self, mut rows: Vec<Row>) -> std::result::Result<(), String> {
         if rows.is_empty() {
-            return;
+            return Ok(());
         }
         for row in &mut rows {
             row.generation = self.generation;
         }
-        let _ = self.tx.send(rows);
+        let sent = self.tx.rows.send(rows);
+        sent.map_err(|_| match self.tx.stopped.get() {
+            Some(error) => format!("the HDF staging file cannot be written: {error}"),
+            None => "the HDF stage has ended".to_owned(),
+        })
     }
 }
 
@@ -261,7 +273,7 @@ impl Prefix {
     fn fill(
         mut self,
         template: Arc<File>,
-        rx: mpsc::Receiver<Vec<Row>>,
+        rx: &mpsc::Receiver<Vec<Row>>,
         lanes: usize,
         pool: Option<Arc<crate::CodecPool>>,
         already_cloned: Option<&'static str>,
@@ -531,10 +543,22 @@ impl Stage {
             }
         };
         let (tx, rx) = mpsc::sync_channel(1);
+        let stopped = Arc::new(OnceLock::new());
+        let tx = Sender {
+            rows: tx,
+            stopped: stopped.clone(),
+        };
         let (lanes, pool) = (crate::writer_count(), crate::staging_pool());
         let worker = std::thread::Builder::new()
             .name("hdf-stage".into())
-            .spawn(move || prefix.fill(template, rx, lanes, pool, already_cloned))?;
+            .spawn(move || {
+                let filled = prefix.fill(template, &rx, lanes, pool, already_cloned);
+                if let Err(error) = &filled {
+                    // Before `rx` goes, which is what a sink notices.
+                    let _ = stopped.set(error.to_string());
+                }
+                filled
+            })?;
         Ok(Self {
             sender: Some(tx),
             worker: Some(worker),
@@ -580,7 +604,7 @@ impl Stage {
     fn end_rows(&mut self) {
         if let Some(tx) = self.sender.take() {
             // Fails only when the staging thread already stopped on an error.
-            let _ = tx.send(Vec::new());
+            let _ = tx.rows.send(Vec::new());
         }
     }
 }
@@ -591,5 +615,32 @@ impl Drop for Stage {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_sent_after_the_stage_stopped_reports_what_stopped_it() {
+        let (rows, received) = mpsc::sync_channel(1);
+        let stopped = Arc::new(OnceLock::new());
+        let sink = Sink {
+            tx: Sender {
+                rows,
+                stopped: stopped.clone(),
+            },
+            generation: 1,
+            factor: None,
+        };
+        let row = || vec![Row::new("a".into(), 0, &[0.0; STREAM_MIN_WIDTH]).unwrap()];
+        sink.send(row()).unwrap();
+        stopped.set("no space left on device".into()).unwrap();
+        drop(received);
+        let error = sink.send(row()).unwrap_err();
+        assert!(error.ends_with("no space left on device"), "{error}");
+        // Nothing to write is no error.
+        sink.send(Vec::new()).unwrap();
     }
 }

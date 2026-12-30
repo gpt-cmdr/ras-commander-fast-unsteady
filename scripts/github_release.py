@@ -98,7 +98,7 @@ def release_notes(changelog: str, version: str) -> str:
         if start is not None:
             return "".join(lines[start:i]).rstrip() + "\n"
         title = line[3:].strip()
-        if title == version or title.startswith(version + " "):
+        if title.partition(" ")[0] in (version, f"[{version}]"):
             start = i
     if start is None:
         raise SystemExit(f"CHANGELOG.md has no '## {version}' section. No release was created.")

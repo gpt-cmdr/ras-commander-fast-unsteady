@@ -191,14 +191,47 @@ as HEC-RAS differs from itself:
   from `Stage per Face` of a boundary line (0.0134 m).
 - **SWE-ELM on Chippewa_2D.** 3 cells, up to 0.040 m, as in HEC-RAS's own pair of runs.
 - **SWE-ELM on Weise.** Every water surface is within 0.0006 m. The flow per boundary face is not
-  within 0.1%: the flow across the downstream line swings between its faces, and the total stays
-  equal. At the smallest inflow a difference of rounding size at the first output time grows
-  about a million times over the run. At an inflow
+  within 0.1%. The downstream current shifts between faces and the line total can differ too
+  ([updated comparison](#weise-boundary-flow)). At the smallest inflow a rounding difference
+  at the first output time grows about a million times over the run. At an inflow
   of 0.15 m^3/s the Linux and Windows solvers of HEC-RAS differ from each other by 3.3% of the
   largest face flow. Of the US Customary views of these plans, the one with an inflow of
   0.15 m^3/s and the plan's gravity is L2. The three others (the smaller inflow, and both inflows
   with native's gravity) miss the flow bound by 0.5% to 20%, so this difference belongs to the
   SWE-ELM engine on this flume and not to the unit conversion.
+
+### Weise boundary flow
+
+For the 0.15 m³/s SWE-ELM variant of p01, the engine now multiplies the stored 0.03 h duration
+by the 0.5 ramp fraction in double precision, then rounds each boundary weight once. The first
+upstream row agrees with the SI reference. The maximum upstream difference over the hour is
+1.86e-9 m³/s. The downstream difference is already 2.05e-5 m³/s at time zero and peaks at
+4.70e-4 m³/s on row 87, face index 1. Before the ramp change the same Windows run with
+faer missed the downstream flow by 2.93%. The new 4.09% miss is larger. Both runs fail L2.
+
+The one-core HEC-RAS SI run compared with its own one-core US Customary view gives the same
+4.09% peak at the same face and time after converting the outputs back to SI. That view keeps
+the effective [ND-3 gravity](#swe-elm-gravity-nd-3) and stores the converted inputs in binary32.
+Changing just the native SI core count from one to two or four gives face differences
+of 3.30% or 3.22% of the one-core peak. Both comparisons fail the flow limit. All 2,702
+cells remain within 0.003 m. The two-core and four-core maxima are 0.000170 and 0.000153 m,
+the 99.99th percentiles are 0.000152 and 0.000144 m, and the volume gaps are 2.93e-12%
+and 4.89e-13%. The native probes took 21, 11 and 7 seconds on one, two and four cores.
+The SI grade still uses the original one-core reference and the 0.1% flow limit.
+
+The following runs use `harness/compare.py`, HEC-RAS 7.0.2 on one core and the Windows engine
+on one thread with Intel libm. Current direct solvers used `--follow-ras-exactly`. The default
+Jacobi-PCG run allowed step halving. All runs reported zero unconverged steps and zero retries. Times are seconds on shared hardware. The SI limit is 0.003 m
+and the US limit is 0.01 ft.
+
+| Input | Solver | Strict L2 | Max WSE | Cells over / total | Within | p99.99 WSE | Max relative flow | Volume gap (%) | Engine / native s |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| SI, before ramp change | faer | Fail | 0.000100 m | 0 / 2,702 | 100% | 0.0000807 m | 2.93e-2 | 1.25e-6 | 34.9 / 20 |
+| SI | Jacobi-PCG | Fail | 0.000420 m | 0 / 2,702 | 100% | 0.000380 m | 4.09e-2 | 1.25e-6 | 84.2 / 20 |
+| SI | faer | Fail | 0.000420 m | 0 / 2,702 | 100% | 0.000380 m | 4.09e-2 | 1.25e-6 | 26.6 / 20 |
+| SI | oneMKL | Fail | 0.000420 m | 0 / 2,702 | 100% | 0.000380 m | 4.09e-2 | 1.25e-6 | 59.6 / 20 |
+| US view | faer | Pass | 0.0000498 ft | 0 / 2,702 | 100% | 0.0000452 ft | 8.21e-4 | 1.61e-12 | 125.1 / 21 |
+| US view | oneMKL | Fail | 0.000110 ft | 0 / 2,702 | 100% | 0.000102 ft | 2.41e-3 | 1.01e-12 | 82.4 / 21 |
 
 ### Why the tier is unqualified
 

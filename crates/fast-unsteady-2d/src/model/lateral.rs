@@ -141,7 +141,7 @@ impl LateralCoupledModel {
             weir_areas.push(index);
             lateral_maps.push(LateralOutputMap::new(weir, exchange_map.edges())?);
         }
-        let dss = DssIntervals::read(bundle, mesh.base_step_seconds)?;
+        let dss = DssIntervals::read(bundle, mesh.base_step_seconds())?;
         Ok(Self {
             river,
             mesh,
@@ -432,7 +432,7 @@ impl LateralCoupledModel {
                 }
                 let elapsed = clock
                     .main_step
-                    .map_or(0, |step| step as i64 * model.base_step_seconds);
+                    .map_or(0, |step| step as i64 * model.base_step_seconds());
                 let seconds = f64::from(clock.seconds);
                 let base = elapsed % model.output_seconds == 0;
                 let hydrograph = elapsed % self.hydrograph_seconds == 0;
@@ -711,7 +711,7 @@ impl LateralCoupledModel {
             outputs.push(area.output);
         }
         let mesh = Output {
-            step_seconds: vec![model.base_step_seconds as f32; times.len()],
+            step_seconds: vec![model.base_step_seconds() as f32; times.len()],
             times,
             computation_times,
             storage_connection: Vec::new(),

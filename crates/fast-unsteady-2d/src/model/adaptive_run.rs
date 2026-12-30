@@ -17,10 +17,11 @@
 
 use super::regions::{FixedRow, RegionRun, add_region_blocks, fixed_rows};
 use super::slab::{Checkpoints, March, Snapshot};
-use super::{AreaOutput, AreaRun, BaseSeries, Model, RegionOutput, worker_pool};
+use super::{AreaOutput, AreaRun, BaseSeries, BeforeStep, Model, RegionOutput, worker_pool};
 use crate::adaptive::NativeStepController;
 use crate::bench_window::Progress;
 use crate::dw::StepControls;
+use crate::pieces::{Pieces, Span};
 use crate::reference_output::{self, Resample};
 use crate::route::UNQUALIFIED_SHORT_STEP;
 use fast_unsteady_bundle::ruleset::RuleSet;
@@ -31,7 +32,7 @@ use fast_unsteady_results::twod::{AreaComputation, MeshLinkSample};
 /// Courant number of one accepted step: value, 1-based area pointer (0: none), face (-1: none).
 pub type StepCourant = (f32, i32, i32);
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct CourantOutput {
     /// Base-output instants (on the step grid) with their computation rows and steps.
     pub base_times: Vec<Instant>,
@@ -73,22 +74,10 @@ pub struct CourantOutput {
 
 impl Model {
     /// Why the Courant loop refuses this model's connections, if it does. `route::two_d_route`
-    /// asks the same question, so `capabilities` and `solve` agree. Same-mesh connections are
-    /// stepped by the diffusion-wave loop; the VRAM-resident driver keeps refusing them
-    /// (`courant_connection_refusal_without_same_mesh`).
+    /// asks the same question, so `capabilities` and `solve` agree. The diffusion-wave loop and its
+    /// VRAM-resident form step same-mesh connections.
     pub(crate) fn courant_connection_refusal(&self) -> Result<(), String> {
-        courant_connections_refused(self.mesh_links.len(), self.pool_connection.is_some(), 0)
-    }
-
-    /// [`Self::courant_connection_refusal`] for the Courant driver that does not step same-mesh
-    /// connections (the VRAM-resident driver).
-    #[cfg(feature = "gpu-amg")]
-    pub(crate) fn courant_connection_refusal_without_same_mesh(&self) -> Result<(), String> {
-        courant_connections_refused(
-            self.mesh_links.len(),
-            self.pool_connection.is_some(),
-            self.same_mesh_links.len(),
-        )
+        courant_connections_refused(self.mesh_links.len(), self.pool_connection.is_some())
     }
 
     /// Run a 2D-only plan with native Courant stepping. Under
@@ -135,19 +124,17 @@ impl Model {
         let courant_scale = courant_scale(self.ruleset);
         let mut clock = NativeStepController::with_ladder(
             settings,
-            self.base_step_seconds,
+            self.base_step_seconds(),
             self.output_seconds,
             self.rules,
             accept_native,
         )?;
-        clock.restart_count_on_still_steps(self.ruleset == RuleSet::Hecras66);
         // A restart starts the ladder at its starting step, as HEC-RAS 7.0.2 does: started from
         // a file that records a following step of 20.45 s (225/11 s), the Chippewa_2D rain plan
         // takes 10.227 s (225/22 s) steps, not 20.45 s ones. The saved step is not read.
         let span = self.end - self.start;
-        let end_ticks = clock
-            .ticks(span)
-            .ok_or("the simulation window is off the Courant step grid")?;
+        let base_clock = BaseClock::of(&clock, self.start, self.end, self.output_seconds)?;
+        let end_ticks = base_clock.end_ticks;
         // Restart writes, at ticks on the largest step (`Model::plan_restart_write`).
         let restart_ticks = self
             .restart_targets
@@ -156,26 +143,8 @@ impl Model {
             .collect::<Option<Vec<_>>>()
             .ok_or("a restart write time is off the Courant step grid")?;
         let mut day_clock = crate::restart_output::DayClock::new(self.start);
-        if hydrograph_seconds <= 0 || span % hydrograph_seconds != 0 {
-            return Err("the hydrograph interval must divide the simulation window".into());
-        }
-        if profile_interval <= 0 || span % profile_interval != 0 {
-            return Err(
-                "the instantaneous profile interval must divide the simulation window".into(),
-            );
-        }
-        let times = axis(self.start, self.end, self.output_seconds)?;
-        let base_ticks = times
-            .iter()
-            .map(|&t| clock.ticks(t - self.start))
-            .collect::<Option<Vec<_>>>()
-            .ok_or("base output instants are off the Courant step grid")?;
-        let instants: Vec<i64> = (0..=span / hydrograph_seconds)
-            .map(|k| k * hydrograph_seconds)
-            .collect();
-        let profile_instants: Vec<i64> = (0..=span / profile_interval)
-            .map(|k| k * profile_interval)
-            .collect();
+        let instants = output_instants(span, hydrograph_seconds, profile_interval)?;
+        let times = &base_clock.times;
         // The row schedules of the switch.
         let mut hydrograph_rows = AdaptiveSchedule::new(hydrograph_seconds);
         let mut profile_rows = AdaptiveSchedule::new(profile_interval);
@@ -185,7 +154,9 @@ impl Model {
         for i in 0..self.geometry.areas.len() {
             // Rule (assumption): the warmup step is capped at the starting step; the first
             // computation row keeps the warmup step.
-            let warm_step = self.areas[i].warm_step_seconds.min(clock.next_seconds());
+            let warm_step = self.areas[i]
+                .warm_step_seconds
+                .min(clock.ramp_step_seconds());
             runs.push(self.start_area_with_warm_step(
                 i,
                 times.len(),
@@ -210,8 +181,8 @@ impl Model {
             computation_seconds: vec![0.0],
             computation_days: vec![self.start_day()],
             courant: vec![(0.0, 0, -1)],
-            hydrograph_times: Vec::with_capacity(instants.len()),
-            hydrograph_rows: Vec::with_capacity(instants.len()),
+            hydrograph_times: Vec::with_capacity(instants.hydrograph.len()),
+            hydrograph_rows: Vec::with_capacity(instants.hydrograph.len()),
             adaptive_rows: Vec::new(),
             adaptive_seconds: Vec::new(),
             adaptive_days: Vec::new(),
@@ -283,13 +254,16 @@ impl Model {
             if accept_native {
                 return Err("slab runs do not take the native-row switch".into());
             }
+            if base_clock.has_tail() {
+                return Err("slab runs need a window of whole base output intervals".into());
+            }
             let initial = Snapshot::capture(&runs, &clock, 0, 0.0)?;
             let mut march = March {
                 model: self,
                 runs: &mut runs,
                 clock: &mut clock,
                 courant_scale,
-                base_ticks: &base_ticks,
+                base_ticks: &base_clock.ticks,
                 end_ticks,
                 span,
             };
@@ -315,7 +289,7 @@ impl Model {
         }
 
         let mut progress = Progress::start(span)?;
-        for (&output_time, &target) in times.iter().zip(&base_ticks) {
+        for (output_time, target) in base_clock.targets() {
             while ticks < target {
                 if let Some(at) = injections.iter().position(|(tick, _)| *tick == ticks) {
                     let (_, state) = injections.remove(at);
@@ -344,13 +318,12 @@ impl Model {
                 // (`clock_step`).
                 let next_hours = step.end_hours;
                 let step_seconds = step.seconds;
-                // The step in hours used for the region tally (rule, an assumption).
-                let step_hours = step.hours;
                 let t0 = hours * 3600.0;
                 let t1 = next_hours * 3600.0;
-                let (inside, on_end) = instants_in_step(&clock, &instants, &mut next_instant, next);
+                let (inside, on_end) =
+                    instants_in_step(&clock, &instants.hydrograph, &mut next_instant, next);
                 let (profile_inside, profile_on_end) =
-                    instants_in_step(&clock, &profile_instants, &mut next_profile, next);
+                    instants_in_step(&clock, &instants.profile, &mut next_profile, next);
                 if accept_native {
                     // The fixed rows read the state at the step start for an instant inside the
                     // step that does not take the later end's row. Record it unless the start
@@ -403,10 +376,8 @@ impl Model {
                     courant_scale,
                     &mut out.face_courant,
                     &mut area_courant,
+                    region_run.as_mut(),
                 )?;
-                if let Some(regions) = &mut region_run {
-                    regions.step(&runs, step_hours);
-                }
                 if same_mesh {
                     out.same_mesh_steps
                         .push(super::connections::same_mesh_rows(&runs, t1)?);
@@ -516,6 +487,9 @@ impl Model {
                     run.hand_on()?;
                 }
             }
+            let Some(output_time) = output_time else {
+                break;
+            };
             for (run, &courant) in runs.iter_mut().zip(&area_courant) {
                 run.record(true, false)?;
                 if let Some(last) = run.output.computations.last_mut() {
@@ -542,11 +516,16 @@ impl Model {
                 keep_written_adaptive(run, &adaptive_written)?;
             }
         }
+        instants.push_row_past_window(&mut out, self.start, |weight| {
+            runs.iter_mut()
+                .try_for_each(|run| interpolate_adaptive_to_fixed(run, weight))
+        })?;
         out.areas = runs
             .into_iter()
             .map(|mut a| {
                 a.report_balance();
                 a.output.volume_accounting = a.volume.finish(a.storage());
+                a.output.unbalanced = a.volume.unbalanced(a.storage());
                 a.output
             })
             .collect();
@@ -556,6 +535,9 @@ impl Model {
     /// One accepted Courant step of every area from `hours`: rain and losses, the hydraulic
     /// solve, the face Courant numbers, the ladder update and the state acceptance. The time
     /// loop and the slab march (`model::slab`) share it, so both compute the same bits.
+    ///
+    /// A step that does not converge is taken in smaller pieces ([`crate::pieces`]). The ladder
+    /// then goes on from the last piece, with its Courant numbers taken over the whole step.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn courant_step(
         &self,
@@ -566,12 +548,58 @@ impl Model {
         courant_scale: f64,
         face_courant: &mut [(Vec<f32>, Vec<f32>)],
         area_courant: &mut [(f32, i32)],
+        mut regions: Option<&mut RegionRun<'_>>,
     ) -> Result<StepCourant, String> {
-        let next_hours = step.end_hours;
-        let step_seconds = step.seconds;
+        let mut pieces = Pieces::new(self.redo_halvings);
+        loop {
+            let span = pieces.span(hours, step.end_hours, step.seconds);
+            let start = pieces
+                .may_split()
+                .then(|| runs.iter().map(AreaRun::before_step).collect::<Vec<_>>());
+            let Some(step_courant) = self.courant_piece(
+                runs,
+                &mut pieces,
+                span,
+                start,
+                courant_scale,
+                face_courant,
+                area_courant,
+            )?
+            else {
+                continue;
+            };
+            // The step in hours used for the region tally (rule, an assumption).
+            if let Some(regions) = &mut regions {
+                regions.step(runs, step.hours * span.share);
+            }
+            if pieces.is_finished() {
+                clock.accept(step.end, f64::from(step_courant.0));
+                for run in runs.iter_mut() {
+                    pieces.finish(&mut run.output, step.seconds, step.end_hours);
+                }
+                return Ok(step_courant);
+            }
+        }
+    }
+
+    /// Take one piece of a Courant step, or give `None` after undoing it when it did not converge
+    /// and `start` says that it may be split.
+    #[allow(clippy::too_many_arguments)]
+    fn courant_piece(
+        &self,
+        runs: &mut [AreaRun<'_>],
+        pieces: &mut Pieces,
+        span: Span,
+        start: Option<Vec<BeforeStep>>,
+        courant_scale: f64,
+        face_courant: &mut [(Vec<f32>, Vec<f32>)],
+        area_courant: &mut [(f32, i32)],
+    ) -> Result<Option<StepCourant>, String> {
+        let hours = span.start;
+        let next_hours = span.end;
+        let step_seconds = span.seconds;
         let t1 = next_hours * 3600.0;
         let mut accepted = Vec::with_capacity(runs.len());
-        let mut step_courant: StepCourant = (0.0, 0, -1);
         for (i, area) in runs.iter_mut().enumerate() {
             if let Some(rain) = &self.precipitation {
                 area.rain_sources(rain, i, hours, next_hours, step_seconds)?;
@@ -582,7 +610,20 @@ impl Model {
                     *rate *= f64::from(cell.surface_area);
                 }
             }
-            let state = area.advance(t1, step_seconds, None, &[])?;
+            accepted.push(area.advance(t1, step_seconds, None, &[])?);
+        }
+        let converged = pieces.settles(runs.iter().all(|run| run.diagnostics().status >= 0));
+        if let Some(start) = start.filter(|_| !converged) {
+            pieces.split();
+            for (run, start) in runs.iter_mut().zip(start) {
+                run.redo_step(start)?;
+            }
+            return Ok(None);
+        }
+        // The Courant numbers over the whole step.
+        let whole = pieces.count() as f32;
+        let mut step_courant: StepCourant = (0.0, 0, -1);
+        for (i, (area, state)) in runs.iter_mut().zip(&accepted).enumerate() {
             // Rule (assumption, checked against 6.6 and 7.0.2 summary records): the
             // summary record is updated when the binary32 Courant number exceeds the
             // stored time of the record in days (not the stored value).
@@ -606,15 +647,14 @@ impl Model {
                     );
                 },
             );
-            area_courant[i] = (value as f32, face.map_or(0, |f| f as i32));
+            let value = value as f32 * whole;
+            area_courant[i] = (value, face.map_or(0, |f| f as i32));
             if let Some(face) = face
-                && (value as f32 > step_courant.0 || step_courant.2 < 0)
+                && (value > step_courant.0 || step_courant.2 < 0)
             {
-                step_courant = (value as f32, i as i32 + 1, face as i32);
+                step_courant = (value, i as i32 + 1, face as i32);
             }
-            accepted.push(state);
         }
-        clock.accept(step.end, f64::from(step_courant.0));
         for (run, state) in runs.iter_mut().zip(accepted) {
             run.volume.accept(
                 &run.forcing,
@@ -632,7 +672,7 @@ impl Model {
             if run.same_mesh.iter().any(|link| link.reports_step_start()) {
                 run.step_start_stage.clone_from(&run.state.stage);
             }
-            run.state = state;
+            run.replace_state(state);
             run.last_step_seconds = step_seconds;
             if let Some(depths) = &mut run.rain {
                 for (total, step) in depths.total.iter_mut().zip(&depths.step) {
@@ -643,11 +683,13 @@ impl Model {
                 loss.accept_trial();
             }
             run.forcing.accept_flow_stages();
-            run.output.iterations.push(run.diagnostics());
+            let diagnostics = run.diagnostics();
+            pieces.record(&mut run.output, diagnostics);
             run.record_summary_seconds(t1);
             run.balance_step(t1)?;
         }
-        Ok(step_courant)
+        pieces.accept(converged);
+        Ok(Some(step_courant))
     }
 }
 
@@ -686,6 +728,120 @@ pub(crate) fn instants_in_step(
     (inside, None)
 }
 
+/// The output instants of a Courant-stepped window, in seconds from its start.
+pub(crate) struct Instants {
+    pub(crate) hydrograph: Vec<i64>,
+    pub(crate) profile: Vec<i64>,
+    /// The hydrograph row past the window's end ([`push_row_past_window`]).
+    past_window: Option<i64>,
+}
+
+/// HEC-RAS 7.0.2 ends the rows of a block at the last whole interval of the window, except those of
+/// `DSS Hydrograph Output`: it writes as many as the *nearest* whole number of intervals asks for,
+/// so a window of 6.5 h with hourly rows has one at 7 h (Chippewa_2D windows of 6.17, 6.33, 6.5,
+/// 6.53, 6.77 and 7 h, diffusion wave and SWE-ELM).
+pub(crate) fn output_instants(
+    span: i64,
+    hydrograph_seconds: i64,
+    profile_seconds: i64,
+) -> Result<Instants, String> {
+    if span < 0 || hydrograph_seconds <= 0 || profile_seconds <= 0 {
+        return Err("the output intervals and the simulation window must be positive".into());
+    }
+    let within = |interval: i64| (0..=span / interval).map(|k| k * interval).collect();
+    let nearest = (2 * span + hydrograph_seconds) / (2 * hydrograph_seconds);
+    let past_window = (nearest > span / hydrograph_seconds).then_some(nearest * hydrograph_seconds);
+    if past_window.is_some() && span < hydrograph_seconds {
+        return Err(
+            "a Courant-stepped window shorter than its hydrograph interval is unsupported".into(),
+        );
+    }
+    Ok(Instants {
+        hydrograph: within(hydrograph_seconds),
+        profile: within(profile_seconds),
+        past_window,
+    })
+}
+
+impl Instants {
+    /// Whether a hydrograph row follows the window's end, which needs the adaptive rows kept.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn has_row_past_window(&self) -> bool {
+        self.past_window.is_some()
+    }
+
+    /// Write the hydrograph row past the window's end, after the last step: the line through the
+    /// last two adaptive rows, with the diagnostics of the later one (native: 18,642.14 and
+    /// 18,759.967 cfs at 5 h and 6 h, 18,877.793 cfs at 7 h). `write` takes the weight on the
+    /// later row.
+    pub(crate) fn push_row_past_window(
+        &self,
+        out: &mut CourantOutput,
+        start: Instant,
+        write: impl FnOnce(f64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(instant) = self.past_window else {
+            return Ok(());
+        };
+        let (Some(&row), [.., lower, last]) = (out.adaptive_rows.last(), &out.adaptive_seconds[..])
+        else {
+            return Err("a hydrograph row past the window needs two adaptive rows".into());
+        };
+        write((instant as f64 - lower) / (last - lower))?;
+        out.hydrograph_times.push(start + instant);
+        out.hydrograph_rows.push(row);
+        Ok(())
+    }
+}
+
+/// The Base Output instants of a Courant-stepped window with their ticks, the last whole interval
+/// at most, and the tick of its end: the next one for an end between two ticks.
+pub(crate) struct BaseClock {
+    pub(crate) times: Vec<Instant>,
+    pub(crate) ticks: Vec<i64>,
+    pub(crate) end_ticks: i64,
+}
+
+impl BaseClock {
+    pub(crate) fn of(
+        clock: &NativeStepController,
+        start: Instant,
+        end: Instant,
+        output_seconds: i64,
+    ) -> Result<Self, String> {
+        let times = axis(
+            start,
+            super::last_base_row(start, end, output_seconds),
+            output_seconds,
+        )?;
+        let ticks = times
+            .iter()
+            .map(|&t| clock.ticks(t - start))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("base output instants are off the Courant step grid")?;
+        // The ladder divides the output interval, so a window of part intervals can end inside one
+        // of its steps (`clock_step`).
+        let (floor, exact) = clock.position(end - start);
+        Ok(Self {
+            times,
+            ticks,
+            end_ticks: floor + i64::from(!exact),
+        })
+    }
+
+    /// Whether the window runs on past the last Base Output row.
+    pub(crate) fn has_tail(&self) -> bool {
+        self.ticks.last() != Some(&self.end_ticks)
+    }
+
+    /// The ends of the time loop: every Base Output row, then the window's own end without one.
+    pub(crate) fn targets(&self) -> impl Iterator<Item = (Option<Instant>, i64)> + '_ {
+        let rows = self.times.iter().map(|&time| Some(time));
+        let tail = self.has_tail().then_some((None, self.end_ticks));
+        rows.zip(self.ticks.iter().copied()).chain(tail)
+    }
+}
+
 /// One step of the native clock.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ClockStep {
@@ -701,6 +857,9 @@ pub(crate) struct ClockStep {
 /// The step `clock` takes from tick `ticks` at `hours` toward the base-output tick `target`.
 /// The last step closes the window: its length is what remains of the clock. With the edge
 /// rules on, it also takes a remainder of up to a quarter of itself.
+///
+/// The last step also closes a window that ends inside a step of the ladder (Chippewa_2D, 6 h 10
+/// min with 1 h output: 28.125 s steps, then one of 9.375 s, 7.0.2).
 pub(crate) fn clock_step(
     clock: &NativeStepController,
     ticks: i64,
@@ -710,7 +869,8 @@ pub(crate) fn clock_step(
     span: i64,
 ) -> ClockStep {
     let mut end = ticks + clock.next_ticks();
-    if target == end_ticks && end < end_ticks && clock.closes_window(hours, span as f64 / 3600.0) {
+    let closes = || clock.closes_window(hours, span as f64 / 3600.0);
+    if target == end_ticks && (end > end_ticks || (end < end_ticks && closes())) {
         end = end_ticks;
     }
     if end == end_ticks {
@@ -888,25 +1048,16 @@ pub(crate) fn keep_written_rows(output: &mut AreaOutput, written: &[bool]) -> Re
     Ok(())
 }
 
-/// Refuse every connection a Courant driver does not step: two-mesh links and the storage-area
-/// pool always; same-mesh links only for a driver that passes their count. The diffusion-wave
-/// loop passes 0: same-mesh gates and crest faces run inside `AreaRun::advance` at each step's
-/// own length, and the loop records their rows for the result tree. The VRAM-resident driver
-/// records none, so it passes the count and refuses.
-fn courant_connections_refused(
-    mesh_links: usize,
-    pool: bool,
-    same_mesh_links: usize,
-) -> Result<(), String> {
+/// Refuse every connection the Courant drivers do not step: two-mesh links and the storage-area
+/// pool. Same-mesh gates and crest faces run inside each step at its own length, and the drivers
+/// record their rows for the result tree.
+fn courant_connections_refused(mesh_links: usize, pool: bool) -> Result<(), String> {
     let mut found = Vec::new();
     if mesh_links > 0 {
         found.push(format!("{mesh_links} two-mesh connection(s)"));
     }
     if pool {
         found.push("a storage-area connection".to_string());
-    }
-    if same_mesh_links > 0 {
-        found.push(format!("{same_mesh_links} same-mesh connection(s)"));
     }
     if found.is_empty() {
         return Ok(());
@@ -1632,16 +1783,98 @@ mod default_row_rule_tests {
 #[cfg(test)]
 mod courant_loop_tests {
     use super::{
-        AdaptiveSchedule, SHORT_STEP_SECONDS, UNQUALIFIED_SHORT_STEP, clock_step,
-        courant_connections_refused, short_step_check, short_step_stop,
+        AdaptiveSchedule, BaseClock, SHORT_STEP_SECONDS, UNQUALIFIED_SHORT_STEP, clock_step,
+        courant_connections_refused, output_instants, short_step_check, short_step_stop,
     };
     use crate::adaptive::{NativeCourantControls, NativeStepController};
+    use crate::model::CourantOutput;
     use fast_unsteady_bundle::hdf::{H5, Value};
     use fast_unsteady_results::time::parse_interval;
     use std::path::{Path, PathBuf};
 
     /// 11 h: an instant of both blocks, the 1-min hydrograph and the 1-hour profile.
     const INSTANT: f64 = 39_600.0;
+
+    /// Row counts of HEC-RAS 7.0.2 (Chippewa_2D windows with 1 h rows; MIDG02 storms of 66 and 90
+    /// min with 4 min rows): only the hydrograph block goes past the window's end.
+    #[test]
+    fn the_hydrograph_block_rounds_a_window_of_part_intervals() {
+        for (minutes, interval, within, past) in [
+            (370, 60, 7, None),
+            (380, 60, 7, None),
+            (390, 60, 7, Some(420)),
+            (392, 60, 7, Some(420)),
+            (406, 60, 7, Some(420)),
+            (420, 60, 8, None),
+            (66, 4, 17, Some(68)),
+            (90, 4, 23, Some(92)),
+        ] {
+            let rows = output_instants(minutes * 60, interval * 60, interval * 60).unwrap();
+            assert_eq!(rows.hydrograph.len(), within, "{minutes} min");
+            assert_eq!(rows.profile.len(), within, "{minutes} min");
+            assert_eq!(rows.past_window, past.map(|m: i64| m * 60), "{minutes} min");
+        }
+        assert!(output_instants(1800, 3600, 60).is_err());
+    }
+
+    /// Native's downstream flow of the 6.5 h window: 18,642.14 cfs at 5 h and 18,759.967 cfs at
+    /// 6 h give 18,877.793 cfs at 7 h.
+    #[test]
+    fn the_row_past_the_window_follows_the_last_two_adaptive_rows() {
+        let rows = output_instants(390 * 60, 3600, 3600).unwrap();
+        let mut out = CourantOutput::default();
+        assert!(rows.push_row_past_window(&mut out, 0, |_| Ok(())).is_err());
+        out.adaptive_rows = vec![0, 40, 52];
+        out.adaptive_seconds = vec![0.0, 18_000.0, 21_600.0];
+        let mut flow = 0.0;
+        rows.push_row_past_window(&mut out, 1000, |weight| {
+            flow = (1.0 - weight) * 18_642.14 + weight * 18_759.967;
+            Ok(())
+        })
+        .unwrap();
+        assert!((flow - 18_877.793).abs() < 2e-3, "{flow}");
+        assert_eq!(out.hydrograph_times, [1000 + 7 * 3600]);
+        assert_eq!(out.hydrograph_rows, [52]);
+        let mut whole = CourantOutput::default();
+        output_instants(6 * 3600, 3600, 3600)
+            .unwrap()
+            .push_row_past_window(&mut whole, 0, |_| Err("no such row".into()))
+            .unwrap();
+        assert!(whole.hydrograph_times.is_empty());
+    }
+
+    /// Past the last Base Output row the ladder goes on, and the last step ends at the window's
+    /// end, cut short where the ladder's own step would run over it.
+    #[test]
+    fn a_window_past_the_last_base_row_ends_on_a_cut_step() {
+        let settings = NativeCourantControls {
+            minimum: 0.45,
+            maximum: 1.5,
+            count_to_double: 5,
+            max_doublings: 4,
+            max_halvings: 2,
+        };
+        let clock = NativeStepController::new(settings, 120, 3600).unwrap();
+        let span = 370 * 60;
+        let base = BaseClock::of(&clock, 0, span, 3600).unwrap();
+        assert!(base.has_tail());
+        let targets: Vec<_> = base.targets().collect();
+        assert_eq!(targets.len(), 8);
+        assert_eq!(targets[6].0, Some(6 * 3600));
+        assert_eq!(targets[7], (None, base.end_ticks));
+        assert_eq!(clock.position(span), (base.end_ticks - 1, false));
+        let step = clock_step(
+            &clock,
+            base.end_ticks - 1,
+            (span - 5) as f64 / 3600.0,
+            base.end_ticks,
+            base.end_ticks,
+            span,
+        );
+        assert_eq!(step.end, base.end_ticks);
+        assert!((step.seconds - 5.0).abs() < 1e-9, "{}", step.seconds);
+        assert!(!BaseClock::of(&clock, 0, 6 * 3600, 3600).unwrap().has_tail());
+    }
 
     /// The assumed rule's row at a step end `a` seconds before the next instant, after a step of `dt`
     /// seconds, decided alike by the hydrograph and the profile block.
@@ -1975,23 +2208,19 @@ mod courant_loop_tests {
     }
 
     #[test]
-    fn courant_loop_admits_only_plans_without_connections() {
-        assert_eq!(courant_connections_refused(0, false, 0), Ok(()));
+    fn courant_loop_refuses_two_mesh_and_storage_connections() {
+        assert_eq!(courant_connections_refused(0, false), Ok(()));
         let prefix = "Courant stepping is qualified for 2D-only plans without connections";
-        for (mesh_links, pool, same_mesh, names) in [
-            (1, false, 0, "1 two-mesh connection(s)"),
-            (0, true, 0, "a storage-area connection"),
-            // Only a driver that records no same-mesh rows (the VRAM driver) passes a
-            // same-mesh count; the diffusion-wave loop passes 0.
-            (0, false, 1, "1 same-mesh connection(s)"),
+        for (mesh_links, pool, names) in [
+            (1, false, "1 two-mesh connection(s)"),
+            (0, true, "a storage-area connection"),
             (
                 2,
                 true,
-                3,
-                "2 two-mesh connection(s), a storage-area connection, 3 same-mesh connection(s)",
+                "2 two-mesh connection(s), a storage-area connection",
             ),
         ] {
-            let refused = courant_connections_refused(mesh_links, pool, same_mesh).unwrap_err();
+            let refused = courant_connections_refused(mesh_links, pool).unwrap_err();
             assert_eq!(refused, format!("{prefix}; the plan has {names}"));
         }
     }
@@ -2003,7 +2232,7 @@ mod courant_loop_tests {
             breach: None,
             gate: [v; 6],
             culvert: Some(vec![[v + 1.0; 5], [v + 1.5; 5]]),
-            structure: [v + 2.0; 5],
+            structure: [v + 2.0; 6],
             weir: [v + 3.0; 9],
             segment_flows: vec![v + 4.0],
             cells: [vec![v + 5.0], vec![v + 6.0; 2]],
@@ -2018,7 +2247,7 @@ mod courant_loop_tests {
         let middle = connection_row_between(&sources[1], |row| &rows[row]);
         assert_eq!(middle.gate, [4.0; 6]);
         assert_eq!(middle.culvert, Some(vec![[5.0; 5], [5.5; 5]]));
-        assert_eq!(middle.structure, [6.0; 5]);
+        assert_eq!(middle.structure, [6.0; 6]);
         assert_eq!(middle.weir, [7.0; 9]);
         assert_eq!(middle.segment_flows, [8.0]);
         assert_eq!(middle.cells, [vec![9.0], vec![10.0; 2]]);

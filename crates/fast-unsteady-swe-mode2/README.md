@@ -12,6 +12,14 @@ Mode 1 (`hecras-702`) is the regulatory engine and lives in other crates. Nothin
 a Mode 1 result: this crate does not depend on the Mode 1 solver crates, and the CUDA code is its
 own translation unit in its own shared library.
 
+## Mode 2b: `ras2025-explicit`
+
+The module `ras2025` solves prepared HEC-RAS 2025 files with the explicit scheme of that program.
+It shares only the opt-in and the provenance with the engines above, has its own key
+(`physics.ras2025_explicit`, which `physics.mode2` does not cover) and is graded against HEC-RAS
+2025. Its CUDA engine is a third library of its own (`ras2025_lts.cu`, `fu_gpu_r25_*`), loaded by
+`ras2025::gpu` and held to the CPU bits. See [`docs/ras2025-explicit.md`](../../docs/ras2025-explicit.md).
+
 ## Quarantine
 
 * **Opt-in.** An engine cannot be built without an `UnqualifiedMode2Token`. A command line gets
@@ -61,6 +69,21 @@ The limiter (`fdonor`), the stability checks (`fsecant`, `fjury`), the HLL split
 table (`fktab`) and the edge charge (`fcharge`) are Rattle-proved kernels. `src/proved.rs` is a
 transcription with the same operation order; the CUDA engine includes the original headers,
 unchanged, from `fast-unsteady-gpu-dw-cuda/cuda/mode2_proved/` (checksums in `SHA256SUMS` there).
+The proofs are about the Rattle crates. The copies are tested, not proved.
+
+| Kernel | Used by |
+| --- | --- |
+| `fdonor` | every engine here except `ras2025-explicit`, with global and local steps |
+| `fktab` | the same (the search for the table row is not proved) |
+| `fcharge` | `swe-sx` with global steps |
+| `fsecant`, `fhll` | `swe-hll-tsg` |
+| `fjury` | no engine; only its unit test |
+
+`solve --physics swe-sx` runs local steps, so it uses `fdonor` and `fktab`. The `FormalProofPacks` attribute of a result
+names the packs of the engine that made it. Results made before PR #243 name all six for every engine.
+
+Unit tests guard the copies: `the_proved_headers_match_their_checksums` (the headers) and
+`the_transcriptions_give_the_bits_of_the_headers` (`src/proved.rs`).
 
 Only `+ - * /` and `sqrt` are used, comparisons are written out instead of `min`/`max`, sums run
 in a fixed order, and the cube root of the drag is a fixed iteration from a bit-pattern seed. The
@@ -147,9 +170,14 @@ inflow). With local steps only.
   (`structures`), written again on `+ - * / sqrt`. The tail water of a sloping crest or a breach side is
   read at the ends of the whole piece.
 * A **connection inside the area** with overflow by the 2D equations is a line of ordinary faces with the
-  crest line as their table. A breach cuts new tables into them between two periods.
+  crest line as their table. A breach cuts new tables into them between two periods. The knots of a
+  cut face run up from its lowest point by `max(range / 50, 0.5 ft)`; above the last one it widens only by
+  the parts wet at that knot, so where a knot lands on the crest itself, the crest beside the opening conveys
+  nothing. The momentum balance of such a face is the one of every other face.
 * A **breach** grows on the host, one period at a time, and a period that is undone has not grown it.
-  While one grows no period is longer than the plan's step.
+  While one grows no period is longer than the plan's step. None starts in the first step of the plan. Its
+  head water is the pool, or the higher of the two cells beside it inside the area. There a pipe never grows
+  past the crest, and it falls in when its last top and the growth of the step reach the crest.
 
 The laws differ from Mode 1 in these places. The submergence factor of an ogee crest goes to zero with
 the head difference, so that level water stays at rest to the bit. Flow back over a structure follows the
@@ -161,6 +189,22 @@ areas or from the 2D area down to one, ogee crests with another approach height 
 head, sloping crests at a storage area, connections inside the area that use the weir equation, flow
 hydrographs that turn negative, rating curves, and a start after a breach has begun. A mesh with a breach runs
 one storm at a time.
+
+## Rain
+
+The rain comes from the saved rows of the native result. A run says which kind it used
+(`hecras::Forcing`, `rain_forcing` in the receipt):
+
+| Kind | When |
+| --- | --- |
+| `none` | The plan has no rain, or it is switched off, and HEC-RAS booked none. |
+| `net-excess` | `Cell Cumulative Excess Depth` is in the file. |
+| `lossless-precipitation` | Only `Cell Cumulative Precipitation Depth` is, and the plan has no infiltration layer, infiltration output or evapotranspiration. |
+
+Everything else is refused before a step is taken: rain without either depth, rain with losses and no
+excess, depths that are all zero while HEC-RAS booked a rain excess, and depths that are negative or not
+finite. A run without its rain closes its volume perfectly, so nothing later would show it.
+`m2_lts --event` rains the plan's own grid instead and does not model losses.
 
 ## Checks
 
@@ -215,6 +259,17 @@ Examples:
   cells along external boundary lines; rain enters as a volume source.
 * Boundary lines, structures and eddy viscosity run with local steps only (`lts_cpu`, `lts_gpu`). The
   engine without them refuses such a mesh.
+* The jet through a breach inside the area is the one of a momentum balance, not of HEC-RAS's SWE-ELM. On
+  BaldEagle p01 the levee breach peaks at 19,358 cfs in SWE-ELM, at 11,408 cfs in HEC-RAS's own SWE-EM and at
+  13,147 cfs here. The breach starts at 40.19 h, 43.75 h and 42.76 h, when the river reaches its trigger.
+* With `l_max` 3 and `f_cfl` 0.7 the river of BaldEagle p01 gets a ripple from cell to cell after 66 h of
+  72, up to 2.3 ft high. Between hour 66 and hour 67 the RMS gap to `l_max` 5 over 431 deep channel cells
+  grows from 0.010858 to 0.430331 ft, 39.6 times, while no guard objects and the volume closes. It does not
+  with `l_max` 4 or 5, or with `f_cfl` 0.5. The cause is not known. An area with structures or breaches is
+  therefore refused with `l_max` 1 to 3 at an `f_cfl` of 0.7 or more, unless `accept_unstable_levels`
+  (`m2_lts --accept-unstable-levels`) asks for it. One and two levels were not tried on that event.
+* A storage area of 1e10 ft3 rounds its volume to 2e-6 ft3 at every change. That is most of the mass error of
+  a long run with one: about 1e-13 of the volume, larger or smaller by chance with `l_max`.
 * `swe-hll-tsg` is explicit: on a mesh with very short faces its step is bounded by them.
 * `swe-hll-tsg` takes its accuracy on slopes from the tilted surface, which needs a bed plane per
   cell. A HEC-RAS sub-grid mesh gives none, so there it is the flat-stage form, which over-runs
@@ -226,9 +281,8 @@ Examples:
   a front crossing it arrives late.
 * `swe-sx` refuses river-like meshes (see the percolation guard).
 * Local steps are for the explicit form of `swe-sx` only: no micro-islands and no `swe-hll-tsg`.
-* `f_cfl` is 0.85 by default. That holds on the flood meshes tried, but behind a sharp bore the
-  explicit scheme itself then rings, on global steps too: on the finer dam-break meshes the front
-  can no longer be graded. Use 0.7 or less where a bore matters.
-* The jet through a breach of a connection inside the area is slower than HEC-RAS's (about a third in
-  the first half hour of one test breach): the momentum still water brings to it is mixed in at first order.
-* Not wired into the `fast-unsteady` command line.
+* The defaults are `l_max` 5 and `f_cfl` 0.7, the values the command line runs. At 0.85 the explicit
+  scheme itself rings behind a sharp bore, on global steps too: on the finer dam-break meshes the front
+  can no longer be graded.
+* On the `fast-unsteady` command line only `solve --physics swe-sx` runs, from the saved rows of a plan
+  with a result.

@@ -727,6 +727,7 @@ impl GriddedRain {
     }
 
     /// Whether one rate applies to every cell of an area (an area record, no grid stencil).
+    #[cfg(feature = "gpu-amg")]
     pub(crate) fn is_uniform(&self) -> bool {
         self.uniform
     }
@@ -994,7 +995,7 @@ impl GriddedRain {
 pub(crate) fn fixed_step_straddle(
     h5: &H5,
     origin: Instant,
-    step_seconds: i64,
+    step_seconds: f64,
     duration_seconds: i64,
 ) -> Result<Option<(f64, f64, f32)>, String> {
     let Ok(Some(record)) = Record::read(h5, origin) else {
@@ -1013,23 +1014,24 @@ pub(crate) fn fixed_step_straddle(
 fn first_fixed_straddle(
     times: &[f32],
     changes: &[bool],
-    step_seconds: i64,
+    step_seconds: f64,
     duration_seconds: i64,
 ) -> Option<(f64, f64, f32)> {
-    if step_seconds <= 0 || duration_seconds <= 0 {
+    if step_seconds <= 0.0 || duration_seconds <= 0 {
         return None;
     }
+    let duration = duration_seconds as f64;
     for (&time, _) in times.iter().zip(changes).filter(|&(_, &c)| c) {
         let hours = f64::from(time);
         if hours <= 0.0 {
             continue;
         }
-        let begin = (hours * 3600.0 / step_seconds as f64).floor() as i64 * step_seconds;
-        if begin >= duration_seconds {
+        let begin = (hours * 3600.0 / step_seconds).floor() * step_seconds;
+        if begin >= duration {
             break;
         }
-        let end = (begin + step_seconds).min(duration_seconds);
-        let (begin, end) = (begin as f64 / 3600.0, end as f64 / 3600.0);
+        let end = (begin + step_seconds).min(duration);
+        let (begin, end) = (begin / 3600.0, end / 3600.0);
         if strictly_inside(hours, begin, end) {
             return Some((begin, end, time));
         }
@@ -1799,11 +1801,11 @@ mod straddling_step_tests {
         assert_eq!(changes, [false, true, false, false, false]);
         // A step crossing only the record end is admitted even with structures.
         assert_eq!(
-            first_fixed_straddle(&record.times, &changes, 240, 3600),
+            first_fixed_straddle(&record.times, &changes, 240.0, 3600),
             None
         );
         assert_eq!(
-            first_fixed_straddle(&record.times, &changes, 90, 3600),
+            first_fixed_straddle(&record.times, &changes, 90.0, 3600),
             None
         );
     }
@@ -1818,7 +1820,7 @@ mod straddling_step_tests {
         };
         let changes = grid.interior_rate_changes();
         assert_eq!(changes, [false, false, false]);
-        assert_eq!(first_fixed_straddle(&grid.times, &changes, 40, 600), None);
+        assert_eq!(first_fixed_straddle(&grid.times, &changes, 40.0, 600), None);
         assert_eq!(first_straddle(&grid.times, &changes, 0.0, 0.2), None);
     }
 
@@ -1827,20 +1829,23 @@ mod straddling_step_tests {
         let record = record();
         let changes = record.interior_rate_changes();
         assert_eq!(
-            first_fixed_straddle(&record.times, &changes, 120, 3600),
+            first_fixed_straddle(&record.times, &changes, 120.0, 3600),
             Some((0.0, 120.0 / 3600.0, record.times[2]))
         );
         // One-minute steps end on every record time.
         assert_eq!(
-            first_fixed_straddle(&record.times, &changes, 60, 3600),
+            first_fixed_straddle(&record.times, &changes, 60.0, 3600),
             None
         );
         // The last step is cut at the end of the run: a 90 s run holds the one-minute change.
         assert_eq!(
-            first_fixed_straddle(&record.times, &changes, 120, 90),
+            first_fixed_straddle(&record.times, &changes, 120.0, 90),
             Some((0.0, 90.0 / 3600.0, record.times[2]))
         );
-        assert_eq!(first_fixed_straddle(&record.times, &changes, 120, 60), None);
+        assert_eq!(
+            first_fixed_straddle(&record.times, &changes, 120.0, 60),
+            None
+        );
     }
 
     #[test]

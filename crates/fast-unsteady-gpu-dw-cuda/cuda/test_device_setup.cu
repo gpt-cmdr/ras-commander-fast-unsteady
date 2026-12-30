@@ -316,6 +316,59 @@ static void run_choice() {
     if (!ok) ++g_fail;
 }
 
+// Two successive sub-threshold changes must be compared with the last
+// complete Galerkin product, even when the earlier change was skipped.
+static void run_selective() {
+    using namespace fu_agmg_internal;
+    FuGpuAgmgConfig cfg{};
+    cfg.abi_version = FU_GPU_AGMG_ABI_VERSION;
+    FuGpuAgmgHandle* h = nullptr;
+    if (fu_gpu_agmg_create(&cfg, &h) != FU_GPU_AGMG_OK) std::exit(2);
+    set_vram_active(h, true);
+    set_selective_refresh(h, true);
+    Upper u = make_matrix(EQUAL, 97, 83, 0);
+    double *upper = nullptr, *weights = nullptr;
+    uint8_t* cand = nullptr;
+    if (fu_gpu_agmg_analyze(h, u.n, u.ptr.data(), u.col.data()) != FU_GPU_AGMG_OK ||
+        cudaMalloc(&upper, u.val.size() * sizeof(double)) != cudaSuccess ||
+        cudaMalloc(&weights, u.n * sizeof(double)) != cudaSuccess ||
+        cudaMalloc(&cand, u.n) != cudaSuccess) std::exit(2);
+    upload_upper(upper, u.val);
+    upload_upper(weights, std::vector<double>(u.n, 200.0));
+    double ms = 0.0;
+    if (set_certified_stop(h, weights, 1e-6) != FU_GPU_AGMG_OK ||
+        set_certified_stop_mode(h, FU_CERT_SCHUR_COLLATZ, cand, u.n) != FU_GPU_AGMG_OK ||
+        rebuild_from_device_upper(h, upper, ms) != FU_GPU_AGMG_OK || h->num_levels < 2 ||
+        cudaStreamSynchronize(h->stream) != cudaSuccess) std::exit(2);
+    const auto coarse = from_device(h->levels[1].d_val, h->levels[1].nnz);
+    const auto baseline = u.val;
+    h->coarse_iters = 8;
+    auto refresh = [&]() {
+        upload_upper(upper, u.val);
+        bool bad = false;
+        int32_t newly_nonzero = 0;
+        return h->refresh_galerkin_device_only(upper, ms, bad, newly_nonzero) == FU_GPU_AGMG_OK && !bad;
+    };
+    u.val[0] *= 1.0006;
+    u.val[1] *= 0.9994;
+    bool ok = refresh() && h->reused_coarse && from_device(h->levels[0].d_diag, 1)[0] == u.val[0] &&
+              same("unchanged coarse", 1, coarse, h->levels[1].d_val) &&
+              same("unchanged baseline", 0, baseline, h->d_upper_val);
+    u.val[1] = baseline[1] * 0.9988;
+    ok = ok && refresh() && !h->reused_coarse && same("new baseline", 0, u.val, h->d_upper_val);
+    h->coarse_iters = 8;
+    u.val[0] *= 1.002;
+    ok = ok && refresh() && !h->reused_coarse;
+    const auto counts = refresh_counts(h);
+    ok = ok && counts.skipped == 1 && counts.full == 3;
+    std::printf("%s  selective refresh, cumulative edge drift and diagonal change\n", ok ? "PASS" : "FAIL");
+    if (!ok) ++g_fail;
+    fu_gpu_agmg_destroy(h);
+    cudaFree(upper);
+    cudaFree(weights);
+    cudaFree(cand);
+}
+
 int main() {
     for (int k = 0; k < KINDS; ++k) {
         run_case(static_cast<Kind>(k), 97, 83, 64);
@@ -324,6 +377,7 @@ int main() {
     run_case(ROUGH, 1000, 700, 4096);
     run_case(DRY, 1000, 700, 4096);
     run_refusal();
+    run_selective();
     run_choice();
     std::printf("failures: %d\n", g_fail);
     return g_fail ? 1 : 0;

@@ -42,9 +42,7 @@ struct Pressure {
         }
     }
 
-    __device__ void prepare(int i) const {
-        double t, slope;
-        storage_of(m, i, prev[i], t, slope);
+    __device__ void prepare(int i, double t) const {
         double diagonal = 0.0;
         bool boundary = false;
         for (int k = m.ring_ptr[i]; k < m.ring_ptr[i + 1]; ++k) {

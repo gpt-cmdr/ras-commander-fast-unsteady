@@ -252,7 +252,8 @@ foreach ($c in $m.cases) {
         $wse = $mt.wse.max_abs
         $flowRel = $mt.flow.max_rel
         # True flow datasets only: a cumulative-volume dataset does not stand in for a flow figure.
-        $trueRel = @($r.datasets | Where-Object {
+        # The flow columns of the boundary-line tables are listed apart from the datasets.
+        $trueRel = @(@($r.datasets) + @($r.boundary_columns) | Where-Object {
                 $_.cat -eq 'flow' -and $_.status -eq 'numeric' -and $_.path -notmatch 'Cumulative' } |
             ForEach-Object { if ($_.max_abs_baseline) { $_.max_abs / $_.max_abs_baseline } else { $_.max_abs } })
         if ($trueRel.Count) { $flowRelTrue = ($trueRel | Measure-Object -Maximum).Maximum }

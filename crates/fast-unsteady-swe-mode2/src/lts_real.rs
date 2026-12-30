@@ -13,6 +13,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use crate::config::State;
+use crate::drive::MeshLink;
 use crate::hecras::{Loaded, NativeRows};
 use crate::kernels::face_area;
 use crate::lts::{Exact, LEVELS_MAX, LtsBackend, LtsConfig, LtsDriver, exact_volume};
@@ -204,7 +205,7 @@ pub fn lts_real_run<L: LtsLaunch>(
                 .collect()
         };
         let (e0, e1) = (part(0.0), part(run / span));
-        let excess = rows.excess_rate(row, row + 1, loaded);
+        let excess = rows.excess_rate(row, row + 1, loaded)?;
         let sources: Vec<Vec<f64>> = spec
             .rain
             .iter()
@@ -450,6 +451,9 @@ pub fn driven_run<L: LtsLaunch>(
         )));
     }
     let d = &native.driven;
+    if !(d.drive.links.is_empty() && d.drive.mesh_links.is_empty()) {
+        cfg.check_driven()?;
+    }
     let m = &*d.mesh;
     let area = &loaded.mesh;
     let t0 = rows.times[spec.row0];
@@ -495,7 +499,7 @@ pub fn driven_run<L: LtsLaunch>(
             span
         };
         let rain: Vec<f64> = rows
-            .excess_rate(row, row + 1, loaded)
+            .excess_rate(row, row + 1, loaded)?
             .iter()
             .map(|s| s * spec.rain[0])
             .collect();
@@ -543,6 +547,17 @@ pub fn driven_run<L: LtsLaunch>(
         let sum = |r: &std::ops::Range<usize>| -> f64 {
             st.qlag[m.first_special()..][r.clone()].iter().sum()
         };
+        // Flow over every face of a connection inside the area, toward its tail-water side.
+        let over = |l: &MeshLink| -> Vec<f64> {
+            l.faces
+                .iter()
+                .zip(&l.head_cells)
+                .map(|(f, head)| {
+                    let q = st.qlag[*f as usize];
+                    if m.ca[*f as usize] == *head { q } else { -q }
+                })
+                .collect()
+        };
         let whole = run >= span;
         let given = |v: &[Vec<f64>], k: usize| whole.then(|| v[k].get(row + 1).copied()).flatten();
         let mut record = json!({
@@ -556,10 +571,7 @@ pub fn driven_run<L: LtsLaunch>(
             })).collect::<Vec<_>>(),
             "mesh_links": d.drive.mesh_links.iter().enumerate().map(|(k, l)| json!({
                 "name": l.name, "native": given(&native.mesh_link_flow, k),
-                "flow": l.faces.iter().zip(&l.head_cells).map(|(f, head)| {
-                    let q = st.qlag[*f as usize];
-                    if m.ca[*f as usize] == *head { q } else { -q }
-                }).sum::<f64>(),
+                "flow": over(l).iter().sum::<f64>(), "face_flow": over(l),
             })).collect::<Vec<_>>(),
             "pools": d.drive.pools.iter().enumerate().map(|(k, p)| json!({
                 "name": p.name, "stage": st.eta[d.pool_cell(k)],

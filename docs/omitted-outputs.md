@@ -1,9 +1,9 @@
 # Omitted outputs
 
 The engine reads the plan HDF and the `.b##` and `.x##` sidecars to identify requested outputs.
-It writes the results HDF and, on supported 1D finite-difference and standalone 2D diffusion-wave
-routes, [restart files](restart-write.md). The external DSS file, detailed output and
-computation-level output remain unavailable. Support for additional 2D variables depends on
+It writes the results HDF, the [project DSS file](dss-output.md) and, on supported 1D
+finite-difference and standalone 2D diffusion-wave routes, [restart files](restart-write.md).
+Detailed output and computation-level output remain unavailable. Support for additional 2D variables depends on
 the route. The solve receipt lists requests the solver did not fulfill.
 
 An omitted output alone does not prevent the solve from completing. The CLI reports each
@@ -11,7 +11,7 @@ omission in four places.
 
 | Where | What |
 |---|---|
-| Exit code | **4** instead of 0 when the record has any entry, whatever its family; a run whose only entry is `dss_output` exits 4 too, so the exit code does not depend on whether the plan text sat beside the plan HDF. The other codes keep their meaning: 1 I/O or runtime error, 2 invalid input (a usage error or an invalid bundle), 3 refused. |
+| Exit code | **4** instead of 0 when the record has any entry, whatever its family. A plan that asks for the DSS file and nothing else outstanding exits 0 once every requested record is written. The other codes keep their meaning: 1 I/O or runtime error, 2 invalid input (a usage error or an invalid bundle), 3 refused. |
 | Record | `<RESULT_HDF>.omitted_outputs.json`, written beside `--out` (schema below). Absent when nothing is omitted. |
 | stderr | One `fast-unsteady: warning: omitted output <family>/<output> (<key> = <value>)` line per omitted output, plus a `note:` line for each family that could not be checked. |
 | Reports | The `omitted_outputs` object is part of the `capabilities` report, of the `inspect` report and of the `solve` receipt (`omitted_outputs`, `omitted_outputs_file`, `exit_code`). |
@@ -41,7 +41,9 @@ Line flow sums oriented face discharges. Water surface uses absolute discharge a
 weight, and the lowest face stage when the face discharges sum to less than 1e-5 cfs. HEC-RAS
 7.0.2 reported the lowest stage at 6.5e-6 cfs and the weighted one from 1.4e-5 cfs up (508k-cell
 plan, SWE-ELM); the limit between them is an assumption. `Water Surface Max` and `Water Surface Min`
-hold the highest stage of the faces with water and the lowest stage of all faces. The section series (`Area`, `Top Width`, `Hydraulic
+hold the highest stage of the faces with water and the lowest stage of all faces, dry ones included,
+on both equation sets. The stage of a dry face is the bed of the higher of its two cells, so a line
+over partly dry ground can report a minimum far below its water surface. The section series (`Area`, `Top Width`, `Hydraulic
 Depth`, `Velocity` and the others) weigh each face by the share of it the line crosses, and leave out
 dry films. A point reports its cell's water surface, speed
 and direction (0 to 360 degrees, counter-clockwise from the x axis). The row at time zero is the
@@ -50,7 +52,7 @@ is higher, with no flow. A point reports its cell there, and a line its lowest f
 The writer emits the base and DSS hydrographs, including adaptive DSS rows where requested.
 Adaptive rows follow the boundary hydrograph's sampling, interpolation and filtering.
 The solve receipt removes fulfilled omissions and records `output.2d_reference`.
-The external DSS file remains a separate omission.
+The [project DSS file](dss-output.md) holds the same series.
 
 Whole files graded with `harness/compare.py` against one-core HEC-RAS 7.0.2, no dataset missing:
 
@@ -82,6 +84,12 @@ The first grades of the writer, with Chippewa_2D p02 on Linux:
 - **Courant steps, diffusion wave, the same lines and points, no rain:** water surface and point
   velocity were bitwise, line flow was within 0.0020 cfs (1.1e-7) and direction within 3.1e-5
   degrees.
+- **Lines over dry low ground, diffusion wave:** on Chippewa_2D p02 with two lines along the valley
+  and on the first 24 h of BaldEagle p18 with three lines, `Water Surface`, `Water Surface Min` and
+  `Water Surface Max` were bitwise and the plans were L2. Through 0.6.0 the minimum left out dry faces
+  and was up to 0.40 ft and 10.43 ft too high. On lines drawn along a valley `Area`, `Top Width` and
+  `Velocity` differ from HEC-RAS by up to about 2.7%. No L2 metric reads those series, and the cause
+  has not been traced.
 - **Prior water surface and restart starts** have not been graded with reference locations.
 - **Name:** the values match native, but native stores them space-padded at the longest name's
   width. The writer stores them NUL-terminated, one byte wider.
@@ -220,12 +228,12 @@ same plan name five variables, and the completed `BE06_met_2h` result HDF names 
 refused by other keys on main and on
 the head. None of the 80 solve rows of the R-0 gate carries the attribute.
 
-`Write DSS File = T` is the value in every sidecar of the mirror, so every run of a bundle like
-these reports a `dss_file` omission, and the run exits 4. The flag is the solver's own job-control input.
-This work did not re-measure which DSS records native HEC-RAS 7.0.2 writes for it: the stock example
-DSS files already carry output-style pathnames (`FLOW-CUM`, `LOCATION-*`), so their presence in a run
-folder does not show what that run wrote. The entry states what the plan requested and that the
-engine does not write the file; it makes no claim about the native file's contents.
+`Write DSS File = T` is the value in every sidecar of the mirror. The flag is the solver's own
+job-control input. The engine writes the file ([project DSS file](dss-output.md)) and drops the entry
+when every requested record is in it. The entry stays, with exit 4, when a record has no writer (1D
+cross sections and bridges, for example), when the write failed, with `--no-dss`, or in a build
+without the cargo feature `dss`. Its `detail` then holds the file name and one `not written: ...`
+line for each thing that is missing.
 
 ### Reference lines and points (`reference_output`)
 
@@ -293,8 +301,9 @@ find it. Exit 3 and exit 2 are failures with no results.
 
 ## Not covered
 
-- Writing the external DSS file, SWE restart files, detailed output or computation-level output.
-  See [restart output](restart-write.md) for the supported 1D and 2D forms.
+- Writing SWE restart files, detailed output or computation-level output, and the DSS records
+  without a writer. See [restart output](restart-write.md) for the supported 1D and 2D forms and
+  [project DSS file](dss-output.md) for the DSS records.
 - Plan text that is not beside the plan HDF. The two plan-text families and the fixed-date-time and
   recurring restart requests are then listed in `unchecked`.
 - Additional output variables other than the five in

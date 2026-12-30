@@ -13,8 +13,8 @@ The route precheck refuses each such bridge under `geometry.2d_bridges`. With
   diffusion wave or SWE-ELM. Every structure of the plan is a mode-32 bridge or a same-mesh
   SA/2D connection of routing type 1 (levees, a gated dam, culverts) that
   [same-mesh connections](same-mesh-connections.md) admits on its own, and there are no storage
-  areas. Each such connection then needs that route's opt-in
-  (`geometry.same_mesh_experimental`) beside `geometry.2d_bridges`; it is refused where the
+  areas. Beside a bridge each such connection needs that route's opt-in
+  (`geometry.same_mesh_experimental`) as well as `geometry.2d_bridges`; it is refused where the
   same-mesh route refuses it (for instance SWE-ELM beside a gate group, culvert or weir-equation
   overflow). Several areas, Courant stepping and SWE-LIA are refused. The GPU solvers run the
   bridges-only form ([GPU feature parity](gpu-feature-parity.md)); `gpu-amg-vram` refuses a bridge

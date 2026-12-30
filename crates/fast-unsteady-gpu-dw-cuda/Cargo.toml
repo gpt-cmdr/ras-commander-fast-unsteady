@@ -24,3 +24,6 @@ default = []
 [dependencies]
 fast-unsteady-accel-abi.workspace = true
 fast-unsteady-linalg.workspace = true
+
+[dev-dependencies]
+sha2 = "0.10"

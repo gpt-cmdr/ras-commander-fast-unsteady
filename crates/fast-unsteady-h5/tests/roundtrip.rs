@@ -226,9 +226,11 @@ fn staged_prefix_roundtrips_and_linked_replacements_win() {
     let name = "Results/Unsteady/Cells";
     let generation = stage.during(|| {
         let sink = Sink::current().unwrap();
-        sink.send(vec![Row::new(name.into(), 0, &values).unwrap()]);
+        sink.send(vec![Row::new(name.into(), 0, &values).unwrap()])
+            .unwrap();
         values.extend((0..width).map(|k| k as f32));
-        sink.send(vec![Row::new(name.into(), 1, &values[width..]).unwrap()]);
+        sink.send(vec![Row::new(name.into(), 1, &values[width..]).unwrap()])
+            .unwrap();
         sink.generation()
     });
     image
@@ -316,7 +318,8 @@ fn staging_beside_a_one_thread_storm_pool_ends_with_the_same_bytes() {
             let sink = Sink::current().unwrap();
             for row in 0..6 {
                 let values: Vec<f32> = (0..width).map(|k| (row * k) as f32 * 0.5).collect();
-                sink.send(vec![Row::new(name.into(), row, &values).unwrap()]);
+                sink.send(vec![Row::new(name.into(), row, &values).unwrap()])
+                    .unwrap();
             }
             sink.generation()
         });
@@ -469,6 +472,8 @@ fn root_projection_attr_round_trips_byte_for_byte_across_all_h5_readers_and_camp
                 rain_scale: 1.0,
                 exit_code: 0,
                 wall_seconds: 1.0,
+                corrections: Vec::new(),
+                unqualified_features: Vec::new(),
             },
             vec![AreaPeakRow {
                 area: "Mesh".into(),

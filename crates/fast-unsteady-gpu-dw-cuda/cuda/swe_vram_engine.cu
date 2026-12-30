@@ -1,4 +1,4 @@
-// MIT License — VRAM-resident SWE-ELM / SWE-LIA step engine (unit theta, one 2D area, FP64).
+// MIT License — VRAM-resident SWE-ELM / SWE-LIA step engine (one 2D area, FP64).
 //
 // One timestep of the host engine `swe_elm::step::SweElm::advance` on the device:
 //   1. Opening state: the iterate starts from the accepted stage with this step's ghost stages and
@@ -90,7 +90,13 @@ constexpr int32_t TRACE_LIMIT = 1 << 20;
 constexpr int HALO_LAYERS = 5;
 constexpr double MAX_CELL_FRACTION = 0.3;
 constexpr int BLOCK = 256;
-// Certified stop of the pressure solves: the largest estimated stage error of a correction (ft)
+// Relative residual the multigrid pressure solves end at. HEC-RAS factors these systems, and cells
+// that don't settle amplify what a looser solve leaves until a step takes another number of
+// iterations: on one 508k-cell window 19 of 1,081 steps do at 1e-10, and none at 1e-11.
+constexpr double SWE_PRESSURE_TOL = 1e-12;
+// The general default of `FAST_UNSTEADY_GPU_AMG_TOL`, which this engine doesn't use for multigrid.
+constexpr double AGMG_DEFAULT_TOL = 1e-9;
+// Certified stop of the pressure solves (opt-in with multigrid): the largest estimated stage error of a correction (ft)
 // and of the face velocities it sets (ft/s). See `step_cert_tol`.
 constexpr double SWE_CERT_TOL = 1e-6;
 constexpr double SWE_CERT_VTOL = 1e-5;
@@ -163,27 +169,31 @@ __device__ __forceinline__ double roughness(double n, double scale) {
     return static_cast<double>(static_cast<float>(n * scale));
 }
 
-__device__ Section face_section(const float* curve, int rows, double length, double z, double scale) {
+// Cut tables retain their four-column layout. Immutable tables share three
+// geometry columns, with an independent roughness value at every knot.
+template <int Stride>
+__device__ Section face_section(const float* curve, const float* tab_n, int rows, double length, double z, double scale) {
+    auto manning = [&](int i) { return roughness(Stride == 4 ? curve[4 * i + 3] : tab_n[i], scale); };
     Section s{};
     if (rows == 0 || isnan(z)) return s;
     const float* first = curve;
     if (z <= static_cast<double>(first[0])) {
         s.perimeter = first[2];
         s.area = first[1];
-        s.manning_n = roughness(first[3], scale);
+        s.manning_n = manning(0);
         s.radius = knot_radius(first);
         return s;
     }
-    const int upper = first_at_or_above(curve, 4, rows, z);
-    const float* low = curve + (upper - 1) * 4;
+    const int upper = first_at_or_above(curve, Stride, rows, z);
+    const float* low = curve + (upper - 1) * Stride;
     const double low_radius = knot_radius(low);
     if (upper < rows) {
-        const float* high = curve + upper * 4;
+        const float* high = curve + upper * Stride;
         const double fraction =
             (static_cast<double>(high[0]) - z) / (static_cast<double>(low[0]) - static_cast<double>(high[0]));
         const double high_radius = knot_radius(high);
-        const double lower_n = roughness(low[3], scale);
-        const double upper_n = roughness(high[3], scale);
+        const double lower_n = manning(upper - 1);
+        const double upper_n = manning(upper);
         s.area = static_cast<double>(high[1]) +
                  (static_cast<double>(high[1]) - static_cast<double>(low[1])) * fraction;
         s.perimeter = static_cast<double>(high[2]) +
@@ -196,7 +206,7 @@ __device__ Section face_section(const float* curve, int rows, double length, dou
     s.perimeter = low[2];
     s.area = static_cast<double>(low[1]) + depth * length;
     s.radius = low_radius > 0.0 ? low_radius * s.area / static_cast<double>(low[1]) : depth;
-    s.manning_n = roughness(low[3], scale);
+    s.manning_n = manning(upper - 1);
     return s;
 }
 
@@ -222,16 +232,16 @@ __device__ __forceinline__ double bed_limited_face_stage(double s0, double s1, d
 }
 
 // `swe_elm::ordered_row_product` over `n` terms.
-template <typename Term>
-__device__ __forceinline__ double ordered_row_product(int n, Term term) {
+template <typename Scalar = double, typename Term>
+__device__ __forceinline__ Scalar ordered_row_product(int n, Term term) {
     const int tail = n - n % 4;
-    double dot = 0.0;
+    Scalar dot{};
     for (int i = 0; i < tail; i += 4) {
-        const double even = term(i) + term(i + 2);
-        const double odd = term(i + 1) + term(i + 3);
-        dot += even + odd;
+        const Scalar even = term(i) + term(i + 2);
+        const Scalar odd = term(i + 1) + term(i + 3);
+        dot = dot + (even + odd);
     }
-    for (int i = n - 1; i >= tail; --i) dot += term(i);
+    for (int i = n - 1; i >= tail; --i) dot = dot + term(i);
     return dot;
 }
 
@@ -243,6 +253,7 @@ struct DevMesh {
     int32_t C, P, F, N;
     int32_t local_inertia;
     double gravity;
+    double theta = 1.0;
     double manning_scale;
     const float* cell_min;
     const float* cell_surface;
@@ -260,7 +271,8 @@ struct DevMesh {
     const double* inv_dist;
     const double* inv_length;
     const int32_t* tab_ptr;
-    const float* tab;
+    const float* tab_geom;
+    float* tab_n;
     // Mutable crest tables of an open breach (`fu_gpu_swe_set_cut_faces`): per-face
     // slot into `cut_ptr`/`cut_tab`, -1 where the mesh's own table stands.
     const int32_t* cut_slot;
@@ -312,12 +324,13 @@ __device__ __forceinline__ Section table_section(const DevMesh& m, int f, double
         const int slot = m.cut_slot[f];
         const int start = m.cut_ptr[slot];
         const int rows = m.cut_ptr[slot + 1] - start;
-        return face_section(m.cut_tab + 4 * start, rows, static_cast<double>(m.face_length[f]), z,
+        return face_section<4>(m.cut_tab + 4 * start, nullptr, rows, static_cast<double>(m.face_length[f]), z,
                             m.manning_scale);
     }
     const int start = m.tab_ptr[f];
     const int rows = m.tab_ptr[f + 1] - start;
-    return face_section(m.tab + 4 * start, rows, static_cast<double>(m.face_length[f]), z, m.manning_scale);
+    return face_section<3>(m.tab_geom + 3 * start, m.tab_n + start, rows,
+                           static_cast<double>(m.face_length[f]), z, m.manning_scale);
 }
 
 __device__ __forceinline__ void storage_of(const DevMesh& m, int c, double z, double& volume, double& slope) {
@@ -623,6 +636,12 @@ __global__ void k_normal_depth(DevMesh m, int nb, FuGpuSweBoundaryFace* bnd, con
     bnd[e] = b;
 }
 
+// Accumulate both fits in exactly the scalar grouping, gathering the trace once.
+struct FitPair {
+    double x, y;
+    __device__ FitPair operator+(FitPair other) const { return {x + other.x, y + other.y}; }
+};
+
 // SWE-ELM node velocities from the trace velocity 0.5 carry + 0.5 iterate.
 __global__ void k_node_fit(DevMesh m, const double* carry, const double* iter_nv, double* nodes,
                            const uint8_t* node_mask, int partial) {
@@ -631,13 +650,14 @@ __global__ void k_node_fit(DevMesh m, const double* carry, const double* iter_nv
     if (partial && !node_mask[n]) return;
     const int r0 = m.nfit_ptr[n];
     const int len = m.nfit_ptr[n + 1] - r0;
-    for (int comp = 0; comp < 2; ++comp) {
-        nodes[2 * n + comp] = ordered_row_product(len, [&](int i) {
-            const int face = m.nfit_face[r0 + i];
-            const double trace = 0.5 * carry[face] + 0.5 * iter_nv[face];
-            return m.nfit_weight[2 * (r0 + i) + comp] * trace;
-        });
-    }
+    const FitPair fit = ordered_row_product<FitPair>(len, [&](int i) {
+        const int face = m.nfit_face[r0 + i];
+        const double trace = 0.5 * carry[face] + 0.5 * iter_nv[face];
+        const double* w = m.nfit_weight + 2 * (r0 + i);
+        return FitPair{w[0] * trace, w[1] * trace};
+    });
+    nodes[2 * n] = fit.x;
+    nodes[2 * n + 1] = fit.y;
 }
 
 struct Momentum {
@@ -752,8 +772,55 @@ __device__ Section face_section(const DevMesh& m, const FaceArgs& a, int f) {
     return s;
 }
 
+// B in the pressure equation includes the old stage gradient. Keep the
+// departure itself in d_b: the velocity carried by an interior face uses
+// the whole new gradient, so subtracting the old term back would lose bits.
+__device__ __forceinline__ double pressure_b(const DevMesh& m, int f, const double* prev,
+                                              double seconds, double departure) {
+    if (m.theta == 1.0) return departure;
+    const double drop = prev[m.face_cells[2 * f]] - prev[m.face_cells[2 * f + 1]];
+    return departure + m.gravity * ((1.0 - m.theta) * seconds) * drop * m.inv_dist[f];
+}
+
+// On sweep one, interior stages are still the accepted stages. The face
+// stage cannot exceed the higher side. Only skip a zero-area first knot
+// when the first velocity sample would terminate the trace as stationary.
+// Moving dry fronts still trace and report errors. Never infer dryness from
+// the invert alone, or drop the later tangent fit of a dry face.
+__device__ bool stationary_dry(const DevMesh& m, const FaceArgs& a, int f) {
+    int l = m.face_cells[2 * f], r = m.face_cells[2 * f + 1];
+    if (l >= m.P || r >= m.P || a.face_bnd[f] >= 0 || a.structure[f] || m.cut_slot[f] >= 0) return false;
+    int k = m.tab_ptr[f];
+    if (k == m.tab_ptr[f + 1]) return false;
+    const float* knot = m.tab_geom + 3 * k;
+    double left = 0.5 * a.prev[l] + 0.5 * a.iter[l];
+    double right = 0.5 * a.prev[r] + 0.5 * a.iter[r];
+    if (!(left <= knot[0] && right <= knot[0] && knot[1] == 0.0f && isfinite(m.inv_dist[f]))) return false;
+    int p = m.face_points[2 * f], q = m.face_points[2 * f + 1];
+    double x = 0.5 * a.nodes[2 * p] + 0.5 * a.nodes[2 * q];
+    double y = 0.5 * a.nodes[2 * p + 1] + 0.5 * a.nodes[2 * q + 1];
+    return x * x + y * y < TRACE_EPSILON_SQUARED;
+}
+
+// The step prologue zeroes area, weight and known. Only b and gamma need
+// resetting. Independent face writes permit any order between blocks.
+__global__ void k_pack_momentum(DevMesh m, FaceArgs a, int* faces, int* size) {
+    using Scan = cub::BlockScan<int, BLOCK>;
+    __shared__ typename Scan::TempStorage temp;
+    __shared__ int base;
+    int f = blockIdx.x * BLOCK + threadIdx.x;
+    bool skip = f < m.F && stationary_dry(m, a, f);
+    if (skip) a.b[f] = a.gamma[f] = 0.0;
+    int live = f < m.F && !skip, pos, total;
+    Scan(temp).ExclusiveSum(live, pos, total);
+    if (!threadIdx.x && total) base = atomicAdd(size, total);
+    __syncthreads();
+    if (live) faces[base + pos] = f;
+}
+
 template <bool forced>
-__global__ void k_faces(DevMesh m, FaceArgs a, SweList list, Momentum forcing) {
+__global__ void k_faces(DevMesh m, FaceArgs a, SweList list, Momentum forcing, const int* count = nullptr) {
+    if (count) list.size = *count;
     const int f = list.index();
     if (f < 0) return;
     int sign;
@@ -847,12 +914,15 @@ __global__ void k_faces(DevMesh m, FaceArgs a, SweList list, Momentum forcing) {
             }
         }
     }
-    const double pressure_scale = m.gravity * (a.seconds * a.seconds);
+    const double implicit = m.theta * a.seconds;
+    const double pressure_scale = m.gravity * (implicit * implicit);
     const double weight = ((pressure_scale * s.area) * gamma) * m.inv_dist[f];
     if (!(weight >= 0.0) || isinf(weight)) atomicCAS(a.error, 0, FU_GPU_SWE_ERR_WEIGHT);
     a.b[f] = b;
     a.gamma[f] = gamma;
-    a.known[f] = ((s.area * a.seconds) * gamma) * b;
+    double known = ((s.area * implicit) * gamma) * pressure_b(m, f, a.prev, a.seconds, b);
+    if (m.theta != 1.0) known += ((1.0 - m.theta) * a.seconds) * s.area * a.carry[f];
+    a.known[f] = known;
     a.weight[f] = weight;
 }
 
@@ -866,9 +936,9 @@ __global__ void k_boundary_area(DevMesh m, FaceArgs a, int nb) {
 
 // Compact sweeps refresh only selected faces and prescribed boundaries. Recompute
 // the remaining sections only if a consumer asks for accepted discharges.
-__global__ void k_unselected_area(DevMesh m, FaceArgs a) {
-    const int f = blockIdx.x * BLOCK + threadIdx.x;
-    if (f >= m.F || a.face_mask[f] || a.face_bnd[f] >= 0) return;
+__global__ void k_unselected_area(DevMesh m, FaceArgs a, SweList faces) {
+    const int f = faces.index();
+    if (f < 0 || a.face_mask[f] || a.face_bnd[f] >= 0) return;
     a.area[f] = face_section(m, a, f).area;
 }
 
@@ -889,6 +959,8 @@ __global__ void k_fan_breaks(DevMesh m, FaceArgs a, const uint8_t* mask, uint8_t
 
 #include "swe_pressure.cuh"
 #include "swe_jacobi.cuh"
+#include "trial_reciprocal.cuh"
+#include "swe_jacobi_f32.cuh"
 
 // Inner Newton assembly of the masked full-size system and the residual depth of each wet row.
 // The product of the hydraulic matrix with the iterate follows `native_pressure_product`: the
@@ -902,11 +974,10 @@ __global__ void k_fan_breaks(DevMesh m, FaceArgs a, const uint8_t* mask, uint8_t
 //  - legacy floor: 1 / max(slope, 0.1 area), the weight of the engine's own residual depth;
 //  - row sum and Schur-Collatz: 1 / (slope - rounding margin), or -1 without a margin.
 __global__ void k_assemble(Pressure a, SweList cells, const double* iter, double* metric, int32_t* error,
-                           int cert_mode, bool first) {
+                           int cert_mode, bool first, bool opening) {
     const int i = cells.index();
     if (i < 0) return;
     if (!a.active(i)) { metric[i] = -1.0; return; }
-    if (first) a.prepare(i);
     const DevMesh& m = a.m;
     const int d = m.upper_row_ptr[i];
     const int end = m.upper_row_ptr[i + 1];
@@ -915,9 +986,25 @@ __global__ void k_assemble(Pressure a, SweList cells, const double* iter, double
     const double s = iter[i];
     double volume, slope;
     storage_of(m, i, s, volume, slope);
-    double product = ordered_row_product(end - d, [&](int k) { return (k ? a.edge(i, d + k) : a.hyd[i]) * iter[m.upper_col[d + k]]; });
-    for (int l = m.lower_ptr[i]; l < m.lower_ptr[i + 1]; ++l) {
-        product += a.edge(m.lower_row[l], m.lower_slot[l]) * iter[m.lower_row[l]];
+    if (first) {
+        // Physical iterates are copied from prev on entry. k_ghosts writes ghosts only.
+        double previous = volume;
+        if (!opening) {
+            double unused;
+            storage_of(m, i, a.prev[i], previous, unused);
+        }
+        a.prepare(i, previous);
+    }
+    // All incident hydraulic weights are nonnegative. A zero sum makes every
+    // upper and reflected term zero, including multi-face pairs.
+    double product = 0.0;
+    if (a.hyd[i] != 0.0) {
+        product = ordered_row_product(end - d, [&](int k) {
+            return (k ? a.edge(i, d + k) : a.hyd[i]) * iter[m.upper_col[d + k]];
+        });
+        for (int l = m.lower_ptr[i]; l < m.lower_ptr[i + 1]; ++l) {
+            product += a.edge(m.lower_row[l], m.lower_slot[l]) * iter[m.lower_row[l]];
+        }
     }
     a.diag[i] = a.hyd[i] + slope;
     const double r = (a.target[i] - volume) - product;
@@ -1060,14 +1147,14 @@ __device__ __forceinline__ bool face_selected(int f, const uint8_t* face_mask, i
 
 // Normal velocities of this sweep's faces from the corrected stages.
 __global__ void k_velocity(DevMesh m, const int32_t* face_bnd, const FuGpuSweBoundaryFace* bnd,
-                           const double* iter, const double* area, const double* b, const double* gamma,
-                           const uint8_t* face_mask, double* iter_nv, double seconds, int partial, SweList list) {
+                           const double* prev, const double* iter, const double* area, const double* b,
+                           const double* gamma, const uint8_t* face_mask, double* iter_nv, const double* carry,
+                           double* stage_mean, double seconds, int partial, SweList list) {
     const int f = list.index();
     if (f < 0 || !face_selected(f, face_mask, partial)) return;
     const double s0 = iter[m.face_cells[2 * f]];
     const double s1 = iter[m.face_cells[2 * f + 1]];
     const double g = gamma[f];
-    const double gravity_step = m.gravity * seconds;
     int sign;
     const bool perimeter = boundary_cell(m, f, sign) >= 0;
     const int e = face_bnd[f];
@@ -1082,11 +1169,19 @@ __global__ void k_velocity(DevMesh m, const int32_t* face_bnd, const FuGpuSweBou
         velocity = 0.0;
     } else if (kind == FU_GPU_SWE_BC_NORMAL && g == 0.0) {
         velocity = 0.0;
-    } else if (kind == FU_GPU_SWE_BC_STAGE && s0 == s1 && g == 0.0) {
-        velocity = b[f] * 0.0;
     } else {
+        // Fit the terminal field to the full new gradient, even on a stage
+        // line. Only after that fit does the line take the transport mean.
         const double gradient = (s1 - s0) * m.inv_dist[f];
-        velocity = (gradient * -gravity_step + b[f]) * g;
+        velocity = (gradient * -(m.gravity * seconds) + b[f]) * g;
+        if (kind == FU_GPU_SWE_BC_STAGE) {
+            if (s0 == s1 && g == 0.0) velocity = b[f] * 0.0;
+            if (m.theta != 1.0) {
+                const double start = pressure_b(m, f, prev, seconds, b[f]);
+                const double solved = (gradient * -(m.gravity * (m.theta * seconds)) + start) * g;
+                stage_mean[e] = m.theta * solved + (1.0 - m.theta) * carry[f];
+            }
+        }
     }
     iter_nv[f] = velocity;
 }
@@ -1155,6 +1250,13 @@ __device__ void fan_average(const DevMesh& m, int s0, int n, const double* mid, 
         weight += w;
         sx += vx * w;
         sy += vy * w;
+    }
+    // Dry stationary sectors have zero sums. Test the actual components so
+    // tangential motion on a dry face survives, as do the signs of both zeros.
+    if (sx == 0.0 && sy == 0.0 && weight > 0.0 && isfinite(weight)) {
+        x = sx;
+        y = sy;
+        return;
     }
     x = sx / weight;
     y = sy / weight;
@@ -1247,13 +1349,15 @@ __global__ void k_accept_cells(DevMesh m, double* stage) {
 }
 
 // Walls and structure connection faces of the accepted state carry no velocity.
-__global__ void k_accept_faces(DevMesh m, const int32_t* face_bnd, const FuGpuSweBoundaryFace* bnd, double* nv) {
+__global__ void k_accept_faces(DevMesh m, const int32_t* face_bnd, const FuGpuSweBoundaryFace* bnd,
+                               const double* stage_mean, double* nv) {
     const int f = blockIdx.x * blockDim.x + threadIdx.x;
     if (f >= m.F) return;
     int sign;
     if (boundary_cell(m, f, sign) < 0) return;
     const int e = face_bnd[f];
     if (e < 0 || bnd[e].kind == FU_GPU_SWE_BC_CONNECTION) nv[f] = 0.0;
+    else if (m.theta != 1.0 && bnd[e].kind == FU_GPU_SWE_BC_STAGE) nv[f] = stage_mean[e];
 }
 
 // Boundary carry: discharge over section for stage and normal-depth faces after the warm-up.
@@ -1333,24 +1437,41 @@ __global__ void k_expand_boundary(DevMesh m, uint8_t* marked, uint8_t* face_mask
 
 // Discharge frozen on the faces leaving the selection.
 __global__ void k_freeze(DevMesh m, const uint8_t* old_mask, const uint8_t* new_mask, const double* iter,
-                         const double* area, const double* b, const double* gamma, double* frozen, double seconds,
-                         int partial) {
+                         const double* prev, const double* carry, const double* area, const double* b,
+                         const double* gamma, double* frozen, double seconds, int partial) {
     const int f = blockIdx.x * blockDim.x + threadIdx.x;
     if (f >= m.F) return;
     if (!face_selected(f, old_mask, partial) || new_mask[f]) return;
     const double s0 = iter[m.face_cells[2 * f]];
     const double s1 = iter[m.face_cells[2 * f + 1]];
     const double gradient = (s1 - s0) * m.inv_dist[f];
-    frozen[f] = ((gradient * -(m.gravity * seconds) + b[f]) * gamma[f]) * area[f];
+    const double start = pressure_b(m, f, prev, seconds, b[f]);
+    const double solved = (gradient * -(m.gravity * (m.theta * seconds)) + start) * gamma[f];
+    const double mean = m.theta == 1.0 ? solved : m.theta * solved + (1.0 - m.theta) * carry[f];
+    frozen[f] = mean * area[f];
 }
 
 // The values the host asked for of the accepted step: stages of cells, normal velocities of faces, and
 // the accepted and reference stage of the correction cell.
 __global__ void k_watch(int cells, int faces, const int32_t* ids, const double* stage, const double* nv,
-                        const double* reference, int correction, double* out) {
+                        const double* reference, int correction, double* out, DevMesh m, FaceArgs a,
+                        bool sections, bool compact, const double* carry) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < cells) out[i] = stage[ids[i]];
     if (i < faces) out[cells + i] = nv[ids[cells + i]];
+    if (sections) {
+        // Match read_sections without materializing every unselected area. Prescribed
+        // boundaries have already been refreshed by k_boundary_area.
+        double* extra = out + size_t(cells) + faces + 2;
+        if (i < cells) extra[i] = reference[ids[i]];
+        if (i < faces) {
+            const int f = ids[cells + i];
+            extra[cells + i] = compact && !a.face_mask[f] && a.face_bnd[f] < 0
+                                   ? face_section(m, a, f).area
+                                   : a.area[f];
+            if (carry) extra[size_t(cells) + faces + i] = carry[f];
+        }
+    }
     if (i == 0) {
         out[cells + faces] = correction >= 0 ? stage[correction] : NAN;
         out[cells + faces + 1] = correction >= 0 ? reference[correction] : NAN;
@@ -1400,6 +1521,9 @@ struct FuGpuSweHandle {
     double* d_prev_nv = nullptr;   // accepted normal velocity (F)
     double* d_iter_nv = nullptr;
     double* d_carry = nullptr;
+    // The carried velocity before the last step, for fu_gpu_swe_undo_step (null until asked for).
+    double* d_carry_start = nullptr;
+    bool can_undo = false;  // a step was taken since the last undo
     double* d_mid_prev = nullptr;  // 4F
     double* d_mid_iter = nullptr;
     double* d_nodev_prev = nullptr; // 2 * fan slots
@@ -1436,6 +1560,8 @@ struct FuGpuSweHandle {
     int32_t* h_grp_entry = nullptr;
     int32_t* d_grp_entry = nullptr;
     double* d_nd_stage = nullptr;
+    double* d_stage_mean = nullptr;
+    int32_t stage_mean_capacity = 0;
     uint8_t* d_structure = nullptr;        // F: structure connection perimeter faces of the step
     int32_t* d_structure_list = nullptr;
     int32_t structure_capacity = 0;
@@ -1450,6 +1576,8 @@ struct FuGpuSweHandle {
 
     // The step values the host asked for (fu_gpu_swe_set_watch).
     int32_t watch_cells = 0, watch_faces = 0;
+    bool watch_sections = false, watch_carry = false;
+    size_t watch_values = 0;
     int32_t* d_watch_ids = nullptr;
     double* d_watch = nullptr;
     double* h_watch = nullptr;   // pinned
@@ -1460,9 +1588,17 @@ struct FuGpuSweHandle {
 
     int reduce_blocks = 1;
 
-    bool compact = true, fused = false;
+    bool compact = true, fused = false, sparse = true;
+    bool assembled_warmup = false;  // fused request that switched to Jacobi before using AMG
+    bool try_sparse_faces = true;
+    uint64_t face_probes = 0, face_skips = 0, packed_solves = 0, skipped_tiles = 0;
     bool last_step_compact = false;  // accepted interior sections need a lazy refresh
     Cg cg{};
+    bool fp32_ir = false;
+    IrCg ir{};
+    uint64_t ir_attempts = 0, ir_certified = 0, ir_iters = 0, ir_checks = 0;
+    uint64_t ir_range = 0, ir_stall = 0, ir_cap = 0, ir_miss = 0;
+    double ir_ms = 0.0;
     int hold = 0;
     uint64_t attempts = 0, fallbacks = 0, certified = 0, cg_iters = 0;
     std::vector<uint64_t> mesh_key;
@@ -1479,6 +1615,7 @@ struct FuGpuSweHandle {
     // Certified stop of the pressure solves (`SweCertSettings`). `cert_tol` = 0 is the earlier
     // solve: the relative 2-norm tolerance only.
     double cert_tol = 0.0;           // ft
+    double pressure_tol = 0.0;       // relative residual, for the diagnostics
     double cert_vtol = 0.0;          // ft/s
     int32_t cert_mode = 0;           // fu_agmg_internal::FU_CERT_*
     bool cert_enclosure = false;     // `cert_mode` is Schur-Collatz and each solution is checked
@@ -1541,7 +1678,7 @@ std::vector<std::pair<const void*, size_t>> static_arrays(const FuGpuSweMeshDesc
         {mesh.ring_face, ring * 4}, {mesh.ring_orient, ring * 4}, {mesh.face_cells, F * 8},
         {mesh.face_points, F * 8}, {mesh.face_normal, F * 16}, {mesh.face_length, F * 4},
         {mesh.face_min_elev, F * 4}, {mesh.face_inv_dist, F * 8}, {mesh.face_tab_ptr, (F + 1) * 4},
-        {mesh.face_tab, static_cast<size_t>(mesh.face_tab_ptr[F]) * 16}, {mesh.tangent_face, F * 24},
+        {mesh.face_tab, static_cast<size_t>(mesh.face_tab_ptr[F]) * 12}, {mesh.tangent_face, F * 24},
         {mesh.tangent_coef, F * 48}, {mesh.boundary_side, F * 4}, {mesh.upper_row_ptr, (P + 1) * 4},
         {mesh.face_upper_slot, F * 4}, {mesh.upper_col_idx, static_cast<size_t>(mesh.upper_nnz) * 4}};
     if (!mesh.local_inertia) {
@@ -1689,12 +1826,12 @@ void release(FuGpuSweHandle* h) {
         fu_agmg_internal::policy_stats(h->agmg, &s);
         std::fprintf(stderr,
                      "[gpu-swe-diag] steps=%llu sweeps=%llu pressure_solves=%llu krylov=%llu limited_steps=%llu "
-                     "step_ms=%.1f solve_ms=%.1f refresh_ms=%.1f cert_mode=%d cert_tol=%.3e min_step_tol=%.3e "
+                     "step_ms=%.1f solve_ms=%.1f refresh_ms=%.1f rel_tol=%.0e cert_mode=%d cert_tol=%.3e min_step_tol=%.3e "
                      "min_dist=%.3f inexact=%d cert_stops=%llu accept(norm,cert,both,none)=%llu,%llu,%llu,%llu "
                      "rebuilds(wet,dt,iters)=%llu,%llu,%llu galerkin=%llu\n",
                      (unsigned long long)h->steps, (unsigned long long)h->sweeps, (unsigned long long)h->solves,
                      (unsigned long long)h->krylov, (unsigned long long)h->limited_steps, h->step_ms, h->solve_ms,
-                     h->refresh_ms, h->cert_tol > 0.0 ? h->cert_mode : -1, h->cert_tol, h->min_step_tol,
+                     h->refresh_ms, h->pressure_tol, h->cert_tol > 0.0 ? h->cert_mode : -1, h->cert_tol, h->min_step_tol,
                      h->max_inv_dist > 0.0 ? 1.0 / h->max_inv_dist : 0.0, h->inexact ? 1 : 0,
                      (unsigned long long)fu_agmg_internal::certified_stops(h->agmg),
                      (unsigned long long)s.accept_norm_only, (unsigned long long)s.accept_cert_only,
@@ -1709,10 +1846,21 @@ void release(FuGpuSweHandle* h) {
         }
     }
     if (h->diag) {
+        std::fprintf(stderr, "[gpu-swe-sparse] face_probes=%llu skipped_faces=%llu packed_solves=%llu skipped_tiles=%llu\n",
+                     (unsigned long long)h->face_probes, (unsigned long long)h->face_skips,
+                     (unsigned long long)h->packed_solves, (unsigned long long)h->skipped_tiles);
         std::fprintf(stderr, "[gpu-swe-compact] sweeps=%llu cg_attempts=%llu certified=%llu cg_iters=%llu amg=%llu\n",
                      (unsigned long long)h->compact_sweeps, (unsigned long long)h->attempts,
                      (unsigned long long)h->certified, (unsigned long long)h->cg_iters,
                      (unsigned long long)h->fallbacks);
+    }
+    if (h->diag && h->fp32_ir) {
+        std::fprintf(stderr, "[gpu-swe-ir] attempts=%llu certified=%llu fallbacks=%llu iters=%llu "
+                     "checks=%llu misses=%llu range=%llu stall=%llu cap=%llu ms=%.3f\n",
+                     (unsigned long long)h->ir_attempts, (unsigned long long)h->ir_certified,
+                     (unsigned long long)(h->ir_attempts - h->ir_certified), (unsigned long long)h->ir_iters,
+                     (unsigned long long)h->ir_checks, (unsigned long long)h->ir_miss, (unsigned long long)h->ir_range,
+                     (unsigned long long)h->ir_stall, (unsigned long long)h->ir_cap, h->ir_ms);
     }
     if (h->diag && h->jacobi && h->agmg) {
         const auto j = fu_agmg_internal::jacobi_stats(h->agmg);
@@ -1733,6 +1881,8 @@ void release(FuGpuSweHandle* h) {
     if (h->h_grp_entry) cudaFreeHost(h->h_grp_entry);
     if (h->h_argmax) cudaFreeHost(h->h_argmax);
     if (h->h_count) cudaFreeHost(h->h_count);
+    if (h->d_watch_ids) cudaFree(h->d_watch_ids);
+    if (h->d_watch) cudaFree(h->d_watch);
     if (h->h_watch) cudaFreeHost(h->h_watch);
     if (h->stream) cudaStreamDestroy(h->stream);
     delete h;
@@ -1761,13 +1911,20 @@ int32_t count(FuGpuSweHandle* h, int n, const uint8_t* flags, int64_t& out) {
     return FU_GPU_AGMG_OK;
 }
 
+bool jacobi_requested(const fu_env::Reader& env) {
+    std::string v;
+    return env.text("FAST_UNSTEADY_GPU_PRECOND", v) && (v == "jacobi" || v == "auto");
+}
+
 // Settings of the certified stop. A value that cannot be read is refused, so a run never uses a
 // stop other than the one it names.
 bool read_cert_settings(FuGpuSweHandle* h) {
     using fu_env::Low;
     constexpr double ANY = std::numeric_limits<double>::max();
     fu_env::Reader env;
-    bool on = true;
+    // On by default only with Jacobi, whose tolerances are its own. Its estimate, and either rule
+    // ending a solve by itself, are too loose for multigrid (`SWE_PRESSURE_TOL`).
+    bool on = jacobi_requested(env);
     env.flag("FAST_UNSTEADY_GPU_SWE_CERT_STOP", on);
     double tol = SWE_CERT_TOL;
     env.real("FAST_UNSTEADY_GPU_SWE_CERT_TOL", Low::Excluded, 0.0, ANY, tol);
@@ -1791,16 +1948,20 @@ bool read_precond_settings(FuGpuSweHandle* h) {
     std::string v;
     if (env.text("FAST_UNSTEADY_GPU_PRECOND", v) && v != "amg" && v != "jacobi" && v != "auto")
         env.refuse("FAST_UNSTEADY_GPU_PRECOND", "amg, jacobi or auto");
-    h->jacobi = v == "jacobi" || v == "auto";
+    h->jacobi = jacobi_requested(env);
     h->compact = true;
     env.flag("FAST_UNSTEADY_GPU_SWE_COMPACT", h->compact);
+    env.flag("FAST_UNSTEADY_GPU_SWE_SPARSE", h->sparse);
+    h->sparse &= h->compact;
     if (h->jacobi && !env.text("FAST_UNSTEADY_GPU_SWE_CERT_MODE", v))
         h->cert_mode = fu_agmg_internal::FU_CERT_SCHUR_COLLATZ;
     h->jacobi_opts.tighten = h->cert_tol > 0 && h->cert_mode == fu_agmg_internal::FU_CERT_SCHUR_COLLATZ
                                  ? 1.0 : SWE_JACOBI_TIGHTEN;
     env.real("FAST_UNSTEADY_GPU_JACOBI_TIGHTEN", fu_env::Low::Excluded, 0.0, 1.0, h->jacobi_opts.tighten);
-    h->fused = false;
+    env.flag("FAST_UNSTEADY_GPU_SWE_FP32_IR", h->fp32_ir);
+    h->fused = h->fp32_ir;
     env.flag("FAST_UNSTEADY_GPU_SWE_FUSED", h->fused);
+    if (h->fp32_ir && !h->fused) env.refuse("FAST_UNSTEADY_GPU_SWE_FP32_IR", "SWE_FUSED enabled");
     env.integer("FAST_UNSTEADY_GPU_JACOBI_MAX_ITERS", 1, 100000, h->jacobi_opts.max_iters);
     if (!env.ok()) {
         set_swe_error(&h->last_error, env.error());
@@ -1812,6 +1973,20 @@ bool read_precond_settings(FuGpuSweHandle* h) {
         return false;
     }
     return true;
+}
+
+// Relative residual tolerance of the session's solver. A tolerance the caller names stands.
+bool read_pressure_tol(FuGpuSweHandle* h, double& tol) {
+    fu_env::Reader env;
+    std::string v;
+    if (env.text("FAST_UNSTEADY_GPU_AMG_TOL", v) && !v.empty()) {
+        env.real("FAST_UNSTEADY_GPU_AMG_TOL", fu_env::Low::Excluded, 0.0, std::numeric_limits<double>::max(), tol);
+    } else if (!h->jacobi && h->cert_tol == 0.0 && (!(tol > 0.0) || tol == AGMG_DEFAULT_TOL)) {
+        tol = SWE_PRESSURE_TOL;
+    }
+    h->pressure_tol = tol;
+    if (!env.ok()) set_swe_error(&h->last_error, env.error());
+    return env.ok();
 }
 
 const char* device_error_text(int32_t code) {
@@ -1877,8 +2052,9 @@ int32_t expand(FuGpuSweHandle* h, int64_t cap, bool freeze, double seconds) {
     if (total > cap) return FU_GPU_AGMG_OK;
     // Accept the subset.
     if (freeze) {
-        k_freeze<<<gf, BLOCK, 0, h->stream>>>(m, h->d_face_mask, h->d_new_face_mask, h->d_iter, h->d_area, h->d_b,
-                                               h->d_gamma, h->d_frozen, seconds, h->partial);
+        k_freeze<<<gf, BLOCK, 0, h->stream>>>(m, h->d_face_mask, h->d_new_face_mask, h->d_iter, h->d_prev,
+                                               h->d_carry, h->d_area, h->d_b, h->d_gamma, h->d_frozen, seconds,
+                                               h->partial);
         SWE_TRY(&h->last_error, cudaPeekAtLastError());
     }
     SWE_TRY(&h->last_error, cudaMemcpyAsync(h->d_face_mask, h->d_new_face_mask, m.F, cudaMemcpyDeviceToDevice, h->stream));
@@ -1919,9 +2095,68 @@ int32_t compact_selection(FuGpuSweHandle* h) {
     return FU_GPU_AGMG_OK;
 }
 
-// The caller materializes CSR only on a miss, and retries the unchanged right side
-// from zero with the multigrid solver. A failed correction never touches the stage.
-int32_t try_jacobi(FuGpuSweHandle* h, Pressure a, SweList cells, double tol, int& iters,
+// Private trial. No materialization, state update or change to the incoming
+// certificate weights until the stored FP64 solution has passed the same
+// directed enclosure used by the full-precision solver.
+int32_t try_ir(FuGpuSweHandle* h, Pressure a, SweList cells, Cg g, double tol,
+               int packed_tiles, int& iters, const double*& solution) {
+    const int full = blocks_for(a.m.P), gr = blocks_for(cells.size);
+    const int tiles = cells.ids ? h->n_tiles : full;
+    const int* ids = cells.ids ? h->d_tiles : g.packed;
+    const auto stream = h->stream;
+    ++h->ir_attempts;
+    for (int pass = 0; pass < 2; ++pass) {
+        const int cap = std::min(48, h->jacobi_opts.max_iters - iters);
+        if (cap <= 0) { ++h->ir_cap; break; }
+        // Keep the tile count from k_cg_start, including on the second pass.
+        CgControl initial{};
+        initial.tiles = packed_tiles;
+        SWE_TRY(&h->last_error, cudaMemcpyAsync(g.ctl, &initial, sizeof(initial), cudaMemcpyHostToDevice, stream));
+        k_ir_start<<<gr, BLOCK, 0, stream>>>(a, cells, g, h->ir, pass == 0);
+        SWE_TRY(&h->last_error, cudaPeekAtLastError());
+        CgControl ctl{};
+        for (int k = 0; k <= cap; k += 8) {
+            for (int j = k; j < k + 8 && j <= cap; ++j) {
+                k_ir_dots<<<tiles, BLOCK, 0, stream>>>(a, g, h->ir, ids);
+                k_ir_reduce<<<1, BLOCK, 0, stream>>>(g, full, cap);
+                if (j < cap) k_ir_update<<<gr, BLOCK, 0, stream>>>(a, cells, g, h->ir);
+            }
+            SWE_TRY(&h->last_error, cudaPeekAtLastError());
+            SWE_TRY(&h->last_error, cudaMemcpyAsync(&ctl, g.ctl, sizeof(ctl), cudaMemcpyDeviceToHost, stream));
+            SWE_TRY(&h->last_error, cudaStreamSynchronize(stream));
+            if (ctl.status) break;
+        }
+        iters += ctl.steps;
+        h->ir_iters += ctl.steps;
+        if (ctl.status != 1) {
+            if (ctl.bad == IR_CAP) ++h->ir_cap;
+            else if (ctl.bad == IR_RANGE) ++h->ir_range;
+            else ++h->ir_stall;
+            break;
+        }
+        k_ir_accumulate<<<gr, BLOCK, 0, stream>>>(a, cells, g, h->ir);
+        Pressure verify = a;
+        verify.inv = g.w;
+        k_true_residual<<<gr, BLOCK, 0, stream>>>(verify, cells, g);
+        k_spmv_dots<true><<<tiles, BLOCK, 0, stream>>>(verify, g, ids);
+        k_cg_reduce<true><<<1, BLOCK, 0, stream>>>(g, full, tol, cap);
+        SWE_TRY(&h->last_error, cudaPeekAtLastError());
+        SWE_TRY(&h->last_error, cudaMemcpyAsync(&ctl, g.ctl, sizeof(ctl), cudaMemcpyDeviceToHost, stream));
+        SWE_TRY(&h->last_error, cudaStreamSynchronize(stream));
+        ++h->ir_checks;
+        if (ctl.status == 2) {
+            ++h->ir_certified;
+            solution = g.x;
+            break;
+        }
+        ++h->ir_miss;
+    }
+    return FU_GPU_AGMG_OK;
+}
+
+// The caller materializes CSR only on a miss and retries the unchanged
+// right side. A failed correction never touches the stage.
+int32_t try_jacobi(FuGpuSweHandle* h, Pressure a, SweList cells, double tol, bool warmup, int& iters,
                     const double*& solution) {
     if (h->hold > 0) { --h->hold; return FU_GPU_AGMG_OK; }
     ++h->attempts;
@@ -1934,54 +2169,102 @@ int32_t try_jacobi(FuGpuSweHandle* h, Pressure a, SweList cells, double tol, int
     g.x = g.s + n;
     g.sc = g.x + n;
     g.walk = g.sc + n;
+    // The assembly argmax has consumed these P entries. The next assembly
+    // or correction overwrites them after this solve, including on fallback.
+    g.inv_sc = h->d_metric;
     int gr = blocks_for(cells.size), full = blocks_for(n);
     int tiles = cells.ids ? h->n_tiles : full;
-    const int* ids = cells.ids ? h->d_tiles : nullptr;
+    // The partial-grid tile list must survive successive Newton solves. Only
+    // borrow that storage on a full grid. The original sum slots stay fixed.
+    if (h->sparse && !a.selected && !a.m.local_inertia && !h->forced && a.m.F >= 4096 &&
+        h->try_sparse_faces) g.packed = h->d_tiles;
+    const int* ids = cells.ids ? h->d_tiles : g.packed;
     auto stream = h->stream;
+    SWE_TRY(&h->last_error, cudaMemsetAsync(g.ctl, 0, sizeof(CgControl), stream));
     k_cg_start<<<gr, BLOCK, 0, stream>>>(a, cells, g);
     SWE_TRY(&h->last_error, cudaPeekAtLastError());
-    k_cg_walk<<<gr, BLOCK, 0, stream>>>(a, cells, g, h->d_metric);
-    SWE_TRY(&h->last_error, cudaPeekAtLastError());
-    ArgMax walk{};
-    int rc = argmax(h, cells.size, h->d_metric, walk, cells.ids);
-    if (rc != FU_GPU_AGMG_OK) return rc;
     const double gate = h->fallbacks ? 0.945 : 0.965;
-    if (walk.value <= gate * gate) {
-        SWE_TRY(&h->last_error, cudaMemsetAsync(g.ctl, 0, sizeof(CgControl), stream));
-        if (ids) SWE_TRY(&h->last_error, cudaMemsetAsync(g.sums, 0, full * sizeof(CgSums), stream));
-        const int cap = h->jacobi_opts.max_iters;
-        CgControl ctl{};
-        for (int k = 0; k <= cap; k += 4) {
-            for (int j = k; j < k + 4 && j <= cap; ++j) {
-                k_spmv_dots<false><<<tiles, BLOCK, 0, stream>>>(a, g, ids);
-                SWE_TRY(&h->last_error, cudaPeekAtLastError());
-                k_cg_reduce<false><<<1, BLOCK, 0, stream>>>(g, full, tol, cap);
-                SWE_TRY(&h->last_error, cudaPeekAtLastError());
-                if (j < cap) {
-                    k_cg_update<<<gr, BLOCK, 0, stream>>>(a, cells, g);
-                    SWE_TRY(&h->last_error, cudaPeekAtLastError());
+    if (cells.ids) SWE_TRY(&h->last_error, cudaMemsetAsync(g.sums, 0, full * sizeof(CgSums), stream));
+    if (h->fp32_ir) {
+        // The fused first FP64 product owns the walk test for both paths.
+        // No update has run. Preserve its packed list and global reduction slots.
+        k_spmv_dots<false, true><<<tiles, BLOCK, 0, stream>>>(a, g, ids, gate * gate);
+        SWE_TRY(&h->last_error, cudaPeekAtLastError());
+        CgControl first{};
+        SWE_TRY(&h->last_error, cudaMemcpyAsync(&first, g.ctl, sizeof(first), cudaMemcpyDeviceToHost, stream));
+        SWE_TRY(&h->last_error, cudaStreamSynchronize(stream));
+        if (!first.rejected) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto rc = try_ir(h, a, cells, g, tol, first.tiles, iters, solution);
+            h->ir_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            if (rc != FU_GPU_AGMG_OK) return rc;
+            h->cg_iters += iters;
+            if (solution) {
+                if (g.packed) {
+                    ++h->packed_solves;
+                    h->skipped_tiles += full - first.tiles;
                 }
+                ++h->certified;
+                return FU_GPU_AGMG_OK;
             }
-            k_true_residual<<<gr, BLOCK, 0, stream>>>(a, cells, g);
+            // Restart from the original system. Reset the packing counter
+            // before k_cg_start repopulates the list and computes inv_sc.
+            SWE_TRY(&h->last_error, cudaMemsetAsync(g.ctl, 0, sizeof(CgControl), stream));
+            k_cg_start<<<gr, BLOCK, 0, stream>>>(a, cells, g);
             SWE_TRY(&h->last_error, cudaPeekAtLastError());
-            k_spmv_dots<true><<<tiles, BLOCK, 0, stream>>>(a, g, ids);
-            SWE_TRY(&h->last_error, cudaPeekAtLastError());
-            k_cg_reduce<true><<<1, BLOCK, 0, stream>>>(g, full, tol, cap);
-            SWE_TRY(&h->last_error, cudaPeekAtLastError());
-            SWE_TRY(&h->last_error, cudaMemcpyAsync(&ctl, g.ctl, sizeof(ctl), cudaMemcpyDeviceToHost, stream));
-            SWE_TRY(&h->last_error, cudaStreamSynchronize(stream));
-            if (ctl.status) break;
-        }
-        iters = ctl.steps;
-        h->cg_iters += ctl.steps;
-        if (ctl.status == 2) {
-            ++h->certified;
-            solution = g.x;
-            return FU_GPU_AGMG_OK;
         }
     }
-    ++h->fallbacks;
-    h->hold = 19;
+    const int cap = h->jacobi_opts.max_iters;
+    CgControl ctl{};
+    for (int k = 0; k <= cap; k += 4) {
+        for (int j = k; j < k + 4 && j <= cap; ++j) {
+            if (j == 0) {
+                k_spmv_dots<false, true><<<tiles, BLOCK, 0, stream>>>(a, g, ids, gate * gate);
+            } else {
+                k_spmv_dots<false><<<tiles, BLOCK, 0, stream>>>(a, g, ids);
+            }
+            SWE_TRY(&h->last_error, cudaPeekAtLastError());
+            k_cg_reduce<false><<<1, BLOCK, 0, stream>>>(g, full, tol, cap);
+            SWE_TRY(&h->last_error, cudaPeekAtLastError());
+            if (j < cap) {
+                k_cg_update<<<gr, BLOCK, 0, stream>>>(a, cells, g);
+                SWE_TRY(&h->last_error, cudaPeekAtLastError());
+            }
+        }
+        k_true_residual<<<gr, BLOCK, 0, stream>>>(a, cells, g);
+        SWE_TRY(&h->last_error, cudaPeekAtLastError());
+        k_spmv_dots<true><<<tiles, BLOCK, 0, stream>>>(a, g, ids);
+        SWE_TRY(&h->last_error, cudaPeekAtLastError());
+        k_cg_reduce<true><<<1, BLOCK, 0, stream>>>(g, full, tol, cap);
+        SWE_TRY(&h->last_error, cudaPeekAtLastError());
+        SWE_TRY(&h->last_error, cudaMemcpyAsync(&ctl, g.ctl, sizeof(ctl), cudaMemcpyDeviceToHost, stream));
+        SWE_TRY(&h->last_error, cudaStreamSynchronize(stream));
+        if (ctl.status == CgControl::retry_exact) {
+            // No update was made at the ambiguous stop. Repeat this product
+            // using the original divisions, retaining the same recurrence.
+            ctl.status = 0;
+            g.inv_sc = nullptr;
+            SWE_TRY(&h->last_error, cudaMemcpyAsync(g.ctl, &ctl, sizeof(ctl), cudaMemcpyHostToDevice, stream));
+            k = ctl.steps - 4; // the loop increments by four
+            continue;
+        }
+        if (ctl.status) break;
+    }
+    if (g.packed) {
+        ++h->packed_solves;
+        h->skipped_tiles += full - ctl.tiles;
+    }
+    iters += ctl.steps;
+    h->cg_iters += ctl.steps;
+    if (ctl.status == 2) {
+        ++h->certified;
+        solution = g.x;
+        return FU_GPU_AGMG_OK;
+    }
+    if (!warmup || h->fallbacks) {
+        ++h->fallbacks;
+        h->hold = 19;
+    }
     return FU_GPU_AGMG_OK;
 }
 
@@ -2020,8 +2303,8 @@ struct FuGpuSweState {
     std::vector<double> data;
     fu_agmg_internal::JacobiSeed seed;
     int device, mode, cap;
-    bool fused, inexact;
-    double gravity, manning, tol, vtol, tighten;
+    bool fused, assembled_warmup, inexact;
+    double gravity, manning, theta, tol, vtol, tighten;
 };
 
 namespace {
@@ -2115,6 +2398,21 @@ int32_t transfer_snapshot(FuGpuSweHandle* h, const double* input, double* output
 
 extern "C" {
 
+// A matrix-free rejection during warm-up must not discard the prefix's
+// ability to fork. Hand the original RHS to assembled Jacobi *before* AMG
+// builds any hierarchy. Stay on this path so every subsequent solver hint
+// and correction can be restored by the existing Jacobi snapshot.
+static int32_t select_warmup_jacobi(FuGpuSweHandle* h) {
+    if (!h->d_values) {
+        const int32_t rc = dev_alloc(h, &h->d_values, h->nnz);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+    }
+    fu_agmg_internal::set_jacobi(h->agmg, h->jacobi_opts);
+    h->assembled_warmup = true;
+    if (h->diag) std::fprintf(stderr, "[gpu-swe-fork] selected assembled Jacobi after fused rejection\n");
+    return FU_GPU_AGMG_OK;
+}
+
 FU_GPU_AGMG_API int32_t fu_gpu_swe_export_state(FuGpuSweHandle* h, FuGpuSweState** out) {
     if (!out) return FU_GPU_AGMG_ERR_INVALID_ARG;
     *out = nullptr;
@@ -2129,6 +2427,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_export_state(FuGpuSweHandle* h, FuGpuSweState
         state->mesh_key = h->mesh_key;
         state->device = h->device_id;
         state->gravity = h->m.gravity;
+        state->theta = h->m.theta;
         state->manning = h->m.manning_scale;
         state->mode = h->cert_mode;
         state->tol = h->cert_tol;
@@ -2137,9 +2436,10 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_export_state(FuGpuSweHandle* h, FuGpuSweState
         state->cap = h->jacobi_opts.max_iters;
         state->tighten = h->jacobi_opts.tighten;
         state->fused = h->fused;
+        state->assembled_warmup = h->assembled_warmup;
         state->data.resize(snapshot_size(h));
         int rc = transfer_snapshot(h, nullptr, state->data.data());
-        if (rc == FU_GPU_AGMG_OK && !h->fused) {
+        if (rc == FU_GPU_AGMG_OK && (!h->fused || h->assembled_warmup)) {
             rc = fu_agmg_internal::export_jacobi_seed(h->agmg, state->seed);
             if (rc != FU_GPU_AGMG_OK)
                 set_swe_error(&h->last_error, "cannot export Jacobi history with deflation, POD or AMG fallback");
@@ -2155,7 +2455,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_export_state(FuGpuSweHandle* h, FuGpuSweState
 FU_GPU_AGMG_API int32_t fu_gpu_swe_import_state(FuGpuSweHandle* h, const FuGpuSweState* state) {
     if (!h || !state || h->steps || h->imported || !h->jacobi || state->mesh_key != h->mesh_key ||
         state->device != h->device_id || state->gravity != h->m.gravity || state->manning != h->m.manning_scale ||
-        state->mode != h->cert_mode || state->tol != h->cert_tol || state->vtol != h->cert_vtol ||
+        state->theta != h->m.theta || state->mode != h->cert_mode || state->tol != h->cert_tol || state->vtol != h->cert_vtol ||
         state->inexact != h->inexact || state->cap != h->jacobi_opts.max_iters ||
         state->tighten != h->jacobi_opts.tighten || state->fused != h->fused || state->data.size() != snapshot_size(h)) {
         set_swe_error(h ? &h->last_error : nullptr, "incompatible SWE snapshot or non-fresh target");
@@ -2163,7 +2463,11 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_import_state(FuGpuSweHandle* h, const FuGpuSw
     }
     const DeviceScope device(h->device_id);
     SWE_ON_DEVICE(device, );
-    if (!h->fused) {
+    if (state->assembled_warmup && !h->assembled_warmup) {
+        const int32_t rc = select_warmup_jacobi(h);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+    }
+    if (!h->fused || h->assembled_warmup) {
         int rc = fu_agmg_internal::import_jacobi_seed(h->agmg, state->seed);
         if (rc != FU_GPU_AGMG_OK) {
             set_swe_error(&h->last_error, "cannot import Jacobi history into this pressure solver");
@@ -2179,8 +2483,25 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_import_state(FuGpuSweHandle* h, const FuGpuSw
 FU_GPU_AGMG_API void fu_gpu_swe_destroy_state(FuGpuSweState* state) { delete state; }
 
 
+static int32_t create_swe(const FuGpuSweMeshDesc*, const FuGpuSweConfig*, bool, const float*, FuGpuSweHandle**);
+
 FU_GPU_AGMG_API int32_t fu_gpu_swe_create(const FuGpuSweMeshDesc* mesh, const FuGpuSweConfig* cfg,
                                           FuGpuSweHandle** out) {
+    try {
+        return create_swe(mesh, cfg, false, nullptr, out);
+    } catch (const std::bad_alloc&) {
+        set_swe_error(nullptr, "fu_gpu_swe_create: face table allocation failed");
+        return FU_GPU_AGMG_ERR_CUDA;
+    }
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_swe_create_split(const FuGpuSweMeshDesc* mesh, const FuGpuSweConfig* cfg,
+                                                const float* tab_n, FuGpuSweHandle** out) {
+    return create_swe(mesh, cfg, true, tab_n, out);
+}
+
+static int32_t create_swe(const FuGpuSweMeshDesc* mesh, const FuGpuSweConfig* cfg, bool split,
+                          const float* tab_n, FuGpuSweHandle** out) {
     if (!mesh || !cfg || !out) {
         set_swe_error(nullptr, "fu_gpu_swe_create: null argument");
         return FU_GPU_AGMG_ERR_INVALID_ARG;
@@ -2206,6 +2527,28 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_create(const FuGpuSweMeshDesc* mesh, const Fu
         set_swe_error(nullptr, "fu_gpu_swe_create: missing mesh array");
         return FU_GPU_AGMG_ERR_INVALID_ARG;
     }
+    const int32_t tab_rows = mesh->face_tab_ptr[F];
+    if (mesh->face_tab_ptr[0] != 0 || tab_rows < 0 || tab_rows > INT32_MAX / 3 ||
+        !std::is_sorted(mesh->face_tab_ptr, mesh->face_tab_ptr + size_t(F) + 1) ||
+        (tab_rows && (!mesh->face_tab || (split && !tab_n)))) {
+        set_swe_error(nullptr, "fu_gpu_swe_create: invalid face table");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    // Keep both directions of ABI compatibility without changing the descriptor size.
+    FuGpuSweMeshDesc converted{};
+    std::vector<float> geometry, roughness_n;
+    if (!split && tab_rows) {
+        geometry.resize(3ull * tab_rows);
+        roughness_n.resize(tab_rows);
+        for (int i = 0; i < tab_rows; ++i) {
+            std::memcpy(geometry.data() + 3 * i, mesh->face_tab + 4ull * i, 3 * sizeof(float));
+            roughness_n[i] = mesh->face_tab[4ull * i + 3];
+        }
+        converted = *mesh;
+        converted.face_tab = geometry.data();
+        mesh = &converted;
+        tab_n = roughness_n.data();
+    }
     auto* h = new FuGpuSweHandle();
     auto fail = [&](int32_t code) {
         set_swe_error(nullptr, h->last_error);
@@ -2221,6 +2564,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_create(const FuGpuSweMeshDesc* mesh, const Fu
     }
     int32_t rc = FU_GPU_AGMG_OK;
     FuGpuAgmgConfig agmg_cfg = cfg->agmg;
+    if (!read_pressure_tol(h, agmg_cfg.tol)) return fail(FU_GPU_AGMG_ERR_INVALID_ARG);
     // The solver's create refuses a device that does not exist, with the device named, so its
     // error comes before the scope's.
     const DeviceScope device(agmg_cfg.device_id);
@@ -2239,11 +2583,16 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_create(const FuGpuSweMeshDesc* mesh, const Fu
                        uint64_t(agmg_cfg.cycle_mode), uint64_t(agmg_cfg.precision_mode),
                        uint64_t(agmg_cfg.adaptive_switch_iters), uint64_t(agmg_cfg.use_cuda_graph),
                        uint64_t(agmg_cfg.coarsest_max), uint64_t(agmg_cfg.fuse_threshold),
-                       uint64_t(agmg_cfg.freeze_steps)};
+                       uint64_t(agmg_cfg.freeze_steps), uint64_t(h->fp32_ir)};
         for (double value : {agmg_cfg.tol, agmg_cfg.beta, agmg_cfg.mu_max}) {
             uint64_t bits;
             std::memcpy(&bits, &value, sizeof(bits));
             h->mesh_key.push_back(bits);
+        }
+        // A warm-up cannot cross storms with different roughness profiles.
+        if (tab_rows) {
+            const auto n = fu_agmg_internal::shared_digest(tab_n, size_t(tab_rows) * sizeof(float));
+            h->mesh_key.insert(h->mesh_key.end(), {n.bytes, n.lo, n.hi});
         }
         // Pooled meshes already have the digests. A snapshot carries no device pointers.
         for (const auto& arr : static_arrays(*mesh)) {
@@ -2276,7 +2625,6 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_create(const FuGpuSweMeshDesc* mesh, const Fu
     h->nnz = mesh->upper_nnz;
     const int32_t vol_rows = mesh->cell_vol_ptr[C];
     const int32_t ring_len = mesh->ring_ptr[C];
-    const int32_t tab_rows = mesh->face_tab_ptr[F];
     // Hierarchy rebuilds on this device wait until the session holds its buffers.
     std::unique_lock<std::mutex> admit(fu_agmg_internal::vram_mutex(cfg->agmg.device_id), std::defer_lock);
     if (pooled) admit.lock();
@@ -2297,7 +2645,13 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_create(const FuGpuSweMeshDesc* mesh, const Fu
     UP(m.inv_dist, mesh->face_inv_dist, F);
     UP(m.inv_length, statics->inv_length.data(), F);
     UP(m.tab_ptr, mesh->face_tab_ptr, F + 1);
-    UP(m.tab, mesh->face_tab, 4 * static_cast<size_t>(tab_rows));
+    UP(m.tab_geom, mesh->face_tab, 3 * static_cast<size_t>(tab_rows));
+    // Never retain a second host image of the per-storm column in DevicePool.
+    if ((rc = dev_alloc(h, &m.tab_n, tab_rows)) != FU_GPU_AGMG_OK) return fail(rc);
+    if (tab_rows) {
+        const auto copy = cudaMemcpyAsync(m.tab_n, tab_n, sizeof(float) * tab_rows, cudaMemcpyHostToDevice, h->stream);
+        if (copy != cudaSuccess) return fail(swe_cuda_fail(&h->last_error, copy, "copy Manning n", __LINE__));
+    }
     if ((rc = dev_alloc(h, &h->d_cut_slot, static_cast<size_t>(F))) != FU_GPU_AGMG_OK) return fail(rc);
     SWE_TRY(&h->last_error, cudaMemsetAsync(h->d_cut_slot, 0xFF, sizeof(int32_t) * static_cast<size_t>(F), h->stream));
     m.cut_slot = h->d_cut_slot;
@@ -2350,6 +2704,14 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_create(const FuGpuSweMeshDesc* mesh, const Fu
         AL(h->cg.sums, blocks_for(P));
         AL(h->cg.ctl, 1);
         AL(h->cg.sliver, P);
+        if (h->fp32_ir) {
+            AL(h->ir.r, 5ull * P);
+            h->ir.p = h->ir.r + P;
+            h->ir.w = h->ir.p + P;
+            h->ir.s = h->ir.w + P;
+            h->ir.dx = h->ir.s + P;
+            AL(h->ir.off, h->nnz);
+        }
     }
     AL(h->d_area, F);
     AL(h->d_b, F);
@@ -2491,6 +2853,16 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
         h->d_grp_entry = group;
         h->bnd_capacity = nb;
     }
+    // Allocate `d_stage_mean` lazily whenever non-unit theta is active (including after a
+    // mid-session warm-up -> main-run theta transition where `bnd_capacity` was already grown at
+    // theta = 1.0).
+    if (m.theta != 1.0 && nb > h->stage_mean_capacity) {
+        double* stage_mean = nullptr;
+        int32_t rc = dev_alloc(h, &stage_mean, nb);
+        if (rc != FU_GPU_AGMG_OK) return rc;
+        h->d_stage_mean = stage_mean;
+        h->stage_mean_capacity = nb;
+    }
     // A step that failed part-way may have left its boundary map behind.
     SWE_TRY(&h->last_error, cudaMemsetAsync(h->d_face_bnd, 0xff, sizeof(int32_t) * static_cast<size_t>(m.F), h->stream));
     if (nb > 0) {
@@ -2502,6 +2874,8 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
                                                 cudaMemcpyHostToDevice, h->stream));
         SWE_TRY(&h->last_error, cudaMemcpyAsync(h->d_grp_entry, h->h_grp_entry, sizeof(int32_t) * nb,
                                                 cudaMemcpyHostToDevice, h->stream));
+        if (m.theta != 1.0)
+            SWE_TRY(&h->last_error, cudaMemsetAsync(h->d_stage_mean, 0, sizeof(double) * nb, h->stream));
         k_fill_nan<<<blocks_for(nb), BLOCK, 0, h->stream>>>(nb, h->d_nd_stage);
         SWE_TRY(&h->last_error, cudaPeekAtLastError());
         k_bnd_scatter<<<blocks_for(nb), BLOCK, 0, h->stream>>>(nb, h->d_bnd, h->d_face_bnd);
@@ -2567,7 +2941,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
     }
     for (int sweep = 1; sweep <= in->maximum_sweeps; ++sweep) {
         const int partial = h->partial;
-        const bool compact = h->compact && sweep > 1 && partial && 4 * h->active_rows < m.P;
+        const bool compact = h->compact && (sweep > 1 || h->sparse) && partial && 4 * h->active_rows < m.P;
         if (compact) {
             int rc = compact_selection(h);
             if (rc != FU_GPU_AGMG_OK) return rc;
@@ -2589,7 +2963,17 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
                     h->d_mid_iter, h->d_nodev_prev, h->d_nodes, h->d_face_mask, h->d_structure, h->d_area,
                     h->d_b,        h->d_gamma,      h->d_known, h->d_weight,    h->d_error,    seconds,
                     sweep,         partial};
-        if (h->forced) {
+        // Probe periodically so that a drying run can re-enter the sparse path.
+        const bool pack_faces = h->sparse && sweep == 1 && !partial && !m.local_inertia &&
+                                !h->forced && m.F >= 4096 && (h->try_sparse_faces || h->steps % 64 == 0) &&
+                                std::isfinite(m.gravity * (seconds * seconds));
+        if (pack_faces) {
+            SWE_TRY(&h->last_error, cudaMemsetAsync(h->d_sizes, 0, sizeof(int), h->stream));
+            k_pack_momentum<<<gf, BLOCK, 0, h->stream>>>(m, fa, h->d_active_faces, h->d_sizes);
+            SWE_TRY(&h->last_error, cudaPeekAtLastError());
+            k_faces<false><<<gf, BLOCK, 0, h->stream>>>(m, fa, SweList{h->d_active_faces, m.F}, Momentum{}, h->d_sizes);
+            SWE_TRY(&h->last_error, cudaPeekAtLastError());
+        } else if (h->forced) {
             k_faces<true><<<gface, BLOCK, 0, h->stream>>>(m, fa, faces, h->momentum);
             SWE_TRY(&h->last_error, cudaPeekAtLastError());
         } else {
@@ -2613,19 +2997,30 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
         ArgMax residual{0.0, -1, 0};
         for (int inner = 0; inner < in->maximum_sweeps; ++inner) {
             k_assemble<<<gr, BLOCK, 0, h->stream>>>(pressure, cells, h->d_iter, h->d_metric, h->d_error,
-                                                      h->cert_mode, inner == 0);
+                                                      h->cert_mode, inner == 0, sweep == 1);
             SWE_TRY(&h->last_error, cudaPeekAtLastError());
+            if (pack_faces && inner == 0) {
+                SWE_TRY(&h->last_error, cudaMemcpyAsync(h->h_count, h->d_sizes, sizeof(int),
+                                                        cudaMemcpyDeviceToHost, h->stream));
+            }
             int32_t rc = argmax(h, cells.size, h->d_metric, residual, cells.ids);
             if (rc != FU_GPU_AGMG_OK) return rc;
             if (residual.error != 0) return device_failure(h, residual.error);
+            if (pack_faces && inner == 0) {
+                int n;
+                std::memcpy(&n, h->h_count, sizeof(n));
+                ++h->face_probes;
+                h->face_skips += m.F - n;
+                h->try_sparse_faces = n < m.F / 2;
+            }
             const bool above = residual.cell >= 0 && residual.value >= in->volume_tolerance;
             if (inner > 0 && !above) break;
-            if (h->fused) {
+            if (h->fused && !h->assembled_warmup) {
                 const auto start = std::chrono::steady_clock::now();
                 const double* correction = nullptr;
                 int count = 0;
                 const double tol = step_cert_tol(h, in->volume_tolerance, seconds) * h->jacobi_opts.tighten;
-                rc = try_jacobi(h, pressure, cells, tol, count, correction);
+                rc = try_jacobi(h, pressure, cells, tol, in->warmup, count, correction);
                 if (rc != FU_GPU_AGMG_OK) return rc;
                 solve_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                 total_iters += count;
@@ -2636,7 +3031,10 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
                     if (!above) break;
                     continue;
                 }
-                if (!h->d_values) {
+                if (in->warmup && !h->fallbacks) {
+                    rc = select_warmup_jacobi(h);
+                    if (rc != FU_GPU_AGMG_OK) return rc;
+                } else if (!h->d_values) {
                     rc = dev_alloc(h, &h->d_values, h->nnz);
                     if (rc != FU_GPU_AGMG_OK) return rc;
                 }
@@ -2686,8 +3084,9 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
         }
         k_ghosts<<<gf, BLOCK, 0, h->stream>>>(m, h->d_face_bnd, h->d_bnd, h->d_iter, 0, h->floor_flow);
         SWE_TRY(&h->last_error, cudaPeekAtLastError());
-        k_velocity<<<gface, BLOCK, 0, h->stream>>>(m, h->d_face_bnd, h->d_bnd, h->d_iter, h->d_area, h->d_b, h->d_gamma,
-                                                 h->d_face_mask, h->d_iter_nv, seconds, partial, faces);
+        k_velocity<<<gface, BLOCK, 0, h->stream>>>(m, h->d_face_bnd, h->d_bnd, h->d_prev, h->d_iter, h->d_area, h->d_b,
+                                                 h->d_gamma, h->d_face_mask, h->d_iter_nv, h->d_carry, h->d_stage_mean,
+                                                 seconds, partial, faces);
         SWE_TRY(&h->last_error, cudaPeekAtLastError());
         k_midpoints<<<gface, BLOCK, 0, h->stream>>>(m, h->d_iter_nv, h->d_area, h->d_face_mask, h->d_mid_iter, partial, faces);
         SWE_TRY(&h->last_error, cudaPeekAtLastError());
@@ -2710,8 +3109,11 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
             SWE_TRY(&h->last_error, cudaPeekAtLastError());
             k_ghosts<<<gf, BLOCK, 0, h->stream>>>(m, h->d_face_bnd, h->d_bnd, h->d_iter, 1, h->floor_flow);
             SWE_TRY(&h->last_error, cudaPeekAtLastError());
-            k_accept_faces<<<gf, BLOCK, 0, h->stream>>>(m, h->d_face_bnd, h->d_bnd, h->d_iter_nv);
+            k_accept_faces<<<gf, BLOCK, 0, h->stream>>>(m, h->d_face_bnd, h->d_bnd, h->d_stage_mean, h->d_iter_nv);
             SWE_TRY(&h->last_error, cudaPeekAtLastError());
+            if (h->d_carry_start) {
+                SWE_TRY(&h->last_error, cudaMemcpyAsync(h->d_carry_start, h->d_carry, sizeof(double) * F, cudaMemcpyDeviceToDevice, h->stream));
+            }
             SWE_TRY(&h->last_error, cudaMemcpyAsync(h->d_carry, h->d_iter_nv, sizeof(double) * F, cudaMemcpyDeviceToDevice, h->stream));
             if (nb > 0) {
                 k_accept_boundary<<<blocks_for(nb), BLOCK, 0, h->stream>>>(nb, h->d_bnd, h->d_area, h->d_iter_nv,
@@ -2724,16 +3126,21 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_step(FuGpuSweHandle* h, const FuGpuSweStepInp
             std::swap(h->d_prev_nv, h->d_iter_nv);
             std::swap(h->d_mid_prev, h->d_mid_iter);
             std::swap(h->d_nodev_prev, h->d_nodev_iter);
+            h->can_undo = h->d_carry_start != nullptr;
             if (nb > 0 && out_normal_stage) {
                 SWE_TRY(&h->last_error, cudaMemcpyAsync(out_normal_stage, h->d_nd_stage, sizeof(double) * nb,
                                                         cudaMemcpyDeviceToHost, h->stream));
             }
             if (h->d_watch) {
                 const int nc = h->watch_cells, nf = h->watch_faces;
+                // fa.prev still points at the start of the step. Use the stage
+                // before the accepted correction for compact section lookups.
+                fa.iter = h->d_reference;
                 k_watch<<<blocks_for(std::max({nc, nf, 1})), BLOCK, 0, h->stream>>>(
-                    nc, nf, h->d_watch_ids, h->d_prev, h->d_prev_nv, h->d_reference, correction.cell, h->d_watch);
+                    nc, nf, h->d_watch_ids, h->d_prev, h->d_prev_nv, h->d_reference, correction.cell, h->d_watch,
+                    m, fa, h->watch_sections, compact, h->watch_carry ? h->d_carry : nullptr);
                 SWE_TRY(&h->last_error, cudaPeekAtLastError());
-                SWE_TRY(&h->last_error, cudaMemcpyAsync(h->h_watch, h->d_watch, sizeof(double) * (size_t(nc) + nf + 2),
+                SWE_TRY(&h->last_error, cudaMemcpyAsync(h->h_watch, h->d_watch, sizeof(double) * h->watch_values,
                                                         cudaMemcpyDeviceToHost, h->stream));
             }
             SWE_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
@@ -2789,6 +3196,50 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_read_state(FuGpuSweHandle* h, double* out_sta
     return FU_GPU_AGMG_OK;
 }
 
+FU_GPU_AGMG_API int32_t fu_gpu_swe_keep_start(FuGpuSweHandle* h) {
+    if (!h) {
+        set_swe_error(nullptr, "fu_gpu_swe_keep_start: null handle");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (h->d_carry_start) return FU_GPU_AGMG_OK;
+    const DeviceScope device(h->device_id);
+    SWE_ON_DEVICE(device, );
+    return dev_alloc(h, &h->d_carry_start, h->m.F);
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_swe_undo_step(FuGpuSweHandle* h) {
+    if (!h || !h->can_undo) {
+        set_swe_error(h ? &h->last_error : nullptr,
+                      "fu_gpu_swe_undo_step: needs a step taken since fu_gpu_swe_keep_start and the last undo");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    const DeviceScope device(h->device_id);
+    SWE_ON_DEVICE(device, );
+    // The acceptance swapped the start of the step into the buffers of the next iterate.
+    std::swap(h->d_prev, h->d_iter);
+    std::swap(h->d_prev_nv, h->d_iter_nv);
+    std::swap(h->d_mid_prev, h->d_mid_iter);
+    std::swap(h->d_nodev_prev, h->d_nodev_iter);
+    std::swap(h->d_carry, h->d_carry_start);
+    h->can_undo = false;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_swe_set_theta(FuGpuSweHandle* h, double theta) {
+    if (!h || !(theta >= 0.5 && theta <= 1.0) || (theta != 1.0 && h->m.local_inertia)) {
+        set_swe_error(h ? &h->last_error : nullptr,
+                      "fu_gpu_swe_set_theta: requires theta in [0.5, 1] and SWE-ELM below 1");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    if (h->m.theta == theta) return FU_GPU_AGMG_OK;
+    const DeviceScope device(h->device_id);
+    SWE_ON_DEVICE(device, );
+    SWE_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    h->m.theta = theta;
+    h->hold = 0;
+    return FU_GPU_AGMG_OK;
+}
+
 FU_GPU_AGMG_API int32_t fu_gpu_swe_set_momentum(FuGpuSweHandle* h, double normal, double tangent,
                                                 double wind_x, double wind_y, int32_t floor_flow,
                                                 int32_t count, const double* factors, int32_t track_friction) {
@@ -2820,6 +3271,15 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_set_momentum(FuGpuSweHandle* h, double normal
     return FU_GPU_AGMG_OK;
 }
 
+FU_GPU_AGMG_API int32_t fu_gpu_swe_ir_stats(const FuGpuSweHandle* h, uint64_t* attempts,
+                                             uint64_t* certified, uint64_t* fallbacks) {
+    if (!h) return FU_GPU_AGMG_ERR_INVALID_ARG;
+    if (attempts) *attempts = h->ir_attempts;
+    if (certified) *certified = h->ir_certified;
+    if (fallbacks) *fallbacks = h->ir_attempts - h->ir_certified;
+    return FU_GPU_AGMG_OK;
+}
+
 FU_GPU_AGMG_API int32_t fu_gpu_swe_read_sections(FuGpuSweHandle* h, int32_t count, double* out_area, double* out_friction) {
     if (!h || (out_friction && !h->momentum.friction) || !out_area || count != h->m.F || count <= 0) {
         set_swe_error(h ? &h->last_error : nullptr, "fu_gpu_swe_read_sections: expected one area per face");
@@ -2836,7 +3296,7 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_read_sections(FuGpuSweHandle* h, int32_t coun
         fa.structure = h->d_structure;
         fa.face_mask = h->d_face_mask;
         fa.area = h->d_area;
-        k_unselected_area<<<blocks_for(h->m.F), BLOCK, 0, h->stream>>>(h->m, fa);
+        k_unselected_area<<<blocks_for(h->m.F), BLOCK, 0, h->stream>>>(h->m, fa, SweList{nullptr, h->m.F});
         SWE_TRY(&h->last_error, cudaPeekAtLastError());
         h->last_step_compact = false;
     }
@@ -2850,14 +3310,19 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_read_sections(FuGpuSweHandle* h, int32_t coun
     return FU_GPU_AGMG_OK;
 }
 
-FU_GPU_AGMG_API int32_t fu_gpu_swe_set_watch(FuGpuSweHandle* h, int32_t num_cells, const int32_t* cells,
-                                             int32_t num_faces, const int32_t* faces) {
+static int32_t set_swe_watch(FuGpuSweHandle* h, int32_t num_cells, const int32_t* cells,
+                             int32_t num_faces, const int32_t* faces, bool sections, bool carry = false) {
     if (!h || h->d_watch || num_cells < 0 || num_faces < 0 || (num_cells > 0 && !cells) || (num_faces > 0 && !faces)) {
         set_swe_error(h ? &h->last_error : nullptr, "fu_gpu_swe_set_watch: needs cell and face lists, named once");
         return FU_GPU_AGMG_ERR_INVALID_ARG;
     }
+    const size_t ids = size_t(num_cells) + num_faces;
+    if (ids > size_t(INT32_MAX) - 2) {
+        set_swe_error(&h->last_error, "fu_gpu_swe_set_watch: cell and face counts exceed the index limit");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
     const auto inside = [](int32_t n, const int32_t* ids, int32_t bound) {
-        return std::all_of(ids, ids + n, [bound](int32_t id) { return id >= 0 && id < bound; });
+        return !n || std::all_of(ids, ids + n, [bound](int32_t id) { return id >= 0 && id < bound; });
     };
     if (!inside(num_cells, cells, h->m.C) || !inside(num_faces, faces, h->m.F)) {
         set_swe_error(&h->last_error, "fu_gpu_swe_set_watch: index outside the mesh");
@@ -2865,22 +3330,97 @@ FU_GPU_AGMG_API int32_t fu_gpu_swe_set_watch(FuGpuSweHandle* h, int32_t num_cell
     }
     const DeviceScope device(h->device_id);
     SWE_ON_DEVICE(device, );
-    const size_t ids = size_t(num_cells) + num_faces;
-    int32_t* d_ids = nullptr;
-    double* d_values = nullptr;
-    int32_t rc;
-    if ((rc = dev_alloc(h, &d_ids, ids)) != FU_GPU_AGMG_OK) return rc;
-    if ((rc = dev_alloc(h, &d_values, ids + 2)) != FU_GPU_AGMG_OK) return rc;
+    const size_t values = ids * (sections ? 2 : 1) + 2 + (carry ? num_faces : 0);
+    const size_t id_bytes = sizeof(int32_t) * std::max<size_t>(ids, 1);
+    // Commit only after the pinned allocation, both device allocations and the uploads
+    // succeed. An OOM leaves the session unregistered and its VRAM counter unchanged.
+    struct Pending {
+        int32_t* ids = nullptr;
+        double *values = nullptr, *host = nullptr;
+        ~Pending() {
+            if (ids) cudaFree(ids);
+            if (values) cudaFree(values);
+            if (host) cudaFreeHost(host);
+        }
+    } pending;
+    SWE_TRY(&h->last_error, cudaMallocHost(&pending.host, sizeof(double) * values));
+    SWE_TRY(&h->last_error, cudaMalloc(&pending.ids, id_bytes));
+    SWE_TRY(&h->last_error, cudaMalloc(&pending.values, sizeof(double) * values));
+    int32_t* d_ids = pending.ids;
     if (num_cells) SWE_TRY(&h->last_error, cudaMemcpyAsync(d_ids, cells, sizeof(int32_t) * num_cells, cudaMemcpyHostToDevice, h->stream));
     if (num_faces) SWE_TRY(&h->last_error, cudaMemcpyAsync(d_ids + num_cells, faces, sizeof(int32_t) * num_faces, cudaMemcpyHostToDevice, h->stream));
     SWE_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
-    SWE_TRY(&h->last_error, cudaMallocHost(reinterpret_cast<void**>(&h->h_watch), sizeof(double) * (ids + 2)));
-    std::fill_n(h->h_watch, ids + 2, std::numeric_limits<double>::quiet_NaN());
+    h->h_watch = std::exchange(pending.host, nullptr);
+    h->vram_bytes += id_bytes + sizeof(double) * values;
+    std::fill_n(h->h_watch, values, std::numeric_limits<double>::quiet_NaN());
+    h->watch_values = values;
+    h->watch_sections = sections;
+    h->watch_carry = carry;
     h->watch_cells = num_cells;
     h->watch_faces = num_faces;
-    h->d_watch_ids = d_ids;
-    h->d_watch = d_values;
+    h->d_watch_ids = std::exchange(pending.ids, nullptr);
+    h->d_watch = std::exchange(pending.values, nullptr);
     return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_swe_clear_watch(FuGpuSweHandle* h) {
+    if (!h) return FU_GPU_AGMG_ERR_INVALID_ARG;
+    if (!h->d_watch) return FU_GPU_AGMG_OK;
+    const DeviceScope device(h->device_id);
+    SWE_ON_DEVICE(device, );
+    SWE_TRY(&h->last_error, cudaStreamSynchronize(h->stream));
+    const size_t ids = size_t(h->watch_cells) + h->watch_faces;
+    cudaFree(std::exchange(h->d_watch_ids, nullptr));
+    cudaFree(std::exchange(h->d_watch, nullptr));
+    cudaFreeHost(std::exchange(h->h_watch, nullptr));
+    h->vram_bytes -= sizeof(int32_t) * std::max<size_t>(ids, 1) + sizeof(double) * h->watch_values;
+    h->watch_sections = h->watch_carry = false;
+    h->watch_cells = h->watch_faces = 0;
+    h->watch_values = 0;
+    return FU_GPU_AGMG_OK;
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_swe_set_watch(FuGpuSweHandle* h, int32_t num_cells, const int32_t* cells,
+                                             int32_t num_faces, const int32_t* faces) {
+    return set_swe_watch(h, num_cells, cells, num_faces, faces, false);
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_swe_set_line_watch(FuGpuSweHandle* h, int32_t nc, const int32_t* cells,
+                                                  int32_t nf, const int32_t* faces) {
+    return set_swe_watch(h, nc, cells, nf, faces, true);
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_swe_read_line_watch(FuGpuSweHandle* h, int32_t nc, double* reference,
+                                                   int32_t nf, double* area) {
+    if (!h || !h->watch_sections || nc != h->watch_cells || nf != h->watch_faces ||
+        (nc && !reference) || (nf && !area)) {
+        set_swe_error(h ? &h->last_error : nullptr, "fu_gpu_swe_read_line_watch: expected registered lengths");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    const double* extra = h->h_watch + size_t(nc) + nf + 2;
+    if (nc) std::memcpy(reference, extra, sizeof(double) * nc);
+    if (nf) std::memcpy(area, extra + nc, sizeof(double) * nf);
+    return FU_GPU_AGMG_OK;
+}
+
+// The same gathered line payload, extended by the carried velocity for
+// point rings. The original count-checked line reader still works on it.
+FU_GPU_AGMG_API int32_t fu_gpu_swe_set_reference_watch(FuGpuSweHandle* h, int32_t nc, const int32_t* cells,
+                                                       int32_t nf, const int32_t* faces) {
+    return set_swe_watch(h, nc, cells, nf, faces, true, true);
+}
+
+FU_GPU_AGMG_API int32_t fu_gpu_swe_read_reference_watch(FuGpuSweHandle* h, double* reference,
+                                                        double* carry, double* area) {
+    if (!h || !h->watch_carry || (h->watch_faces && !carry)) {
+        set_swe_error(h ? &h->last_error : nullptr, "fu_gpu_swe_read_reference_watch: missing watch or output");
+        return FU_GPU_AGMG_ERR_INVALID_ARG;
+    }
+    const int nc = h->watch_cells, nf = h->watch_faces;
+    const auto rc = fu_gpu_swe_read_line_watch(h, nc, reference, nf, area);
+    if (rc == FU_GPU_AGMG_OK && nf)
+        std::memcpy(carry, h->h_watch + h->watch_values - nf, sizeof(double) * nf);
+    return rc;
 }
 
 FU_GPU_AGMG_API int32_t fu_gpu_swe_read_watch(FuGpuSweHandle* h, double* out_stage, double* out_velocity,

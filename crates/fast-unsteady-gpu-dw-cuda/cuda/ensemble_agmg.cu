@@ -383,7 +383,7 @@ static bool ens_spd_inverse(int32_t n, const double* a, double* inv, std::vector
 __device__ __forceinline__ double dmul(double a, double b) { return __dmul_rn(a, b); }
 __device__ __forceinline__ double dadd(double a, double b) { return __dadd_rn(a, b); }
 __device__ __forceinline__ double dsub(double a, double b) { return __dsub_rn(a, b); }
-__device__ __forceinline__ double dfma(double a, double b, double c) { return __fma_rn(a, b, c); }
+__device__ __forceinline__ double dfma(double a, double b, double c) { return dadd(dmul(a, b), c); }
 
 template <int L>
 __device__ __forceinline__ size_t vi(int i, int b, int len, int B) {

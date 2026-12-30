@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use fast_unsteady_bundle::hdf::H5;
+use fast_unsteady_bundle::hdf::{H5, Value};
 use fast_unsteady_results::time::{parse_datetime, timestamps_at};
 
 use crate::mesh::{EdgeFace, FaceTable, Mesh, MeshInput, WALL};
@@ -363,13 +363,116 @@ pub fn load(path: &Path) -> Result<Loaded, Mode2Error> {
     })
 }
 
+/// Where the rain of a run comes from. Rain that is asked for and cannot be read is a refusal, so a
+/// run without rain is one whose plan has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forcing {
+    /// The plan has no rain.
+    None,
+    /// The saved `Cell Cumulative Excess Depth`: rain less the losses of the native run.
+    NetExcess,
+    /// The saved `Cell Cumulative Precipitation Depth` of a run without infiltration or
+    /// evapotranspiration, where all the rain is excess.
+    LosslessPrecipitation,
+    /// The plan's own gridded rain. Its losses, if it has any, are not modelled.
+    PlanPrecipitation,
+    /// The rows were read for their stages alone and cannot drive a run.
+    NotRead,
+}
+
+impl Forcing {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::NetExcess => "net-excess",
+            Self::LosslessPrecipitation => "lossless-precipitation",
+            Self::PlanPrecipitation => "plan-precipitation-losses-not-modelled",
+            Self::NotRead => "not-read",
+        }
+    }
+}
+
+const METEOROLOGY: &str = "Event Conditions/Meteorology";
+
+/// The rain a file asks for and what it lost on the way.
+struct RainAsked {
+    /// The first sign of rain in the plan or in its volume account.
+    by: Option<String>,
+    /// The first sign of a loss.
+    loss: Option<String>,
+    /// Rain excess in the native volume account of the area, in its own unit.
+    booked: Option<f64>,
+}
+
+/// A group that is there and not switched off.
+fn switched_on(h: &H5, path: &str) -> Result<bool, Mode2Error> {
+    if !h.exists(path).map_err(refuse)? {
+        return Ok(false);
+    }
+    let attrs = h.attrs(path).map_err(refuse)?;
+    Ok(match attrs.get("Enabled") {
+        Some(Value::Int(v)) => *v != 0,
+        Some(Value::Ints(v)) => v.iter().any(|v| *v != 0),
+        _ => true,
+    })
+}
+
+fn rain_asked(h: &H5, area: &str, base: &str) -> Result<RainAsked, Mode2Error> {
+    let there = |path: &str| h.exists(path).map_err(refuse);
+    let mut by = None;
+    let rain = format!("{METEOROLOGY}/Precipitation");
+    let hyetographs = "Event Conditions/Unsteady/Boundary Conditions/Precipitation Hydrographs";
+    if switched_on(h, &rain)? {
+        by = Some(rain);
+    } else if there(hyetographs)? {
+        let (groups, tables) = h.members(hyetographs).map_err(refuse)?;
+        if !(groups.is_empty() && tables.is_empty()) {
+            by = Some(hyetographs.to_string());
+        }
+    }
+    let account = format!("Results/Unsteady/Summary/Volume Accounting/Volume Accounting 2D/{area}");
+    let mut booked = None;
+    if there(&account)? {
+        let a = h.attrs(&account).map_err(refuse)?;
+        let entry = a.iter().find(|(k, _)| {
+            k.starts_with("Precip Excess (") && !k.contains("inches") && !k.contains("(mm")
+        });
+        if let Some((key, value)) = entry {
+            booked = value.as_f64();
+            if booked.is_none_or(|v| !v.is_finite()) {
+                return Err(refuse(format!("{account}: {key} is not a number")));
+            }
+            if booked.is_some_and(|v| v > 0.0) && by.is_none() {
+                by = Some(format!("{account}/{key}"));
+            }
+        }
+    }
+    let mut loss = None;
+    let evapotranspiration = format!("{METEOROLOGY}/Evapotranspiration");
+    if switched_on(h, &evapotranspiration)? {
+        loss = Some(evapotranspiration);
+    }
+    for path in [
+        format!("Geometry/2D Flow Areas/{area}/Infiltration"),
+        format!("{base}/Cell Cumulative Infiltration Depth"),
+        format!("{base}/Cell Cumulative Evapotranspiration Depth"),
+    ] {
+        if loss.is_none() && there(&path)? {
+            loss = Some(path);
+        }
+    }
+    Ok(RainAsked { by, loss, booked })
+}
+
 /// The saved rows of a result file for the flow area of a [`Loaded`] mesh.
 pub struct NativeRows {
     /// Seconds from the start of the simulation.
     pub times: Vec<f64>,
     stage: Vec<f32>,
     velocity: Vec<f32>,
-    /// Cumulative rain excess, in the length unit of the mesh (empty when the run had none).
+    /// What brings water in as rain.
+    pub forcing: Forcing,
+    /// Cumulative rain that stays on the ground, in the length unit of the mesh (empty without rain).
     excess: Vec<f64>,
     all_cells: usize,
     all_faces: usize,
@@ -392,8 +495,94 @@ impl Loaded {
         at.ok().map(|k| &self.edges[k])
     }
 
-    /// Reads the saved rows (the result file may be the file the mesh came from).
+    /// Reads the saved rows (the result file may be the file the mesh came from) and the rain that
+    /// drives a run between them. A plan with rain whose depth on the ground is not in the file is
+    /// refused: it would run dry.
     pub fn rows(&self, result: Option<&Path>) -> Result<NativeRows, Mode2Error> {
+        self.read_rows(result, true)
+    }
+
+    /// Reads the saved rows for their stages and velocities alone, to start from or to compare with.
+    /// They cannot drive a run.
+    pub fn states(&self, result: Option<&Path>) -> Result<NativeRows, Mode2Error> {
+        self.read_rows(result, false)
+    }
+
+    /// Cumulative depths of the cells at every saved row, in the length unit of the mesh.
+    fn depths(&self, h: &H5, path: &str, rows: usize) -> Result<Option<Vec<f64>>, Mode2Error> {
+        if !h.exists(path).map_err(refuse)? {
+            return Ok(None);
+        }
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let units = h
+            .attrs(path)
+            .map_err(refuse)?
+            .get("Units")
+            .and_then(|v| v.as_text().map(str::to_string));
+        let to_length = match units.as_deref() {
+            Some("in") => 1.0 / 12.0,
+            Some("mm") => 1.0e-3,
+            other => return Err(refuse(format!("{name} in units {other:?}"))),
+        };
+        let (shape, raw) = h.f32_array(path).map_err(refuse)?;
+        if shape.len() != 2 || shape[0] as usize != rows || shape[1] as usize != self.all_cells {
+            return Err(refuse(format!("{name} is {shape:?}")));
+        }
+        for (row, values) in raw.chunks_exact(self.all_cells).enumerate() {
+            let bad = |v: &f32| !v.is_finite() || *v < 0.0;
+            if let Some(c) = values[..self.cells].iter().position(bad) {
+                return Err(refuse(format!(
+                    "{name}: {} in cell {c} at row {row}",
+                    values[c]
+                )));
+            }
+        }
+        Ok(Some(raw.iter().map(|&v| v as f64 * to_length).collect()))
+    }
+
+    /// The rain that drives a run over the saved rows of `h`.
+    fn forcing(&self, h: &H5, rows: usize) -> Result<(Forcing, Vec<f64>), Mode2Error> {
+        let base = format!("{SERIES}/2D Flow Areas/{}", self.report.area);
+        let asked = rain_asked(h, &self.report.area, &base)?;
+        let excess = self.depths(h, &format!("{base}/Cell Cumulative Excess Depth"), rows)?;
+        let (forcing, depth) = if let Some(depth) = excess {
+            (Forcing::NetExcess, depth)
+        } else {
+            let path = format!("{base}/Cell Cumulative Precipitation Depth");
+            let fallen = self.depths(h, &path, rows)?;
+            let by = match (asked.by, &fallen) {
+                (Some(by), _) => by,
+                (None, Some(d)) if d.iter().any(|v| *v > 0.0) => path.clone(),
+                _ => return Ok((Forcing::None, Vec::new())),
+            };
+            let missing = "the file has no Cell Cumulative Excess Depth";
+            if let Some(loss) = asked.loss {
+                return Err(refuse(format!(
+                    "the plan has rain ({by}) and losses ({loss}), and {missing}: Mode 2 does not \
+                     model losses and would run without rain"
+                )));
+            }
+            let Some(fallen) = fallen else {
+                return Err(refuse(format!(
+                    "the plan has rain ({by}), and {missing} and no Cell Cumulative Precipitation \
+                     Depth: Mode 2 would run without rain"
+                )));
+            };
+            (Forcing::LosslessPrecipitation, fallen)
+        };
+        let dry = !depth
+            .chunks_exact(self.all_cells)
+            .any(|row| row[..self.cells].iter().any(|v| *v > 0.0));
+        if let (true, Some(booked)) = (dry, asked.booked.filter(|v| *v > 0.0)) {
+            return Err(refuse(format!(
+                "the saved rain depths are all zero, and the native run booked a rain excess of \
+                 {booked}: the saved rows do not hold the rain, and Mode 2 would run without it"
+            )));
+        }
+        Ok((forcing, depth))
+    }
+
+    fn read_rows(&self, result: Option<&Path>, driving: bool) -> Result<NativeRows, Mode2Error> {
         let h = H5::open(result.unwrap_or(&self.path)).map_err(refuse)?;
         let (_, days) = h.f64_array(&format!("{SERIES}/Time")).map_err(refuse)?;
         let base = format!("{SERIES}/2D Flow Areas/{}", self.report.area);
@@ -415,28 +604,11 @@ impl Loaded {
         {
             return Err(refuse(format!("Face Velocity is {shape:?}")));
         }
-        let path = format!("{base}/Cell Cumulative Excess Depth");
-        let mut excess = Vec::new();
-        if h.exists(&path).map_err(refuse)? {
-            let units = h
-                .attrs(&path)
-                .map_err(refuse)?
-                .get("Units")
-                .and_then(|v| v.as_text().map(str::to_string));
-            let to_length = match units.as_deref() {
-                Some("in") => 1.0 / 12.0,
-                Some("mm") => 1.0e-3,
-                other => return Err(refuse(format!("rain excess in units {other:?}"))),
-            };
-            let (shape, raw) = h.f32_array(&path).map_err(refuse)?;
-            if shape.len() != 2
-                || shape[0] as usize != days.len()
-                || shape[1] as usize != self.all_cells
-            {
-                return Err(refuse(format!("Cell Cumulative Excess Depth is {shape:?}")));
-            }
-            excess = raw.iter().map(|&v| v as f64 * to_length).collect();
-        }
+        let (forcing, excess) = if driving {
+            self.forcing(&h, days.len())?
+        } else {
+            (Forcing::NotRead, Vec::new())
+        };
         h.verify_source().map_err(refuse)?;
         Ok(NativeRows {
             times: days
@@ -445,6 +617,7 @@ impl Loaded {
                 .collect(),
             stage,
             velocity,
+            forcing,
             excess,
             all_cells: self.all_cells,
             all_faces: self.all_faces,
@@ -453,10 +626,10 @@ impl Loaded {
     }
 
     /// Rows for a plan the native solver has no usable result of: the first saved state, its
-    /// boundary stages held, and the plan's own gridded rain (no infiltration), a row every
+    /// boundary stages held, and the plan's own gridded rain, losses not modelled, a row every
     /// `every_s` seconds. Record timestamps are period ends, independent of the output cadence.
     pub fn event_rows(&self, every_s: f64, count: usize) -> Result<NativeRows, Mode2Error> {
-        let mut rows = self.rows(None)?;
+        let mut rows = self.states(None)?;
         let h = H5::open(&self.path).map_err(refuse)?;
         let rain = "Event Conditions/Meteorology/Precipitation";
         let a = h.attrs(rain).map_err(refuse)?;
@@ -537,6 +710,7 @@ impl Loaded {
         rows.velocity = rows.velocity.repeat(count + 1);
         rows.times = (0..=count).map(|k| k as f64 * every_s).collect();
         rows.excess = excess;
+        rows.forcing = Forcing::PlanPrecipitation;
         rows.made = true;
         h.verify_source().map_err(refuse)?;
         Ok(rows)
@@ -566,13 +740,23 @@ impl NativeRows {
     }
 
     /// The mean rain-excess rate of each cell between two rows, as a volume per time.
-    pub fn excess_rate(&self, row0: usize, row1: usize, loaded: &Loaded) -> Vec<f64> {
+    pub fn excess_rate(
+        &self,
+        row0: usize,
+        row1: usize,
+        loaded: &Loaded,
+    ) -> Result<Vec<f64>, Mode2Error> {
+        if self.forcing == Forcing::NotRead {
+            return Err(refuse(
+                "rows read for their stages alone cannot drive a run".into(),
+            ));
+        }
         let span = self.times[row1] - self.times[row0];
         if self.excess.is_empty() || !(span > 0.0) {
-            return vec![0.0; loaded.cells];
+            return Ok(vec![0.0; loaded.cells]);
         }
         let (a, b) = (row0 * self.all_cells, row1 * self.all_cells);
-        (0..loaded.cells)
+        Ok((0..loaded.cells)
             .map(|c| {
                 let depth = self.excess[b + c] - self.excess[a + c];
                 if depth > 0.0 {
@@ -581,7 +765,7 @@ impl NativeRows {
                     0.0
                 }
             })
-            .collect()
+            .collect())
     }
 }
 

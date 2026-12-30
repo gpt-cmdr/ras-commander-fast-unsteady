@@ -6,7 +6,10 @@ Each *.hdf under the reference must exist in the candidate at the same relative 
 passes when the files are byte-identical, or when every HDF5 object (groups, datasets and
 attributes) is bitwise equal, with one exception: the compute-message text dataset
 (`.../Compute Messages (text)`) is compared as decoded text, with trailing NUL or space padding
-stripped and the volatile `Engine wall time (s): ...` line masked. That dataset may therefore
+stripped, the deterministic solver/provenance banner lines at its head removed, and the
+volatile `Engine wall time (s): ...` line masked. Attributes named `Fast Unsteady *` (the
+engine's permanent solver/tier/provenance record) are likewise ignored: native HEC-RAS and
+older builds write none of them. That dataset may therefore
 differ in its fixed-length storage width (a wall time that gains a digit widens the string);
 any other change in it, and any change anywhere else, is reported as DIFFERS.
 
@@ -36,12 +39,27 @@ MISSING = "MISSING"
 # The only dataset whose text is normalised before comparison.
 MESSAGES_SUFFIX = "Compute Messages (text)"
 WALL = re.compile(rb"^Engine wall time \(s\): [^\r\n]*", re.M)
+# The deterministic solver/provenance banner the engine prepends (docs/results-schema.md).
+# It records which solver and tier ran, not hydraulics; a native or older reference has no
+# banner, so its lines are stripped before comparison like the wall-time line.
+BANNER = re.compile(
+    rb"^(?:\[ras-commander-fast-unsteady [^\r\n]*)\r?\n"
+    rb"(?:\*\*\* EXPERIMENTAL / UNQUALIFIED RUN \*\*\*[^\r\n]*\r?\n)?"
+)
+# Permanent engine provenance attributes on Results/Unsteady; native writes none of them.
+METADATA_ATTR_PREFIX = "Fast Unsteady "
+# Metadata datasets under Results/Summary: the RTF twin of the compared text dataset and the
+# zero-time process table. Derived from compared content; native and older builds differ.
+METADATA_DATASETS = {
+    "Results/Summary/Compute Messages (rtf)",
+    "Results/Summary/Compute Processes",
+}
 WALL_MASK = b"Engine wall time (s): <volatile>"
 
 
 def normalise_messages(text: bytes) -> bytes:
-    """Compute-message text with storage padding stripped and the wall-time line masked."""
-    return WALL.sub(WALL_MASK, text.rstrip(b"\0 "))
+    """Compute-message text with padding and the provenance banner stripped, wall time masked."""
+    return WALL.sub(WALL_MASK, BANNER.sub(b"", text.rstrip(b"\0 "), count=1))
 
 
 def _message_items(value):
@@ -107,6 +125,8 @@ def h5_diff(a: Path, b: Path):
     with h5py.File(a, "r") as fa, h5py.File(b, "r") as fb:
         ta, tb = objects(fa), objects(fb)
         for key in sorted(set(ta) | set(tb)):
+            if key in METADATA_DATASETS:
+                continue
             if key not in ta or key not in tb:
                 diffs.append(f"missing {key}")
                 continue
@@ -123,6 +143,8 @@ def h5_diff(a: Path, b: Path):
                 if not same:
                     diffs.append(f"data {key}")
             for name in sorted(set(x.attrs) | set(y.attrs)):
+                if name.startswith(METADATA_ATTR_PREFIX):
+                    continue
                 if name not in x.attrs or name not in y.attrs:
                     diffs.append(f"attr-missing {key}@{name}")
                 elif raw(x.attrs[name]) != raw(y.attrs[name]):

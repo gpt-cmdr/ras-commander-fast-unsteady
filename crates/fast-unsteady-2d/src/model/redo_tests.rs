@@ -1,0 +1,241 @@
+//! A step taken again in smaller pieces against the run that takes those pieces as its steps:
+//! whatever the discarded tries leave behind, or a piece leaves out, shows as a difference.
+
+use super::tests::{area_rain_and_curve_number_model, flow_model};
+use super::*;
+use crate::pieces::{REDO_HALVINGS, forced};
+
+/// Pieces of a step in these tests: every step is cut in halves of halves.
+const LEVEL: u32 = 2;
+const PIECES: i64 = 1 << LEVEL;
+
+fn solver() -> Box<dyn LinearSolver> {
+    #[cfg(feature = "faer")]
+    return crate::dw::faer_solver();
+    #[cfg(not(feature = "faer"))]
+    Box::new(fast_unsteady_linalg::skyline::SkylineSolver::new())
+}
+
+fn step(model: &mut Model, seconds: i64) {
+    model.base_step = seconds.into();
+    model.areas[0].step.seconds = seconds as f64;
+}
+
+/// An inflow line beside a normal-depth style interior, 40 s in steps of 4 s.
+fn inflow() -> Model {
+    let mut model = flow_model(0, 0);
+    model.end = 40;
+    model.output_seconds = 4;
+    model.additional.cell_water_surface_error = true;
+    model.additional.face_courant = true;
+    step(&mut model, 4);
+    model
+}
+
+/// Rain with curve-number losses, 6 h in steps of 30 min.
+fn rain() -> Model {
+    area_rain_and_curve_number_model()
+}
+
+/// Water over a crest inside the area.
+fn crest() -> Model {
+    let mut model = inflow();
+    model.additional = Default::default();
+    model.same_mesh_links =
+        vec![crate::same_mesh_link::crest_stop_tests::link(110.0, false, false).0];
+    model
+}
+
+/// `plan` on the Courant clock, whose step stays the plan's.
+fn courant(plan: fn() -> Model) -> Model {
+    let mut model = plan();
+    model.native_courant = Some(crate::adaptive::NativeCourantControls {
+        minimum: 0.0,
+        maximum: 1e6,
+        count_to_double: 1000,
+        max_doublings: 0,
+        max_halvings: 0,
+    });
+    model
+}
+
+/// Everything a run writes but the rows of its steps.
+fn written(area: &AreaOutput) -> Vec<(&'static str, Vec<f64>)> {
+    let wide = |values: &[f32]| values.iter().map(|&v| f64::from(v)).collect::<Vec<_>>();
+    let summary = area.summary.as_ref().expect("the run keeps a summary");
+    let mut kept = Vec::new();
+    for (name, times, records) in [
+        ("maximum stage", "its times", &summary.maximum_stage),
+        ("minimum stage", "its times", &summary.minimum_stage),
+        ("maximum velocity", "its times", &summary.maximum_velocity),
+        ("minimum velocity", "its times", &summary.minimum_velocity),
+        ("maximum error", "its times", &summary.maximum_error),
+    ] {
+        kept.push((name, records.iter().map(|r| r.value).collect()));
+        kept.push((times, records.iter().map(|r| r.days.into()).collect()));
+    }
+    kept.extend([
+        ("water surface", wide(&area.water_surface)),
+        ("face velocity", wide(&area.face_velocity)),
+        ("face Courant", wide(&area.face_courant)),
+        ("cell error", wide(&area.cell_water_surface_error)),
+        ("losses", wide(&area.cumulative_infiltration_inches)),
+        ("excess", wide(&area.cumulative_excess_inches)),
+        ("rain", wide(&area.cumulative_precipitation_inches)),
+        ("volumes", area.external_volume.to_vec()),
+        ("split volumes", wide(&area.split_volume)),
+    ]);
+    kept
+}
+
+/// Check `run` on `plan` with every step cut in pieces against the plan with the shorter step.
+/// The host gives the same bits. On the device the solves of a discarded try leave their
+/// multigrid levels behind, so the next solve ends elsewhere inside its tolerance; `within` is
+/// that room, relative, and a record's time can then move between equal values.
+fn pieces_match_the_shorter_step(
+    name: &str,
+    within: f64,
+    plan: impl Fn() -> Model,
+    run: impl Fn(&Model) -> Vec<AreaOutput>,
+) {
+    let mut short = plan();
+    let seconds = short.areas[0].step.seconds as i64;
+    let steps = (short.end - short.start) / seconds;
+    step(&mut short, seconds / PIECES);
+    let short = run(&short);
+    let mut long = plan();
+    long.redo_halvings = REDO_HALVINGS;
+    let long = forced::with(LEVEL, || run(&long));
+    for ((what, a), (_, b)) in written(&short[0]).into_iter().zip(written(&long[0])) {
+        assert_eq!(a.len(), b.len(), "{name}: {what}");
+        if within > 0.0 && what == "its times" {
+            continue;
+        }
+        for (k, (a, b)) in a.iter().zip(&b).enumerate() {
+            let same = a.to_bits() == b.to_bits() || (a - b).abs() <= within * a.abs().max(1.0);
+            assert!(same, "{name}: {what} {k}: {a} vs {b}");
+        }
+    }
+    let redone = &long[0].redone;
+    assert_eq!(
+        (
+            redone.steps as i64,
+            redone.pieces as i64,
+            redone.unconverged
+        ),
+        (steps, steps * PIECES, 0),
+        "{name}"
+    );
+    assert_eq!(redone.shortest_seconds, (seconds / PIECES) as f64, "{name}");
+    // One row per step, and one for the start.
+    assert_eq!(long[0].iterations.len() as i64, steps + 1, "{name}");
+    let rows = &long[0].water_surface;
+    let cells = long[0].cell_count;
+    assert_ne!(
+        rows[..cells],
+        rows[rows.len() - cells..],
+        "{name}: nothing moves"
+    );
+}
+
+fn fixed(model: &Model) -> Vec<AreaOutput> {
+    let run = model.run_fixed_step_outputs(solver, model.output_seconds);
+    run.unwrap().areas
+}
+
+fn on_the_courant_clock(model: &Model) -> Vec<AreaOutput> {
+    let run = model.run_native_courant(solver, model.output_seconds, model.output_seconds, false);
+    run.unwrap().areas
+}
+
+#[test]
+fn a_redone_fixed_step_is_the_shorter_steps() {
+    pieces_match_the_shorter_step("inflow", 0.0, inflow, fixed);
+    pieces_match_the_shorter_step("rain", 0.0, rain, fixed);
+    pieces_match_the_shorter_step("crest", 0.0, crest, fixed);
+}
+
+#[test]
+fn a_redone_courant_step_is_the_shorter_steps() {
+    pieces_match_the_shorter_step("inflow", 0.0, || courant(inflow), on_the_courant_clock);
+    pieces_match_the_shorter_step("rain", 0.0, || courant(rain), on_the_courant_clock);
+    pieces_match_the_shorter_step("crest", 0.0, || courant(crest), on_the_courant_clock);
+}
+
+#[cfg(all(feature = "faer", feature = "gpu-amg"))]
+mod device {
+    use super::*;
+
+    const DEVICE: f64 = 1e-6;
+
+    fn fixed_vram(model: &Model) -> Vec<AreaOutput> {
+        let run = model.try_run_fixed_step_vram(model.output_seconds, false);
+        run.unwrap().expect("the resident driver ran").areas
+    }
+
+    fn courant_vram(model: &Model) -> Vec<AreaOutput> {
+        let seconds = model.output_seconds;
+        let run = model.try_run_courant_vram(seconds, seconds, false, false);
+        run.unwrap().expect("the resident driver ran").areas
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device and the resident DW plugin"]
+    fn vram_redone_steps_are_the_shorter_steps() {
+        pieces_match_the_shorter_step("inflow", DEVICE, inflow, fixed_vram);
+        pieces_match_the_shorter_step("rain", DEVICE, rain, fixed_vram);
+        pieces_match_the_shorter_step("crest", DEVICE, crest, fixed_vram);
+        pieces_match_the_shorter_step("Courant inflow", DEVICE, || courant(inflow), courant_vram);
+        pieces_match_the_shorter_step("Courant rain", DEVICE, || courant(rain), courant_vram);
+        pieces_match_the_shorter_step("Courant crest", DEVICE, || courant(crest), courant_vram);
+    }
+
+    /// The area steps on the device while the host keeps its forcing.
+    #[test]
+    #[ignore = "requires a CUDA device and the resident DW plugin"]
+    fn vram_area_steps_redone_are_the_shorter_steps() {
+        let on_device = |plan: fn() -> Model| {
+            move || {
+                let mut model = plan();
+                model.additional.face_flow = true;
+                model.prepare_device_areas().unwrap();
+                model
+            }
+        };
+        pieces_match_the_shorter_step("inflow", DEVICE, on_device(inflow), fixed);
+        pieces_match_the_shorter_step("rain", DEVICE, on_device(rain), fixed);
+    }
+}
+
+/// A run whose steps all converge does not depend on the rule, and one whose steps never do keeps
+/// one row a step and says so.
+#[test]
+fn only_steps_that_do_not_converge_are_redone() {
+    let with = |halvings, iterations: Option<usize>| {
+        let mut model = inflow();
+        model.redo_halvings = halvings;
+        if let Some(limit) = iterations {
+            model.areas[0].step.max_iterations = limit as _;
+            model.areas[0].step.native_iteration_cap = true;
+            model.areas[0].step.stage_tolerance = 1e-13;
+            model.areas[0].step.volume_tolerance = 1e-13;
+        }
+        fixed(&model).remove(0)
+    };
+    let (exact, default) = (with(0, None), with(REDO_HALVINGS, None));
+    assert_eq!(format!("{exact:?}"), format!("{default:?}"));
+    assert_eq!(default.redone, Default::default());
+
+    let (exact, default) = (with(0, Some(1)), with(REDO_HALVINGS, Some(1)));
+    let left = exact.redone.unconverged;
+    assert!(exact.redone.steps == 0 && left > 0, "{:?}", exact.redone);
+    assert!(exact.redone.warning().is_none());
+    let redone = &default.redone;
+    assert!(redone.steps >= left && redone.unconverged > 0, "{redone:?}");
+    // Every piece of such a step goes to the smallest size, unless its first halves converge.
+    assert!(redone.pieces > 8 * redone.steps, "{redone:?}");
+    assert_eq!(redone.shortest_seconds, 0.25);
+    assert_eq!(default.iterations.len(), exact.iterations.len());
+    let warning = redone.warning().unwrap();
+    assert!(warning.contains(&format!("{} of them", redone.unconverged)));
+}

@@ -239,7 +239,8 @@ impl LateralMesh {
         let last = Opening {
             width: record.final_width,
             bottom: record.final_invert,
-            side_slope: record.side_slope,
+            left_slope: record.left_slope,
+            right_slope: record.right_slope,
             top: None,
         };
         if self.opened(last).is_none() {
@@ -1786,7 +1787,8 @@ mod tests {
         let opening = crate::breach::Opening {
             width: 100.0,
             bottom: 942.8,
-            side_slope: 0.2,
+            left_slope: 0.2,
+            right_slope: 0.2,
             top: None,
         };
         let open = closed.opened(opening).unwrap();
@@ -1814,7 +1816,8 @@ mod tests {
         let opening = crate::breach::Opening {
             width: 3.333378,
             bottom: 943.3333,
-            side_slope: 0.0,
+            left_slope: 0.0,
+            right_slope: 0.0,
             top: Some(946.6667),
         };
         let pipe = closed.opened(opening).unwrap();
@@ -1850,7 +1853,8 @@ mod tests {
             lateral: false,
             final_width: 100.0,
             final_invert: 942.8,
-            side_slope: 0.2,
+            left_slope: 0.2,
+            right_slope: 0.2,
             trigger: 947.0,
             formation_seconds: 7200.0,
             table: breached(false).breach.unwrap().growth_table(),

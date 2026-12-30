@@ -6,7 +6,7 @@ of its outlet line, and the preprocessor of the downstream plan reads it back in
 of an inflow line.
 
 `fast-unsteady solve-dag` solves such a set of 2D plans in one process. The upstream flows reach
-the downstream solve in memory: no DSS file is written and no plan is edited. It is opt-in and
+the downstream solve in memory: it takes no DSS file and no plan is edited. It is opt-in and
 experimental.
 
 ```bash
@@ -56,7 +56,7 @@ The same graph in JSON has the form `{"nodes": {"upper": {"plan": "..."}}, "edge
 | Node field | Meaning |
 |---|---|
 | `plan` | The plan HDF. |
-| `plans` | A table of storm name to plan HDF, for storms that have their own plan. A storm without an entry uses `plan`. The plans of one node must have identical geometry, as for `solve-ensemble --bundles`. |
+| `plans` | A table of storm name to plan HDF, for storms that have their own plan. A storm without an entry uses `plan`. The plans of one node must have identical geometry. |
 | `x` | The `--x` value of the node's solves. |
 | `allow` | `--allow-unqualified-feature` keys for this node only. |
 
@@ -206,8 +206,9 @@ DSS.
 - The upstream hydrograph must start no later and end no earlier than the downstream window.
 - Taking the flow of a reference line requires the reference output of the upstream solve, as
   `FAST_UNSTEADY_WRITE_REFERENCE_OUTPUT=1` does. The other results are unchanged.
-- No DSS file is written. A plan that asks for one is reported as before
-  ([omitted outputs](omitted-outputs.md)).
+- The transfer writes and reads no DSS file. A plan with `Write DSS File = T` still gets its own
+  [project DSS file](dss-output.md) in `--out-dir`. Two nodes that name one file share it, and two
+  nodes with the same Plan ShortID as well write the same records, so the later one stays.
 
 ## Validation
 

@@ -389,7 +389,7 @@ mod qualification {
         assert!(initial_difference <= 0.000_1);
         let mut last_flow = river.ic.q[0];
         let seconds = f64::from(river.params.dt_s);
-        let due = usize::try_from(dw.output_seconds / dw.base_step_seconds).unwrap();
+        let due = usize::try_from(dw.output_seconds / dw.base_step_seconds()).unwrap();
         assert_eq!(due, 5);
         let full = std::env::var_os("FAST_UNSTEADY_BE17B_FULL").is_some();
         let steps = if full { river.steps } else { due };

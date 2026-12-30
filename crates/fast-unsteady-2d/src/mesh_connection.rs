@@ -493,8 +493,9 @@ impl MeshBreach {
             .ok_or_else(invalid)?[0][1];
         let input = input.with_crest(top);
         let last = input.growth;
-        let reach = 0.5 * last.final_width + last.side_slope * (top - last.final_invert);
-        let [lo, hi] = [input.station - reach, input.station + reach];
+        let reach_left = 0.5 * last.final_width + last.left_slope * (top - last.final_invert);
+        let reach_right = 0.5 * last.final_width + last.right_slope * (top - last.final_invert);
+        let [lo, hi] = [input.station - reach_left, input.station + reach_right];
         let level = crest
             .windows(2)
             .filter(|span| span[0][0] < hi && span[1][0] > lo)
@@ -760,13 +761,14 @@ impl MeshConnection {
     /// where the crest is.
     fn breach_pieces(&self, breach: &MeshBreach, opening: Opening) -> Vec<CrestPiece> {
         let half = 0.5 * opening.width;
-        let wing = opening.side_slope * (breach.top - opening.bottom);
+        let wing_left = opening.left_slope * (breach.top - opening.bottom);
+        let wing_right = opening.right_slope * (breach.top - opening.bottom);
         let station = breach.input.station;
         let outline = [
-            [station - (half + wing), breach.top],
+            [station - (half + wing_left), breach.top],
             [station - half, opening.bottom],
             [station + half, opening.bottom],
-            [station + (half + wing), breach.top],
+            [station + (half + wing_right), breach.top],
         ];
         let mut pieces = Vec::new();
         for span in outline.windows(2) {
@@ -1251,6 +1253,7 @@ impl MeshConnection {
                 .as_ref()
                 .map(|culverts| culverts.output_groups(sides)),
             equation_weir: false,
+            outlet_curve: false,
             node_pointer: self.node_pointer,
             starting_station: self.segment_stations[0],
             reference_station: breach_station.unwrap_or_else(|| self.reference_station()),
@@ -1423,6 +1426,7 @@ impl MeshConnection {
                 structure_stages[0],
                 structure_stages[1],
                 outlets,
+                0.0,
             ],
             breach,
             weir,
@@ -1442,12 +1446,14 @@ impl ExchangeBreach {
         let mut values = [f32::NAN; 10];
         values[..2].copy_from_slice(&self.heads);
         if let Some(opening) = self.opening {
-            let side_slope = opening.top.map_or(opening.side_slope, |_| f32::NAN);
+            let [left_slope, right_slope] = opening
+                .top
+                .map_or([opening.left_slope, opening.right_slope], |_| [f32::NAN; 2]);
             values[2..].copy_from_slice(&[
                 opening.width,
                 opening.bottom,
-                side_slope,
-                side_slope,
+                left_slope,
+                right_slope,
                 self.discharge,
                 if self.area > 0.0 {
                     self.discharge / self.area
@@ -2189,6 +2195,45 @@ mod tests {
         // The full cut is 40 + 2 x 4 ft wide: it needs 24 ft of level crest on both sides.
         assert!(MeshBreach::new(breach_input("24"), &link).is_ok());
         assert!(MeshBreach::new(breach_input("23"), &link).is_err());
+
+        // Unequal slopes (left 0.25 -> 22 ft reach, right 0.75 -> 26 ft reach) enforce asymmetric
+        // crest extents and place the wider wing on the high-station side.
+        let asym_input = |station: &str| {
+            let row =
+                |fields: &[&str]| fields.iter().map(|f| format!("{f:>8}")).collect::<String>();
+            let lines = [
+                "Breach Data".to_owned(),
+                row(&["1"]),
+                row(&[
+                    "1", station, ".5", "T", "F", "", "", "", "2.6", "0", "T", "T", "", "0",
+                ]),
+                row(&["40", "12", "", ".25", ".75", "T", "T", "1"]),
+                row(&["18", "0.", "1", "14", "T", "F", "F", "", "", "F", "F"]),
+                row(&["2"]),
+                row(&["0", "0", "1", "1"]),
+                "Hydrograph Data".to_owned(),
+            ];
+            crate::breach::read(&lines.join("\n"), 64.3481)
+                .unwrap()
+                .remove(0)
+        };
+        assert!(MeshBreach::new(asym_input("22"), &link).is_ok());
+        assert!(MeshBreach::new(asym_input("21"), &link).is_err());
+        assert!(MeshBreach::new(asym_input("274"), &link).is_ok());
+        assert!(MeshBreach::new(asym_input("275"), &link).is_err());
+        let asym_breach = MeshBreach::new(asym_input("150"), &link).unwrap();
+        let pieces = link.breach_pieces(
+            &asym_breach,
+            crate::breach::Opening {
+                width: 40.0,
+                bottom: 12.0,
+                left_slope: 0.25,
+                right_slope: 0.75,
+                top: None,
+            },
+        );
+        assert_eq!(pieces.first().unwrap().start, 128.0);
+        assert_eq!(pieces.last().unwrap().end, 176.0);
     }
 
     #[test]

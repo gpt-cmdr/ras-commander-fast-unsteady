@@ -1,5 +1,6 @@
 //! Two solves of one plan by one build write the same file, byte for byte. One line may differ:
-//! the engine's own run time, in the compute messages of a plan with a finite-difference reach
+//! the engine's own run time, in the compute messages (and their RTF twin) of a plan with a
+//! finite-difference reach
 //! (docs/results-schema.md, "Repeated runs"). `harness/tree_compare.py` allows the same line and
 //! nothing else.
 
@@ -55,7 +56,20 @@ fn without_wall_time(path: &Path) -> Vec<u8> {
         len: blanked.len() as u32,
     };
     messages.fill = vec![0; blanked.len()];
-    messages.data = blanked.into_bytes();
+    messages.data = blanked.clone().into_bytes();
+    // The RTF twin carries the same line; regenerate it from the blanked text.
+    let rtf = fast_unsteady_results::rtf_of(&blanked);
+    let rtf_ds = image
+        .datasets
+        .iter_mut()
+        .find(|d| d.name == "Results/Summary/Compute Messages (rtf)")
+        .expect("compute messages (rtf)");
+    rtf_ds.raw_chunks = None;
+    rtf_ds.dtype = H5Type::Str {
+        len: rtf.len() as u32,
+    };
+    rtf_ds.fill = vec![0; rtf.len()];
+    rtf_ds.data = rtf.into_bytes();
     writer::encode(&image)
 }
 
@@ -75,6 +89,20 @@ fn a_2d_plan_gives_the_same_file_again() {
             std::fs::read(out).unwrap()
         })
         .collect();
+    // The permanent provenance record is part of those identical bytes: its banner heads
+    // the compute messages of the repeated files.
+    let decoded = read_image(&scratch.path("0.hdf")).unwrap();
+    let messages = decoded
+        .datasets
+        .iter()
+        .find(|d| d.name == MESSAGES)
+        .unwrap();
+    assert!(
+        messages
+            .data
+            .starts_with(fast_unsteady_results::BANNER_PREFIX.as_bytes()),
+        "the provenance banner opens the compute messages"
+    );
     // Not assert_eq: it would print the files.
     assert!(files[0] == files[1], "one and four I/O threads");
     assert!(files[1] == files[2], "the same run again");

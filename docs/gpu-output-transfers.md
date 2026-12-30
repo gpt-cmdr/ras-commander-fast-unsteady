@@ -58,16 +58,25 @@ writer thread    wait done(k) | build row k | release buffer k%2
 | SWE on the Courant clock | state read back each step |
 | Diffusion wave, fixed step, one area | rows beside the solver |
 | Diffusion wave, fixed step, with infiltration, same-mesh connections, withdrawals, calibration regions, planned restart files, a velocity check, or linked by hydrograph files | state read back at each output time |
-| Diffusion wave on the Courant clock, full output | state read back once after the area warm-up, then at each row of the adaptive and base series |
+| Diffusion wave on the Courant clock, full output | The solver samples face Courants and records adaptive hydrographs. A background writer records subsequent base rows on eligible single-area plans. |
 | Diffusion wave with `envelope-only`, either clock | no output rows; calibration regions, planned restart files, a velocity check and hydrograph links keep the readback |
 | Diffusion wave with several areas, pools or two-mesh links | state read back each step |
 
 A diffusion-wave flow line that withdraws water needs the state before each of its steps, as the host
 limits the withdrawal. Such a plan reads the state back every step with either profile.
 
-Most of the synchronous cases use the state on the host between steps, to evaluate a structure or to
-add up a volume, so there is no copy to defer. The Courant clocks only need part of it and could be
-moved later.
+The Courant diffusion-wave writer starts after the initial row has attached the HDF sink.
+Each queued row carries the last accepted piece’s duration, its boundary state and rainfall,
+and the Courant maximum for the whole interval. The solver still reads the state for face
+Courant records and interpolation. Plans with infiltration, connections, reference or additional
+outputs, calibration regions, planned restart writes, a velocity check or hydrograph links
+keep synchronous base rows. Missing device envelopes or copy buffers also leave rows synchronous.
+Set `FAST_UNSTEADY_GPU_IO=sync` to compare both paths.
+
+For either diffusion-wave clock, large host forcing updates and rain interpolation share the
+worker pool. The GPU upload borrows stages and curve-number parameters on an unpermuted mesh.
+Each session releases the static upload as soon as the device copies it. Concurrent sessions
+can finish reading the same upload before its last owner frees it.
 
 ## Receipt
 

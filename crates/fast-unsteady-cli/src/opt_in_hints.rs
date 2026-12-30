@@ -51,6 +51,9 @@ pub struct Hints {
     pub remaining: Vec<(String, String)>,
     /// Assessments made.
     pub assessments: usize,
+    /// For each key of [`Hints::keys`] whose feature a comparison showed to differ from HEC-RAS,
+    /// what differed. The caller fills it.
+    pub known_differences: BTreeMap<String, String>,
 }
 
 impl Hints {
@@ -90,6 +93,7 @@ impl Hints {
                 .map(|(key, detail)| serde_json::json!({"key": key, "detail": detail}))
                 .collect::<Vec<_>>(),
             "assessments": self.assessments,
+            "known_differences": self.known_differences,
             "unqualified": !self.keys.is_empty() || self.ruleset,
             "note": "admission only: a run under these keys is unqualified",
         })
@@ -195,6 +199,7 @@ pub fn find(
         admits,
         remaining: last.refused,
         assessments,
+        known_differences: BTreeMap::new(),
     }))
 }
 
@@ -259,6 +264,9 @@ pub fn lines(hints: &Hints) -> Vec<String> {
             )
         })
         .collect();
+    out.extend(hints.known_differences.iter().map(|(key, what)| {
+        format!("fast-unsteady: hint: {key} is known to differ from HEC-RAS: {what}")
+    }));
     let flags = hints.flags().join(" ");
     out.push(if hints.remaining.is_empty() {
         format!("fast-unsteady: hint: with {flags} the plan is supported (unqualified)")

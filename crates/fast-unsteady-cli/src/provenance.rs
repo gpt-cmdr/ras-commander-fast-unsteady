@@ -22,8 +22,15 @@ pub(crate) struct RunProvenance {
     pub unqualified_features_used: Vec<String>,
     /// The assumption switches among them.
     pub assumption_switches: Vec<String>,
+    /// The corrections of native defects that the run applied (docs/native-defects.md).
+    pub corrections: Vec<String>,
     /// The factor on the 2D rain; 1 when none was asked for.
     pub rain_scale: f64,
+    /// The user-facing solver that ran (`placeholder` without one), for the HDF record.
+    pub solver: String,
+    /// The accuracy tier (`L1`, `L2` or `unqualified`); `unqualified` until the solve path
+    /// sets it from the evidence table.
+    pub accuracy_tier: String,
 }
 
 impl RunProvenance {
@@ -39,25 +46,77 @@ impl RunProvenance {
                 used.push((*key).to_owned());
             }
         }
+        let solver = match &linear_solver {
+            Some(name) if execution_target == "cuda-resident" && name == "gpu-amg" => {
+                "gpu-amg-vram".to_owned()
+            }
+            Some(name) => name.clone(),
+            None => "placeholder".to_owned(),
+        };
         Self {
+            solver,
             physics: request.physics.name(),
             linear_solver,
             execution_target,
             granted: request.grants.clone(),
             unqualified_features_used: used,
             assumption_switches: switches.iter().map(|s| (*s).to_owned()).collect(),
+            corrections: Vec::new(),
             rain_scale: request.rain_scale.unwrap_or(1.0),
+            accuracy_tier: crate::accuracy_tier::UNQUALIFIED.to_owned(),
         }
     }
 
-    /// Marks the results. What is as in HEC-RAS 7.0.2 leaves no mark, so a run with nothing to
+    /// Sets the user-facing solver and accuracy tier the solve path resolved (the same
+    /// values its engine report carries), for the permanent HDF record.
+    pub fn with_solver_and_tier(mut self, solver: &str, accuracy_tier: &str) -> Self {
+        self.solver = solver.to_owned();
+        self.accuracy_tier = accuracy_tier.to_owned();
+        self
+    }
+
+    /// Compact, deterministic, key-sorted JSON for `Fast Unsteady Provenance`: keys in
+    /// sorted order, no times, durations or generated ids.
+    pub fn provenance_json(&self) -> String {
+        let mut map = serde_json::Map::new();
+        map.insert("accuracy_tier".into(), json!(self.accuracy_tier));
+        map.insert(
+            "assumption_switches".into(),
+            json!(self.assumption_switches),
+        );
+        map.insert("corrections".into(), json!(self.corrections));
+        map.insert("execution_target".into(), json!(self.execution_target));
+        map.insert("linear_solver".into(), json!(self.solver));
+        map.insert("physics".into(), json!(self.physics));
+        map.insert("producer".into(), json!(fast_unsteady_results::PRODUCER));
+        map.insert("rain_scale".into(), json!(self.rain_scale));
+        map.insert(
+            "unqualified_features_used".into(),
+            json!(self.unqualified_features_used),
+        );
+        serde_json::to_string(&Value::Object(map)).expect("provenance JSON serializes")
+    }
+
+    pub fn with_corrections(mut self, applied: &[&str]) -> Self {
+        self.corrections = applied.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
+    /// Marks the results: permanent solver/tier/provenance attributes and the compute-messages banner on every run, plus the summary marks. What is as in HEC-RAS 7.0.2 leaves no summary mark, so a plain run with nothing to
     /// tell writes the bytes it always wrote.
     pub fn mark(&self, tree: &mut ResultsTree) {
+        let provenance_json = self.provenance_json();
         tree.record_run_marks(&RunMarks {
             unqualified_features: &self.unqualified_features_used,
             assumption_switches: &self.assumption_switches,
             rain_scale: (self.rain_scale != 1.0).then_some(self.rain_scale),
             physics: (self.physics != crate::PhysicsMode::default().name()).then_some(self.physics),
+            solver: &self.solver,
+            execution_target: self.execution_target,
+            accuracy_tier: &self.accuracy_tier,
+            provenance_json: &provenance_json,
+            corrections: &self.corrections,
+            physics_name: self.physics,
         });
     }
 
@@ -112,6 +171,7 @@ pub(crate) fn record_in_batch(
     entry["rain_scale"] = json!(provenance.map_or(asked.unwrap_or(1.0), |p| p.rain_scale));
     entry["unqualified_features_used"] = json!(provenance.map(|p| &p.unqualified_features_used));
     entry["assumption_switches"] = json!(provenance.map(|p| &p.assumption_switches));
+    entry["corrections"] = json!(provenance.map(|p| &p.corrections));
 }
 
 /// The number of an exit code a solve returns. `ExitCode` does not give it out.
@@ -185,7 +245,8 @@ mod tests {
             (Some("gpu-amg".into()), "cuda-resident"),
             &["event.wind", "solver.gpu_dw_vram", "event.wind"],
             &["A_SWITCH", "event.wind"],
-        );
+        )
+        .with_corrections(&["ND-0 a correction"]);
         let used = ["event.wind", "solver.gpu_dw_vram", "A_SWITCH"];
         assert_eq!(run.unqualified_features_used, used);
         let mut receipt = json!({});
@@ -200,6 +261,7 @@ mod tests {
             assert_eq!(receipt[key], entry[key], "{key}");
         }
         assert_eq!(receipt["provenance"]["rain_scale"], entry["rain_scale"]);
+        assert_eq!(entry["corrections"], json!(["ND-0 a correction"]));
         assert_eq!(
             attrs(&run),
             [
@@ -217,6 +279,177 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn marked(provenance: &RunProvenance) -> File {
+        let mut tree = ResultsTree::default();
+        tree.record_corrections(
+            &provenance
+                .corrections
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        );
+        provenance.mark(&mut tree);
+        let mut image = File::default();
+        tree.apply(&mut image);
+        image
+    }
+
+    fn unsteady(image: &File) -> Vec<(String, String)> {
+        let mut all: Vec<_> = image
+            .group_attrs
+            .iter()
+            .filter(|(group, _)| group == fast_unsteady_results::UNSTEADY)
+            .flat_map(|(_, attrs)| attrs)
+            .map(|a| (a.name.clone(), text(&a.values)))
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn messages(image: &File) -> String {
+        let ds = image
+            .datasets
+            .iter()
+            .find(|d| d.name == fast_unsteady_results::COMPUTE_MESSAGES)
+            .expect("compute messages");
+        let end = ds
+            .data
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(ds.data.len());
+        String::from_utf8(ds.data[..end].to_vec()).unwrap()
+    }
+
+    /// Every run, plain or not, carries the four permanent attributes and the banner; the
+    /// experimental line appears exactly for an unqualified or corrected run.
+    #[test]
+    fn permanent_attributes_and_banner_on_every_run() {
+        let qualified = RunProvenance::new(&request(None), (Some("mkl".into()), "host"), &[], &[])
+            .with_solver_and_tier("mkl", "L1");
+        let image = marked(&qualified);
+        let permanent: Vec<_> = unsteady(&image)
+            .into_iter()
+            .filter(|(name, _)| {
+                [
+                    fast_unsteady_results::SOLVER_ATTR,
+                    fast_unsteady_results::EXECUTION_TARGET_ATTR,
+                    fast_unsteady_results::ACCURACY_TIER_ATTR,
+                    fast_unsteady_results::PROVENANCE_ATTR,
+                ]
+                .contains(&name.as_str())
+            })
+            .collect();
+        assert_eq!(permanent.len(), 4, "{permanent:?}");
+        let json_text = &permanent
+            .iter()
+            .find(|(n, _)| n == fast_unsteady_results::PROVENANCE_ATTR)
+            .unwrap()
+            .1;
+        let parsed: Value = serde_json::from_str(json_text).unwrap();
+        assert_eq!(parsed["producer"], json!(fast_unsteady_results::PRODUCER));
+        assert_eq!(parsed["physics"], "hecras-702");
+        assert_eq!(parsed["linear_solver"], "mkl");
+        assert_eq!(parsed["execution_target"], "host");
+        assert_eq!(parsed["accuracy_tier"], "L1");
+        assert_eq!(parsed["unqualified_features_used"], json!([]));
+        assert_eq!(parsed["corrections"], json!([]));
+        assert_eq!(parsed["rain_scale"], 1.0);
+        // Key-sorted and compact: keys appear in alphabetical order in the text.
+        let keys: Vec<&str> = parsed
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted);
+        let version = fast_unsteady_results::PRODUCER
+            .strip_prefix("ras-commander-fast-unsteady ")
+            .unwrap();
+        let text = messages(&image);
+        assert_eq!(
+            text.lines().next().unwrap(),
+            format!(
+                "[ras-commander-fast-unsteady {version} | solver=mkl | target=host | physics=hecras-702 | tier=L1]"
+            )
+        );
+        assert!(!text.contains("EXPERIMENTAL"), "{text}");
+
+        let experimental = RunProvenance::new(
+            &request(Some(1.25)),
+            (Some("gpu-amg".into()), "cuda-resident"),
+            &["solver.gpu_dw_vram"],
+            &[],
+        )
+        .with_corrections(&["ND-0 a correction"])
+        .with_solver_and_tier("gpu-amg-vram", "unqualified");
+        let image = marked(&experimental);
+        let attrs = unsteady(&image);
+        assert!(attrs.contains(&("Fast Unsteady Solver".into(), "gpu-amg-vram".into())));
+        assert!(attrs.contains(&(
+            "Fast Unsteady Execution Target".into(),
+            "cuda-resident".into()
+        )));
+        assert!(attrs.contains(&("Fast Unsteady Accuracy Tier".into(), "unqualified".into())));
+        assert!(attrs.contains(&(
+            "Fast Unsteady Corrections".into(),
+            "ND-0 a correction".into()
+        )));
+        let text = messages(&image);
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            format!(
+                "[ras-commander-fast-unsteady {version} | solver=gpu-amg-vram | target=cuda-resident | physics=hecras-702 | tier=unqualified (EXPERIMENTAL)]"
+            )
+        );
+        assert_eq!(
+            lines.next().unwrap(),
+            "*** EXPERIMENTAL / UNQUALIFIED RUN *** (unqualified=[solver.gpu_dw_vram], corrections=[ND-0 a correction])"
+        );
+        // The RTF twin the GUI reads and the zero-time process table ride along.
+        let names: Vec<&str> = image.datasets.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&fast_unsteady_results::COMPUTE_MESSAGES_RTF));
+        assert!(names.contains(&fast_unsteady_results::COMPUTE_PROCESSES));
+        let rtf = image
+            .datasets
+            .iter()
+            .find(|d| d.name == fast_unsteady_results::COMPUTE_MESSAGES_RTF)
+            .unwrap();
+        let rtf_text = String::from_utf8(rtf.data.clone()).unwrap();
+        assert!(rtf_text.starts_with("{\\rtf1"), "{rtf_text}");
+        assert!(rtf_text.contains("solver=gpu-amg-vram"), "{rtf_text}");
+        assert!(
+            rtf_text.contains("EXPERIMENTAL / UNQUALIFIED RUN"),
+            "{rtf_text}"
+        );
+        assert!(rtf_text.ends_with('}'), "{rtf_text}");
+        let processes = image
+            .datasets
+            .iter()
+            .find(|d| d.name == fast_unsteady_results::COMPUTE_PROCESSES)
+            .unwrap();
+        // Native row width: 34+64+21+4+7+213+12+4.
+        assert_eq!(processes.data.len(), 359);
+        assert!(processes.data.starts_with(b"ras-commander-fast-unsteady"));
+        // Marking again writes the same bytes (no second banner, no duplicate attributes).
+        let again = marked(&experimental);
+        assert_eq!(messages(&again), text);
+        assert_eq!(unsteady(&again), attrs);
+    }
+
+    /// A run without a linear solver is recorded as a placeholder, never left blank.
+    #[test]
+    fn a_placeholder_run_names_itself() {
+        let run = RunProvenance::new(&request(None), (None, "host"), &[], &[]);
+        assert_eq!(run.solver, "placeholder");
+        assert_eq!(run.accuracy_tier, "unqualified");
+        let image = marked(&run);
+        assert!(unsteady(&image).contains(&("Fast Unsteady Solver".into(), "placeholder".into())));
+        assert!(messages(&image).contains("solver=placeholder"));
     }
 
     #[test]

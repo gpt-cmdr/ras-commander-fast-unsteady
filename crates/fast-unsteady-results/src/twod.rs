@@ -68,7 +68,11 @@ pub struct DssIntervals {
 
 impl DssIntervals {
     /// Read fixed-step DSS output intervals from the boundary sidecar.
-    pub fn read(bundle: &Bundle, computation_seconds: i64) -> Result<Self, String> {
+    pub fn read(
+        bundle: &Bundle,
+        computation: impl Into<time::StepInterval>,
+    ) -> Result<Self, String> {
+        let computation = computation.into();
         let controls = std::fs::read(&bundle.summary.boundary_sidecar.path)
             .map_err(|e| format!("2D boundary sidecar: {e}"))?;
         let controls = String::from_utf8_lossy(&controls);
@@ -79,7 +83,7 @@ impl DssIntervals {
                 .find_map(|(name, value)| (name.trim() == key).then_some(value))
                 .ok_or_else(|| format!("2D boundary sidecar is missing {key}"))?;
             let interval = time::parse_interval(value)?;
-            if computation_seconds <= 0 || interval % computation_seconds != 0 {
+            if !computation.divides(interval) {
                 return Err(format!("{key} is off the computation grid"));
             }
             Ok(interval)
@@ -267,21 +271,30 @@ pub fn fixed_step_series_through(
     computation_end: time::Instant,
 ) -> Result<ResultsTree, String> {
     let &start = times.first().ok_or("missing 2D output times")?;
-    let step = time::parse_interval(&bundle.summary.plan.computation_interval)?;
-    if step_seconds.iter().any(|seconds| *seconds != step as f32) {
+    let step = time::StepInterval::parse(&bundle.summary.plan.computation_interval)?;
+    if step_seconds
+        .iter()
+        .any(|seconds| *seconds != step.seconds() as f32)
+    {
         return Err("fixed-step 2D output received variable computation steps".into());
     }
-    let comp_times = time::axis(start, computation_end, step)?;
-    let comp_days = time::fixed_step_days(comp_times.len(), step, initial_day);
+    let span = computation_end - start;
+    if span < 0 || !step.divides(span) {
+        return Err(format!(
+            "window of {span} s is not a multiple of the {step} s interval"
+        ));
+    }
+    let steps = 0..=step.steps_in(span);
+    let comp_days = time::fixed_step_days(steps.clone().count(), step.seconds(), initial_day);
     let days = times
         .iter()
         .map(|t| {
             let elapsed = t - start;
-            if elapsed < 0 || elapsed % step != 0 {
+            if elapsed < 0 || !step.divides(elapsed) {
                 return Err(format!("2D output instant {t} is off the computation grid"));
             }
             comp_days
-                .get((elapsed / step) as usize)
+                .get(step.steps_in(elapsed) as usize)
                 .copied()
                 .ok_or_else(|| format!("2D output instant {t} is beyond the computation window"))
         })
@@ -289,13 +302,12 @@ pub fn fixed_step_series_through(
     let mut tree = prototype_with_days(times, &days, step_seconds, areas)?;
     tree.datasets.push(f64_dataset(
         &format!("{COMPUTATION_GLOBAL}/Time"),
-        &[comp_times.len() as u64],
+        &[comp_days.len() as u64],
         &comp_days,
         Vec::new(),
     ));
-    let stamps = comp_times
-        .iter()
-        .map(|&t| time::stamp_ms(t))
+    let stamps = steps
+        .map(|k| step.stamp_ms(start, k * step.ticks()))
         .collect::<Vec<_>>();
     tree.datasets.push(string_dataset(
         &format!("{COMPUTATION_GLOBAL}/Time Date Stamp (ms)"),
@@ -309,11 +321,9 @@ pub fn fixed_step_series_through(
         (DSS_HYDROGRAPH, intervals.hydrograph_seconds),
         (DSS_PROFILE, intervals.profile_seconds),
     ] {
-        let stride = usize::try_from(interval / step).map_err(|e| e.to_string())?;
-        let block_times = comp_times
-            .iter()
-            .step_by(stride)
-            .copied()
+        let stride = usize::try_from(step.steps_in(interval)).map_err(|e| e.to_string())?;
+        let block_times = (0..=span / interval)
+            .map(|k| start + k * interval)
             .collect::<Vec<_>>();
         let block_days = comp_days
             .iter()
@@ -330,7 +340,7 @@ pub fn fixed_step_series_through(
             &format!("{root}/Unsteady Time Series"),
             &block_times,
             &block_days,
-            &vec![step as f32; block_times.len()],
+            &vec![step.seconds() as f32; block_times.len()],
         )?;
     }
     Ok(tree)

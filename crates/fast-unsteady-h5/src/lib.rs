@@ -127,6 +127,14 @@ fn io_threads(value: Option<&str>) -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
+/// The pool this thread's HDF work runs on, for a reader that decodes and checks what it has read:
+/// a storm with a pool of its own ([`with_codec_pool`]) keeps to that one here too. `None`: the
+/// calling thread alone.
+#[cfg(feature = "parallel")]
+pub fn reader_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    codec_pool()
+}
+
 /// The pool a solve's staging thread may compress on, asked for on the solve's own thread.
 ///
 /// `None` when the solve runs on a pool of its own ([`with_codec_pool`]): the staging thread then

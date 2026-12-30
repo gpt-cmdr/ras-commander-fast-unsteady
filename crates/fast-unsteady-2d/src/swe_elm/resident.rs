@@ -120,12 +120,12 @@ impl<'scope> ResidentRun<'scope> {
     pub(super) fn accept(
         &mut self,
         engine: &mut SweElm<'_>,
-        time: i64,
+        time: f64,
         step_seconds: f32,
         base: bool,
         dss: bool,
     ) -> Result<(), String> {
-        engine.update_envelope(((time as f64 / 3600.0) as f32) / 24.0)?;
+        engine.update_envelope(((time / 3600.0) as f32) / 24.0)?;
         let Some(rows) = self.rows.as_mut().filter(|_| base || dss) else {
             return Ok(());
         };
