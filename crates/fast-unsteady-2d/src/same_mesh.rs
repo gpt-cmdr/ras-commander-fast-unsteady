@@ -938,15 +938,19 @@ impl GateTable {
 ///
 /// What the preparation can still change counts in the plan's favour: a column the file lacks
 /// because it is newer than the file, the weir reference (every 6.x compile writes 0), the culvert
-/// barrels and the gate openings.
+/// barrels and the gate openings. So does an outlet rating curve that cannot be read; the second
+/// value says why it could not be.
 pub(crate) fn refused_before_preparation(
     h: &H5,
     plan: &PlanContext,
     written_by: Option<RuleSet>,
-) -> Result<Vec<Classified>, String> {
+) -> Result<(Vec<Classified>, Option<String>), String> {
     let table = StructureTable::read(h)?;
     let gates = GateTable::read(h)?;
-    let outlets = CurveRecord::read_all(h).unwrap_or_default();
+    let (outlets, unread) = match CurveRecord::read_all(h) {
+        Ok(outlets) => (outlets, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
     let switches = crate::rule_switches::switches();
     let mut out = Vec::new();
     for (i, item) in table.fields.iter().enumerate() {
@@ -1002,7 +1006,7 @@ pub(crate) fn refused_before_preparation(
             });
         }
     }
-    Ok(out)
+    Ok((out, unread))
 }
 
 /// Every same-mesh connection with its disqualifiers.

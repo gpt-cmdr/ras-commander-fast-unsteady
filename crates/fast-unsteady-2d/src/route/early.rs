@@ -212,11 +212,11 @@ fn geometry_refusals(
     let version = version.get("File Version").and_then(Value::as_text);
     let written_by = version.and_then(RuleSet::from_file_version);
     match same_mesh::refused_before_preparation(h5, &context, written_by) {
-        Ok(found) => out.extend(
-            found
-                .into_iter()
-                .map(|c| refusal(c.key(), c.detail(), "P4")),
-        ),
+        Ok((found, unread)) => {
+            let refused = found.into_iter();
+            out.extend(refused.map(|c| refusal(c.key(), c.detail(), "P4")));
+            not_checked.extend(unread.map(|e| format!("the outlet rating curves: {e}")));
+        }
         Err(e) => not_checked.push(format!("the SA/2D connections: {e}")),
     }
     if known {
@@ -227,7 +227,10 @@ fn geometry_refusals(
             courant: plan.courant,
             rain,
         };
-        out.extend(losses(area_infiltration(h5)?, context, &equations, ruleset));
+        match area_infiltration(h5) {
+            Ok(layers) => out.extend(losses(layers, context, &equations, ruleset)),
+            Err(e) => not_checked.push(format!("the infiltration and impervious layers: {e}")),
+        }
     }
     Ok((out, not_checked))
 }
@@ -526,6 +529,29 @@ mod tests {
             assert_eq!(detail.contains("non-sluice gate"), refused, "{detail}");
             assert_eq!(detail.is_empty(), !refused, "{detail}");
         }
+    }
+
+    /// What cannot be read is said, and takes nothing back that was found.
+    #[test]
+    fn a_part_that_cannot_be_read_leaves_the_rest_checked() {
+        let mut file = areas(&["Area"]);
+        connection(&mut file, "Area", "Broad Crested", "1");
+        gate(&mut file, "1");
+        // Numbers where HEC-RAS writes a table of names.
+        layer(&mut file, "Area", "Infiltration", &["Properties"]);
+        // An outlet rating curve without its values.
+        let group = "Geometry/Structures/Outlet Rating Curves";
+        file.group_attrs.push((group.into(), Vec::new()));
+        let fields = [("Structure ID", I32), ("Is Flow", I32), ("Station", F32)];
+        let path = format!("{group}/Attributes");
+        table(&mut file, &path, &fields, &["0", "0", "10"]);
+        let early = Project::new("part", DIFFUSION_WAVE, "", Some(&file)).check(None);
+        assert_eq!(keys(&early), [same_mesh::REFUSAL_KEY]);
+        let [curves, layers] = early.not_checked.as_slice() else {
+            panic!("{:?}", early.not_checked)
+        };
+        assert!(curves.starts_with("the outlet rating curves: "), "{curves}");
+        assert!(layers.starts_with("the infiltration and"), "{layers}");
     }
 
     #[test]
