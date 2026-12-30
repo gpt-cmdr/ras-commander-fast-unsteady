@@ -35,7 +35,11 @@
 //! overflow. Other forms are refused with [`REFUSAL_KEY`] and a detail for each disqualifier.
 
 use crate::same_mesh_outlet::CurveRecord;
-use fast_unsteady_bundle::{Bundle, hdf::Value, ruleset::RuleSet};
+use fast_unsteady_bundle::{
+    Bundle,
+    hdf::{H5, Value},
+    ruleset::RuleSet,
+};
 use std::collections::BTreeMap;
 
 /// Stable refusal key for same-mesh connections.
@@ -219,6 +223,19 @@ pub fn gate_disqualifiers(gate: &GateDetail) -> Vec<String> {
 }
 
 fn scheduled_gate_disqualifiers(gate: &GateDetail, uses_curve: bool) -> Vec<String> {
+    let mut out = gate_option_disqualifiers(gate, uses_curve);
+    out.extend(opening_disqualifiers(gate, uses_curve));
+    gate_reasons(gate, out)
+}
+
+/// `reasons` with the gate group they are about.
+fn gate_reasons(gate: &GateDetail, reasons: Vec<String>) -> Vec<String> {
+    let named = |reason| format!("gate group {:?}: {reason}", gate.name);
+    reasons.into_iter().map(named).collect()
+}
+
+/// What the group's options leave outside the gate law. The geometry alone tells it.
+fn gate_option_disqualifiers(gate: &GateDetail, uses_curve: bool) -> Vec<String> {
     let mut out = Vec::new();
     for (value, column, set) in [
         (gate.use_momentum, "Use Momentum", "momentum option"),
@@ -249,6 +266,11 @@ fn scheduled_gate_disqualifiers(gate: &GateDetail, uses_curve: bool) -> Vec<Stri
             None => out.push("no 'User Curve Set' column".into()),
         }
     }
+    out
+}
+
+fn opening_disqualifiers(gate: &GateDetail, uses_curve: bool) -> Vec<String> {
+    let mut out = Vec::new();
     match &gate.openings {
         Err(reason) => out.push(reason.clone()),
         Ok(values) if values.is_empty() => out.push("the opening schedule has no ordinates".into()),
@@ -276,9 +298,7 @@ fn scheduled_gate_disqualifiers(gate: &GateDetail, uses_curve: bool) -> Vec<Stri
             }
         }
     }
-    out.into_iter()
-        .map(|reason| format!("gate group {:?}: {reason}", gate.name))
-        .collect()
+    out
 }
 
 /// The prescribed opening ordinates of gate group `name` at structure node `node` in the
@@ -728,73 +748,118 @@ fn absent_momentum(written_by: RuleSet) -> Option<f64> {
     }
 }
 
-/// Every same-mesh connection with its disqualifiers.
-fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
-    let h = &bundle.h5;
-    let count = h
-        .shape(STRUCTURES)?
-        .and_then(|s| s.first().copied())
-        .unwrap_or(0);
-    if count == 0 {
-        return Ok(Vec::new());
+/// The structure rows of a geometry, as far as the guard reads them.
+struct StructureTable {
+    /// `Type`, `Mode`, `US Type`, `US SA/2D`, `DS Type`, `DS SA/2D`, `Weir Shape`, `Connection`.
+    fields: Vec<Vec<String>>,
+    /// Columns by name; `None` for one the table lacks.
+    columns: BTreeMap<&'static str, Option<Vec<f64>>>,
+    rc_counts: Option<Vec<f64>>,
+}
+
+impl StructureTable {
+    /// Without rows when the geometry has no structures.
+    fn read(h: &H5) -> Result<Self, String> {
+        let count = h
+            .shape(STRUCTURES)?
+            .and_then(|s| s.first().copied())
+            .unwrap_or(0);
+        if count == 0 {
+            return Ok(Self {
+                fields: Vec::new(),
+                columns: BTreeMap::new(),
+                rc_counts: None,
+            });
+        }
+        let fields = h.compound_strings(
+            STRUCTURES,
+            &[
+                "Type",
+                "Mode",
+                "US Type",
+                "US SA/2D",
+                "DS Type",
+                "DS SA/2D",
+                "Weir Shape",
+                "Connection",
+            ],
+        )?;
+        let columns = [
+            "Use RC Family",
+            "Use 2D for Overflow",
+            "Culvert Groups",
+            "Gate Groups",
+            "Use Override HW Connectivity",
+            "Use Override TW Connectivity",
+            "Use Velocity into 2D",
+            "Use WS for Weir Reference",
+        ];
+        Ok(Self {
+            fields,
+            columns: columns
+                .map(|name| (name, h.compound_number(STRUCTURES, name).ok()))
+                .into(),
+            rc_counts: h.compound_number(TABLES, "RC (Count)").ok(),
+        })
     }
-    let fields = h.compound_strings(
-        STRUCTURES,
-        &[
-            "Type",
-            "Mode",
-            "US Type",
-            "US SA/2D",
-            "DS Type",
-            "DS SA/2D",
-            "Weir Shape",
-            "Connection",
-        ],
-    )?;
-    let column = |name: &str| h.compound_number(STRUCTURES, name).ok();
-    let [
-        rc,
-        overflow,
-        culverts,
-        gates,
-        hw,
-        tw,
-        velocity,
-        ws_reference,
-    ] = [
-        "Use RC Family",
-        "Use 2D for Overflow",
-        "Culvert Groups",
-        "Gate Groups",
-        "Use Override HW Connectivity",
-        "Use Override TW Connectivity",
-        "Use Velocity into 2D",
-        "Use WS for Weir Reference",
-    ]
-    .map(column);
-    let rc_counts = h.compound_number(TABLES, "RC (Count)").ok();
-    let at = |values: &Option<Vec<f64>>, i: usize| values.as_ref().and_then(|v| v.get(i).copied());
-    let gate_rows: Vec<(f64, GateRow)> = if h.exists(GATES)? {
+
+    fn number(&self, column: &str, i: usize) -> Option<f64> {
+        at(self.columns.get(column)?, i)
+    }
+
+    /// Whether a row is a connection with one 2D area on both sides. A mode-32 bridge has its own
+    /// refusal and opt-in (`crate::bridge::KEY`).
+    fn is_same_mesh(item: &[String]) -> bool {
+        item[0] == "Connection"
+            && item[2] == "2D"
+            && item[4] == "2D"
+            && item[3] == item[5]
+            && item[1] != crate::bridge::MODE
+    }
+
+    fn row(&self, i: usize) -> ConnectionRow {
+        let item = &self.fields[i];
+        ConnectionRow {
+            name: item[7].clone(),
+            mode: item[1].clone(),
+            weir_shape: item[6].clone(),
+            use_2d_for_overflow: self.number("Use 2D for Overflow", i),
+            use_rc_family: self.number("Use RC Family", i),
+            rc_count: at(&self.rc_counts, i),
+            culvert_groups: self.number("Culvert Groups", i),
+            gate_groups: self.number("Gate Groups", i),
+            override_hw: self.number("Use Override HW Connectivity", i),
+            override_tw: self.number("Use Override TW Connectivity", i),
+            use_velocity_into_2d: self.number("Use Velocity into 2D", i),
+            use_ws_for_weir_reference: self.number("Use WS for Weir Reference", i),
+        }
+    }
+}
+
+fn at(values: &Option<Vec<f64>>, i: usize) -> Option<f64> {
+    values.as_ref().and_then(|v| v.get(i).copied())
+}
+
+/// The gate groups of a geometry.
+#[derive(Default)]
+struct GateTable {
+    /// The structure of each group, and what decides its law.
+    rows: Vec<(f64, GateRow)>,
+    names: Vec<Vec<String>>,
+    /// `Height`, `Use Momentum`, `Use Rehbok`, `Use Kindsvater Carter`.
+    numbers: [Option<Vec<f64>>; 4],
+    /// `Spillway Shape`, `User Curve Set`.
+    texts: [Option<Vec<String>>; 2],
+}
+
+impl GateTable {
+    fn read(h: &H5) -> Result<Self, String> {
+        if !h.exists(GATES)? {
+            return Ok(Self::default());
+        }
         let ids = h.compound_number(GATES, "Structure ID")?;
         let methods = h.compound_number(GATES, "Method")?;
         let references = h.compound_number(GATES, "Head Reference")?;
-        ids.into_iter()
-            .zip(methods.into_iter().zip(references))
-            .map(|(id, (method, head_reference))| {
-                (
-                    id,
-                    GateRow {
-                        method,
-                        head_reference,
-                    },
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    // The gate options and opening schedule of each gate group (`gate_disqualifiers`).
-    let gate_detail = if h.exists(GATES)? {
         let number = |field: &str| h.compound_number(GATES, field).ok();
         let text = |field: &str| {
             h.compound_strings(GATES, &[field]).ok().map(|rows| {
@@ -803,20 +868,160 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
                     .collect::<Vec<_>>()
             })
         };
-        Some((
-            h.compound_strings(GATES, &["Name"])?,
-            [
+        Ok(Self {
+            rows: ids
+                .into_iter()
+                .zip(methods.into_iter().zip(references))
+                .map(|(id, (method, head_reference))| {
+                    (
+                        id,
+                        GateRow {
+                            method,
+                            head_reference,
+                        },
+                    )
+                })
+                .collect(),
+            names: h.compound_strings(GATES, &["Name"])?,
+            numbers: [
                 "Height",
                 "Use Momentum",
                 "Use Rehbok",
                 "Use Kindsvater Carter",
             ]
             .map(number),
-            ["Spillway Shape", "User Curve Set"].map(text),
-            h.compound_number(STRUCTURES, "SNN ID").ok(),
-        ))
-    } else {
+            texts: ["Spillway Shape", "User Curve Set"].map(text),
+        })
+    }
+
+    fn of(&self, structure: usize) -> Vec<GateRow> {
+        self.rows
+            .iter()
+            .filter(|(id, _)| *id == structure as f64)
+            .map(|&(_, g)| g)
+            .collect()
+    }
+
+    /// The options of a structure's gate groups, with the openings `openings` finds by name.
+    fn details(
+        &self,
+        structure: usize,
+        mut openings: impl FnMut(&str) -> Result<Vec<f32>, String>,
+    ) -> Vec<GateDetail> {
+        let [height, momentum, rehbok, kindsvater] = &self.numbers;
+        let [shape, curves] = &self.texts;
+        let text = |values: &Option<Vec<String>>, g: usize| {
+            values.as_ref().and_then(|v| v.get(g).cloned())
+        };
+        let own = self.rows.iter().enumerate();
+        own.filter(|(_, (id, _))| *id == structure as f64)
+            .map(|(g, _)| {
+                let name = self.names[g][0].clone();
+                GateDetail {
+                    openings: openings(&name),
+                    name,
+                    height: at(height, g),
+                    use_momentum: at(momentum, g),
+                    use_rehbok: at(rehbok, g),
+                    use_kindsvater_carter: at(kindsvater, g),
+                    spillway_shape: text(shape, g),
+                    user_curve_set: text(curves, g),
+                }
+            })
+            .collect()
+    }
+}
+
+/// The same-mesh connections of a geometry HEC-RAS has not prepared yet that no permission admits,
+/// whatever the preparation adds. `written_by` is the release that wrote the geometry HDF, when it
+/// is one with a rule set.
+///
+/// What the preparation can still change counts in the plan's favour: a column the file lacks
+/// because it is newer than the file, the weir reference (every 6.x compile writes 0), the culvert
+/// barrels and the gate openings. So does an outlet rating curve that cannot be read; the second
+/// value says why it could not be.
+pub(crate) fn refused_before_preparation(
+    h: &H5,
+    plan: &PlanContext,
+    written_by: Option<RuleSet>,
+) -> Result<(Vec<Classified>, Option<String>), String> {
+    let table = StructureTable::read(h)?;
+    let gates = GateTable::read(h)?;
+    let (outlets, unread) = match CurveRecord::read_all(h) {
+        Ok(outlets) => (outlets, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let switches = crate::rule_switches::switches();
+    let mut out = Vec::new();
+    for (i, item) in table.fields.iter().enumerate() {
+        if !StructureTable::is_same_mesh(item) {
+            continue;
+        }
+        let read = table.row(i);
+        let row = ConnectionRow {
+            weir_shape: if read.weir_shape.is_empty() {
+                "Broad Crested".into()
+            } else {
+                read.weir_shape
+            },
+            use_2d_for_overflow: read.use_2d_for_overflow.or(Some(1.0)),
+            use_rc_family: read.use_rc_family.or(Some(0.0)),
+            rc_count: read.rc_count.or(Some(0.0)),
+            culvert_groups: read.culvert_groups.or(Some(0.0)),
+            gate_groups: read.gate_groups.or(Some(0.0)),
+            override_hw: read.override_hw.or(Some(0.0)),
+            override_tw: read.override_tw.or(Some(0.0)),
+            use_velocity_into_2d: read.use_velocity_into_2d.or(Some(0.0)),
+            use_ws_for_weir_reference: match (plan.ruleset, written_by) {
+                (RuleSet::Hecras66, _) => Some(0.0),
+                (RuleSet::Hecras70, Some(RuleSet::Hecras70)) => {
+                    read.use_ws_for_weir_reference.or(Some(1.0))
+                }
+                (RuleSet::Hecras70, _) => Some(1.0),
+            },
+            ..read
+        };
+        let own = gates.of(i);
+        let curve = curve_form(&row, &own, switches);
+        let mut reasons = connection_disqualifiers(&row, &own, plan, switches);
+        let curves: Vec<_> = outlets.iter().filter(|r| r.structure == i).collect();
+        reasons.extend(outlet_disqualifiers(&row, &own, plan, &curves));
+        for gate in gates.details(i, |_| Ok(Vec::new())) {
+            let gate = GateDetail {
+                use_momentum: gate.use_momentum.or(Some(0.0)),
+                use_rehbok: gate.use_rehbok.or(Some(0.0)),
+                use_kindsvater_carter: gate.use_kindsvater_carter.or(Some(0.0)),
+                spillway_shape: gate.spillway_shape.or(Some("Broad Crested".into())),
+                user_curve_set: gate.user_curve_set.or(Some(String::new())),
+                ..gate
+            };
+            reasons.extend(gate_reasons(&gate, gate_option_disqualifiers(&gate, curve)));
+        }
+        if !reasons.is_empty() {
+            out.push(Classified {
+                name: row.name,
+                area: item[3].clone(),
+                disqualifiers: reasons,
+                opt_in_reason: None,
+            });
+        }
+    }
+    Ok((out, unread))
+}
+
+/// Every same-mesh connection with its disqualifiers.
+fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
+    let h = &bundle.h5;
+    let table = StructureTable::read(h)?;
+    if table.fields.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The gate options and opening schedule of each gate group (`gate_disqualifiers`).
+    let gates = GateTable::read(h)?;
+    let nodes = if gates.rows.is_empty() {
         None
+    } else {
+        h.compound_number(STRUCTURES, "SNN ID").ok()
     };
     let outlets = CurveRecord::read_all(h);
     let mut sidecar: Option<Result<String, String>> = None;
@@ -833,45 +1038,23 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
     let ramp = initial_ramp(parameters);
     let plan_gap = crate::route::plan_fixed_step_gap(bundle, true)?;
     let swe_elm = plan.equation_sets.iter().any(|set| set == "SWE-ELM");
-    let is_same_mesh = |item: &[String]| {
-        // A mode-32 bridge has its own refusal and opt-in (`crate::bridge::KEY`).
-        item[0] == "Connection"
-            && item[2] == "2D"
-            && item[4] == "2D"
-            && item[3] == item[5]
-            && item[1] != crate::bridge::MODE
-    };
-    let gate_beside = fields
-        .iter()
-        .enumerate()
-        .any(|(i, item)| is_same_mesh(item) && at(&gates, i).is_some_and(|groups| groups > 0.0));
-    let pool_beside = fields
+    let gate_beside = table.fields.iter().enumerate().any(|(i, item)| {
+        StructureTable::is_same_mesh(item)
+            && table
+                .number("Gate Groups", i)
+                .is_some_and(|groups| groups > 0.0)
+    });
+    let pool_beside = table
+        .fields
         .iter()
         .any(|item| item[0] == "Connection" && (item[2] == "SA") != (item[4] == "SA"));
     let mut out = Vec::new();
-    for (i, item) in fields.iter().enumerate() {
-        if !is_same_mesh(item) {
+    for (i, item) in table.fields.iter().enumerate() {
+        if !StructureTable::is_same_mesh(item) {
             continue;
         }
-        let row = ConnectionRow {
-            name: item[7].clone(),
-            mode: item[1].clone(),
-            weir_shape: item[6].clone(),
-            use_2d_for_overflow: at(&overflow, i),
-            use_rc_family: at(&rc, i),
-            rc_count: at(&rc_counts, i),
-            culvert_groups: at(&culverts, i),
-            gate_groups: at(&gates, i),
-            override_hw: at(&hw, i),
-            override_tw: at(&tw, i),
-            use_velocity_into_2d: at(&velocity, i),
-            use_ws_for_weir_reference: at(&ws_reference, i),
-        };
-        let own: Vec<GateRow> = gate_rows
-            .iter()
-            .filter(|(id, _)| *id == i as f64)
-            .map(|&(_, g)| g)
-            .collect();
+        let row = table.row(i);
+        let own = gates.of(i);
         let switches = crate::rule_switches::switches();
         let curve = curve_form(&row, &own, switches);
         let mut reasons = connection_disqualifiers(&row, &own, &plan, switches);
@@ -894,53 +1077,39 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
         {
             reasons.push(refusal.detail);
         }
-        if let Some((names, [height, momentum, rehbok, kindsvater], [shape, curves], nodes)) =
-            &gate_detail
-        {
-            let texts = |values: &Option<Vec<String>>, g: usize| {
-                values.as_ref().and_then(|v| v.get(g).cloned())
+        let details = gates.details(i, |name| {
+            let text = sidecar.get_or_insert_with(|| {
+                std::fs::read(&bundle.summary.boundary_sidecar.path)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .map_err(|e| format!("the boundary file is not readable ({e})"))
+            });
+            match (&*text, at(&nodes, i)) {
+                (Err(e), _) => Err(e.clone()),
+                (Ok(_), None) => Err("no 'SNN ID' column".into()),
+                (Ok(text), Some(node)) => prescribed_openings(text, node, name),
+            }
+        });
+        for detail in details {
+            let detail = GateDetail {
+                // Rule: a 6.6 plan HDF has no such column, because the option is newer
+                // than HEC-RAS 6.6; its gates never use it.
+                use_momentum: detail
+                    .use_momentum
+                    .or(absent_momentum(bundle.summary.written_by)),
+                ..detail
             };
-            for (g, _) in gate_rows
-                .iter()
-                .enumerate()
-                .filter(|(_, (id, _))| *id == i as f64)
+            reasons.extend(scheduled_gate_disqualifiers(&detail, curve));
+            if curve
+                && let Some(name) = detail
+                    .user_curve_set
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                && let Err(error) =
+                    fast_unsteady_fd1d::structure_user_gate::UserGateCurve::read_connection(
+                        h, i, name,
+                    )
             {
-                let name = names[g][0].clone();
-                let text = sidecar.get_or_insert_with(|| {
-                    std::fs::read(&bundle.summary.boundary_sidecar.path)
-                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                        .map_err(|e| format!("the boundary file is not readable ({e})"))
-                });
-                let openings = match (&*text, at(nodes, i)) {
-                    (Err(e), _) => Err(e.clone()),
-                    (Ok(_), None) => Err("no 'SNN ID' column".into()),
-                    (Ok(text), Some(node)) => prescribed_openings(text, node, &name),
-                };
-                let detail = GateDetail {
-                    name,
-                    height: at(height, g),
-                    // Rule: a 6.6 plan HDF has no such column, because the option is newer
-                    // than HEC-RAS 6.6; its gates never use it.
-                    use_momentum: at(momentum, g).or(absent_momentum(bundle.summary.written_by)),
-                    use_rehbok: at(rehbok, g),
-                    use_kindsvater_carter: at(kindsvater, g),
-                    spillway_shape: texts(shape, g),
-                    user_curve_set: texts(curves, g),
-                    openings,
-                };
-                reasons.extend(scheduled_gate_disqualifiers(&detail, curve));
-                if curve
-                    && let Some(name) = detail
-                        .user_curve_set
-                        .as_deref()
-                        .filter(|name| !name.is_empty())
-                    && let Err(error) =
-                        fast_unsteady_fd1d::structure_user_gate::UserGateCurve::read_connection(
-                            h, i, name,
-                        )
-                {
-                    reasons.push(error.to_string());
-                }
+                reasons.push(error.to_string());
             }
         }
         let gated = row.gate_groups.is_some_and(|groups| groups > 0.0);

@@ -118,7 +118,10 @@ fn form(bundle: &Bundle) -> Result<Form, String> {
         Some("with structures")
     } else if rows(bundle, STORAGE)? != 0 {
         Some("with storage areas")
-    } else if area_infiltration(bundle)?.iter().any(|a| a.layer.is_some()) {
+    } else if area_infiltration(&bundle.h5)?
+        .iter()
+        .any(|a| a.layer.is_some())
+    {
         Some("with an infiltration layer")
     } else if calibration_regions(bundle)? != 0 {
         Some("with land-cover calibration regions")

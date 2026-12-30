@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod admission;
 mod coupled;
 mod direct;
+pub mod early;
 pub mod lia;
 mod physics;
 
@@ -969,7 +970,7 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
         let rules = crate::assumed_rules::AssumedRules::from_env()?;
         out.extend(courant_switch_refusals(accept_native, rules));
     }
-    let infiltration_layers = area_infiltration(bundle)?;
+    let infiltration_layers = area_infiltration(&bundle.h5)?;
     let infiltration = infiltration_layers.iter().any(|a| a.layer.is_some());
     let scope = rain_courant_scope(
         bundle,
@@ -1059,26 +1060,13 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
         &context,
         &infiltration_layers,
     )?);
-    // A curve-number layer in a plan with no precipitation input is inert: HEC-RAS 7.0.2 computes
-    // no loss from it and writes no loss series, and the engine never reads it without rain
-    // (`Model::read_with_options`). Such layers are left out of the loss checks below.
-    let inert = !context.rain && !precipitation_input(bundle)?;
-    // A percent-impervious layer with no loss layer beside it is inert in such a plan too.
+    // Layers that are inert without precipitation are left out of the loss checks below.
+    let dry = !context.rain && !precipitation_input(bundle)?;
     let infiltration_layers: Vec<AreaInfiltration> = infiltration_layers
         .into_iter()
         .filter(|layer| {
-            !(inert
-                && (curve_number_without_precipitation_admitted(
-                    layer,
-                    &context,
-                    &equations,
-                    bundle.summary.ruleset,
-                ) || impervious_without_loss_admitted(
-                    layer,
-                    &context,
-                    &equations,
-                    bundle.summary.ruleset,
-                )))
+            !(dry
+                && inert_without_precipitation(layer, &context, &equations, bundle.summary.ruleset))
         })
         .collect();
     let mut losses = infiltration_refusals_with(
@@ -1386,27 +1374,26 @@ pub struct InfiltrationContext {
 }
 
 /// Read each 2D area's infiltration and impervious layers.
-fn area_infiltration(bundle: &Bundle) -> Result<Vec<AreaInfiltration>, String> {
+fn area_infiltration(h5: &H5) -> Result<Vec<AreaInfiltration>, String> {
     const ROOT: &str = "Geometry/2D Flow Areas";
-    let (names, _) = bundle.h5.members(ROOT)?;
+    let (names, _) = h5.members(ROOT)?;
     let mut out = Vec::new();
     for area in names {
         let base = format!("{ROOT}/{area}");
-        let (groups, sets) = bundle.h5.members(&base)?;
+        let (groups, sets) = h5.members(&base)?;
         let has = |name: &str| groups.iter().chain(&sets).any(|g| g == name);
         let mut entry = AreaInfiltration::default();
         if has("Percent Impervious") {
-            let (groups, sets) = bundle.h5.members(&format!("{base}/Percent Impervious"))?;
+            let (groups, sets) = h5.members(&format!("{base}/Percent Impervious"))?;
             let mut members: Vec<_> = groups.into_iter().chain(sets).collect();
             members.sort();
             entry.impervious = Some(members);
         }
         if has("Infiltration") {
             let layer = format!("{base}/Infiltration");
-            let (groups, sets) = bundle.h5.members(&layer)?;
+            let (groups, sets) = h5.members(&layer)?;
             if sets.iter().any(|s| s == "Properties") {
-                entry.properties = bundle
-                    .h5
+                entry.properties = h5
                     .compound_strings(&format!("{layer}/Properties"), &["Name"])?
                     .into_iter()
                     .map(|row| row.into_iter().next().unwrap_or_default())
@@ -1783,7 +1770,11 @@ fn swe_courant_curve_number(
 
 /// [`swe_courant_curve_number`] for the SWE-ELM driver, which checks its own preconditions.
 pub(crate) fn swe_courant_curve_number_admitted(bundle: &Bundle) -> Result<bool, String> {
-    swe_courant_curve_number(bundle, &plan_scope(bundle)?, &area_infiltration(bundle)?)
+    swe_courant_curve_number(
+        bundle,
+        &plan_scope(bundle)?,
+        &area_infiltration(&bundle.h5)?,
+    )
 }
 
 /// Whether [`courant_reset_refusals`] has anything to check: a curve-number plan whose only
@@ -2083,7 +2074,7 @@ pub fn breach_by_default(bundle: &Bundle) -> Result<bool, String> {
 fn gridded_rain_alone(bundle: &Bundle) -> Result<bool, String> {
     Ok(has_gridded_rain(bundle)?
         && !fast_unsteady_bundle::precipitation_hydrograph::present(bundle)?
-        && area_infiltration(bundle)?
+        && area_infiltration(&bundle.h5)?
             .iter()
             .all(|a| a.layer.is_none() && a.impervious.is_none()))
 }
@@ -2221,6 +2212,20 @@ pub(crate) fn has_gridded_rain(bundle: &Bundle) -> Result<bool, String> {
 pub(crate) fn precipitation_input(bundle: &Bundle) -> Result<bool, String> {
     Ok(crate::precipitation::has_active_group(&bundle.h5)?
         || fast_unsteady_bundle::precipitation_hydrograph::present(bundle)?)
+}
+
+/// Whether a plan with no precipitation input runs as if `layer` were not there. HEC-RAS 7.0.2
+/// computes no loss from a curve-number layer in such a plan and writes no loss series, and the
+/// engine never reads it without rain (`Model::read_with_options`). The same holds for a
+/// percent-impervious layer with no loss layer beside it.
+fn inert_without_precipitation(
+    layer: &AreaInfiltration,
+    context: &InfiltrationContext,
+    equations: &[String],
+    ruleset: Option<RuleSet>,
+) -> bool {
+    curve_number_without_precipitation_admitted(layer, context, equations, ruleset)
+        || impervious_without_loss_admitted(layer, context, equations, ruleset)
 }
 
 /// Whether [`admitted::CURVE_NUMBER_WITHOUT_PRECIPITATION`] leaves `layer` out of the loss
@@ -2620,7 +2625,9 @@ fn plan_scope(bundle: &Bundle) -> Result<RainCourantScope, String> {
     equations.dedup();
     let rain = has_gridded_rain(bundle)?;
     let courant = NativeCourantControls::read(&bundle.h5)?.is_some();
-    let infiltration = area_infiltration(bundle)?.iter().any(|a| a.layer.is_some());
+    let infiltration = area_infiltration(&bundle.h5)?
+        .iter()
+        .any(|a| a.layer.is_some());
     rain_courant_scope(
         bundle,
         two_d_only,
@@ -2679,7 +2686,7 @@ pub fn qualified_admission(bundle: &Bundle) -> Result<Option<QualifiedAdmission>
 fn gated_scope(bundle: &Bundle, swe: bool) -> Result<bool, String> {
     Ok(!swe
         && !crate::breach::present(bundle)?
-        && area_infiltration(bundle)?
+        && area_infiltration(&bundle.h5)?
             .iter()
             .all(|a| a.layer.is_none() || a.is_qualified_curve_number()))
 }

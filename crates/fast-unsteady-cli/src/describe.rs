@@ -17,6 +17,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "capabilities",
         "Classify every plan feature as supported or refused",
     ),
+    (
+        "early-check",
+        "Name what no solver runs of a 2D plan that HEC-RAS has not prepared yet",
+    ),
     ("solve", "Run a plan and write a results HDF"),
     ("solve-ensemble", "Run several storms or plans on one mesh"),
     ("solve-dag", "Run linked 2D plans"),

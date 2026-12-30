@@ -113,6 +113,7 @@ The solve report records the loaded runtime in `mkl_runtime`.
 
 ```powershell
 fast-unsteady describe                                          # version, solvers, opt-in keys and exit codes of this build, as JSON
+fast-unsteady early-check path\Project.p04                      # before HEC-RAS prepares a 2D plan: exit 3 if no solver runs it
 fast-unsteady capabilities path\Project.p04.tmp.hdf            # exit 3 if any feature is refused, 4 if outputs would be omitted
 fast-unsteady solve path\Project.p04.tmp.hdf --out out\Project.p04.hdf
 fast-unsteady solve path\Project.p04.tmp.hdf --out out\Project.p04.hdf --solver faer
@@ -346,7 +347,7 @@ library search path.
 
 | Crate | Purpose |
 |---|---|
-| `ras-commander-fast-unsteady-cli` | The `fast-unsteady` binary: `inspect`, `capabilities`, `solve`, `solve-ensemble`, `solve-dag`, `advise`, `time`, `strip-results`, `describe`. |
+| `ras-commander-fast-unsteady-cli` | The `fast-unsteady` binary: `inspect`, `capabilities`, `early-check`, `solve`, `solve-ensemble`, `solve-dag`, `advise`, `time`, `strip-results`, `describe`. |
 | `ras-commander-fast-unsteady-bundle` | Pre-solve bundle reader, validation and the refusal framework. |
 | `ras-commander-fast-unsteady-fd1d` | 1D finite-difference engine. |
 | `ras-commander-fast-unsteady-fv1d` | 1D finite-volume engine. |
