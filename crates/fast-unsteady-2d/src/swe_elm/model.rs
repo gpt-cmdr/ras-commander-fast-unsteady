@@ -319,6 +319,38 @@ pub(super) fn unconnected_warmup(model: &Model) -> bool {
         && model.bridges.is_empty()
 }
 
+/// Before the first sweep the whole area is active, with no cell selected for
+/// either maximum (Chippewa_2D p02, unramped area rain on both clocks, 7.0.2).
+pub(super) fn initial_iteration(model: &Model) -> AreaIteration {
+    if model.unramped_area_flow {
+        AreaIteration {
+            residual: (0.0, -1),
+            correction: (0.0, -1),
+            percent_active: 100.0,
+            ..AreaIteration::default()
+        }
+    } else {
+        AreaIteration::default()
+    }
+}
+
+type StartingState = (Vec<f64>, Vec<f64>);
+
+/// An unramped pool starts at the authored water surface with still faces on both clocks.
+pub(super) fn starting_state(model: &Model) -> Result<Option<StartingState>, String> {
+    let area = &model.geometry.areas[0];
+    if let Some(stage) = model.unramped_swe_stage()? {
+        return Ok(Some((stage, vec![0.0; area.mesh.faces.len()])));
+    }
+    Ok(model
+        .prior
+        .as_ref()
+        .map(|prior| (prior.stage(&area.mesh), prior.velocity()))
+        .or_else(|| {
+            super::step::off_centred_start(first_step_theta(model), area, &model.boundaries[0])
+        }))
+}
+
 /// The weighting factor of the first step a run takes: its warm-up's, or its own without one.
 pub(super) fn first_step_theta(model: &Model) -> f64 {
     let setup = &model.areas[0];
@@ -664,11 +696,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     let step_seconds = clock.seconds();
     let last_row = last_base_row(model.start, model.end, model.output_seconds);
     let times = axis(model.start, last_row, model.output_seconds)?;
-    let start = model
-        .prior
-        .as_ref()
-        .map(|prior| (prior.stage(&area.mesh), prior.velocity()))
-        .or_else(|| super::step::off_centred_start(first_step_theta(model), area, boundaries));
+    let start = starting_state(model)?;
     let mut engine = SweElm::new_from(
         &bundle.h5,
         area,
@@ -761,7 +789,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     };
     let steps = area_warmup + model.connection_warmup_steps;
     let ramp_hours = crate::model::ramp_hours(setup.warm_seconds, setup.ramp_fraction);
-    let mut diagnostic = AreaIteration::default();
+    let mut diagnostic = initial_iteration(model);
     if steps == 0
         && let Some(pool) = &mut pool
     {
@@ -1538,12 +1566,14 @@ pub(crate) struct LineRules {
 }
 
 impl LineRules {
-    /// The first row of a Courant-stepped area.
-    pub(super) fn courant_start(model: &Model) -> Self {
+    /// Both the base and adaptive blocks use the same boundary rules.
+    pub(super) fn courant(model: &Model, initial: bool) -> Self {
+        let warmed = initial && unconnected_warmup(model);
         Self {
-            flows_at_start: unconnected_warmup(model),
-            warm_section: unconnected_warmup(model),
-            ..Self::default()
+            flows_at_start: warmed,
+            warm_section: warmed,
+            unstepped: initial && model.unramped_area_flow,
+            precipitation: model.unramped_area_flow,
         }
     }
 
@@ -1659,7 +1689,7 @@ pub(super) fn record_row(
                     }
                     Prescription::NormalDepth(_) => {
                         let outward = f64::from(face.outward_sign) * discharge(face.index);
-                        let elevation = if outward == 0.0 {
+                        let elevation = if outward == 0.0 && !precipitation {
                             invert
                         } else {
                             (stage[face.cell] as f32).max(invert)
