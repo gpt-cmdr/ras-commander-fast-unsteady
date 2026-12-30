@@ -26,6 +26,9 @@ pub(crate) struct RunProvenance {
     pub corrections: Vec<String>,
     /// The factor on the 2D rain; 1 when none was asked for.
     pub rain_scale: f64,
+    /// The requested constants in native plan units, keyed by the original line names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member: Option<crate::ensemble::Member>,
     /// The user-facing solver that ran (`placeholder` without one), for the HDF record.
     pub solver: String,
     /// The accuracy tier (`L1`, `L2` or `unqualified`); `unqualified` until the solve path
@@ -63,6 +66,7 @@ impl RunProvenance {
             assumption_switches: switches.iter().map(|s| (*s).to_owned()).collect(),
             corrections: Vec::new(),
             rain_scale: request.rain_scale.unwrap_or(1.0),
+            member: None,
             accuracy_tier: crate::accuracy_tier::UNQUALIFIED.to_owned(),
         }
     }
@@ -87,6 +91,9 @@ impl RunProvenance {
         map.insert("corrections".into(), json!(self.corrections));
         map.insert("execution_target".into(), json!(self.execution_target));
         map.insert("linear_solver".into(), json!(self.solver));
+        if let Some(member) = &self.member {
+            map.insert("member".into(), json!(member));
+        }
         map.insert("physics".into(), json!(self.physics));
         map.insert("producer".into(), json!(fast_unsteady_results::PRODUCER));
         map.insert("rain_scale".into(), json!(self.rain_scale));

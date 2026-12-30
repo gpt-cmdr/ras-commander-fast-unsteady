@@ -435,6 +435,11 @@ USAGE:
         [--writer-threads N]
         [--cpu-workers W] [--cpu-threads-per-worker T] [--cpu-pin auto|ccd|none] [solve flags...]
   fast-unsteady solve-ensemble --bundles <PLAN_HDF1>,<PLAN_HDF2>,... [--rain-scales X1,X2,...] --out-dir <DIR> [...]
+  fast-unsteady solve-ensemble <PLAN_HDF> --manifest <FILE.json> --out-dir <DIR> [...]
+      One standalone 2D plan with absolute flow and stage overrides in its own units.
+      {\"members\":[{\"id\":\"q100\",\"flows\":{\"In\":500},\"stages\":{\"Out\":100}}]}
+      Unlisted lines keep their series. Stage replaces Normal Depth or Stage Hydrograph.
+      Do not combine with --rain-scales, --bundles or --correct-bc-node-index.
   fast-unsteady solve-ensemble --manifest <FILE.json> --out-dir <DIR> [...]
       Opt-in, experimental: run one solve per rain scale (each as solve --rain-scale Xk --out
       <DIR>/storm-k.hdf with the remaining solve flags), or one solve per plan of --bundles or
@@ -2621,6 +2626,11 @@ fn run_command(
             let Some(route) = route else {
                 return refused_by(&b, &args, &caps);
             };
+            if writer.as_ref().is_some_and(|w| w.member.is_some())
+                && !matches!(route, Route::TwoD(engine) if engine.standalone())
+            {
+                return fail(2, "boundary manifests require a standalone 2D plan");
+            }
             warn_unqualified(&args);
             // Keep every research result in the Mode 2 namespace. The Mode 1 admission
             // guard still refuses batch calls and any request missing the physics grant.
@@ -2904,7 +2914,7 @@ fn run_command(
                             caps.record_unqualified_feature_used(
                                 fast_unsteady_2d::route::UNQUALIFIED_SLAB_CHECKPOINT,
                             );
-                            let run = RunProvenance::new(
+                            let mut run = RunProvenance::new(
                                 &request,
                                 (
                                     Some(method_ran(backend).name().to_owned()),
@@ -2913,6 +2923,7 @@ fn run_command(
                                 &caps.unqualified_features_used,
                                 &[],
                             );
+                            run.member = writer.as_ref().and_then(|w| w.member).cloned();
                             provenance::publish(&run);
                             let mut receipt = json!({"schema": "fast-unsteady-solve/v1",
                                 "verdict": "slab_state_written", "output_written": false,
@@ -3269,7 +3280,7 @@ fn run_command(
                     _ => accuracy_tier::UNQUALIFIED,
                 }
             };
-            let run_provenance = RunProvenance::new(
+            let mut run_provenance = RunProvenance::new(
                 &request,
                 execution,
                 &caps.unqualified_features_used,
@@ -3277,6 +3288,7 @@ fn run_command(
             )
             .with_corrections(&applied_corrections)
             .with_solver_and_tier(&hdf_solver, hdf_tier);
+            run_provenance.member = writer.as_ref().and_then(|w| w.member).cloned();
             provenance::publish(&run_provenance);
             // Unqualified features that no line at the start told of: keys the caller gave, and
             // what only the run could show.
