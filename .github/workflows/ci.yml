@@ -434,7 +434,7 @@ jobs:
   gpu-plugin-windows:
     name: windows / cuda plugin
     if: github.event_name == 'workflow_dispatch' && inputs.gpu_plugin_windows
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 60
     env:
       FULL_BUILD: ${{ inputs.gpu_plugin_full }}
