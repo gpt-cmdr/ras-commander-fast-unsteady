@@ -622,7 +622,11 @@ impl VramSession {
         inner.set_iteration_cap(true).map_err(|e| e.to_string())?;
         let second = take(inner).map_err(|e| e.to_string());
         inner.set_iteration_cap(false).map_err(|e| e.to_string())?;
-        second
+        // HEC-RAS reports a step that ends where it began as converged, whatever its volumes.
+        second.map(|out| CudaDwStepOutput {
+            converged: 0,
+            ..out
+        })
     }
 
     /// Take one step. `gridded`: the sources are gross rain rates. `links`: the most structure

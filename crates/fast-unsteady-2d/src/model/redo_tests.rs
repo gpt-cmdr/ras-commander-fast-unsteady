@@ -177,6 +177,20 @@ fn stepped() -> Model {
     model
 }
 
+/// An inflow whose second solve is back where the first began, 4 s in one step.
+fn cycling() -> Model {
+    let mut model = stepped();
+    model.geometry.areas = vec![crate::dw::native_iteration_cap_tests::cycling_area()];
+    model.initial_elevations = vec![Some(100.5)];
+    model.boundaries[0][0].faces.truncate(1);
+    let BoundaryKind::Flow { series, .. } = &mut model.boundaries[0][0].kind else {
+        unreachable!()
+    };
+    *series = crate::boundary::Hydrograph::from_points(vec![0.0, 1.0], vec![256.0; 2]);
+    model.end = 4;
+    model
+}
+
 /// `plan` with at most `solves` solves in an outer iteration, without the opt-in that ends such an
 /// iteration as HEC-RAS does.
 fn few_solves(plan: impl Fn() -> Model, solves: usize, halvings: u32) -> Model {
@@ -216,6 +230,20 @@ fn an_unbalanced_step_is_redone(
         assert_eq!(left as u64, redone.unconverged, "{name}: {solves}");
         assert!(area.water_surface.iter().all(|z| z.is_finite()), "{name}");
     }
+    // A step that ends where it began has no correction left, but its inflow is missing.
+    let cycle = || {
+        let mut model = plan();
+        let other = cycling();
+        model.geometry.areas = other.geometry.areas;
+        model.initial_elevations = other.initial_elevations;
+        model.boundaries = other.boundaries;
+        model.end = other.end;
+        model
+    };
+    let area = run(&few_solves(cycle, 1, REDO_HALVINGS)).unwrap().remove(0);
+    assert_eq!(area.redone.steps, 1, "{name}");
+    let level = area.water_surface[area.water_surface.len() / 2];
+    assert!((101.0..101.1).contains(&level), "{name}: {level} ft");
     // Enough solves for the whole step: nothing is redone, and nothing changes.
     let exact = run(&few_solves(&plan, 4, 0)).unwrap().remove(0);
     let area = default(4);

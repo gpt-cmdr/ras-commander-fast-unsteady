@@ -864,9 +864,8 @@ impl<'a> DiffusionWave<'a> {
         interior: Option<&dyn InteriorFlux>,
     ) -> Result<Step, String> {
         let limits = self.volume_limits.clone();
-        let mut take = |controls| {
-            self.volume_limits.clone_from(&limits);
-            self.step_weighted(
+        let take = |engine: &mut Self, controls| {
+            engine.step_weighted(
                 previous_stage,
                 face_terms,
                 source_rates,
@@ -875,15 +874,19 @@ impl<'a> DiffusionWave<'a> {
                 interior,
             )
         };
-        take(controls).or_else(|error| {
-            if !ran_out_of_solves(&error) {
-                return Err(error);
-            }
-            take(StepControls {
-                native_iteration_cap: true,
-                ..controls
-            })
-        })
+        let first = take(self, controls);
+        if !matches!(&first, Err(error) if ran_out_of_solves(error)) {
+            return first;
+        }
+        self.volume_limits = limits;
+        let capped = StepControls {
+            native_iteration_cap: true,
+            ..controls
+        };
+        let step = take(self, capped)?;
+        // HEC-RAS reports a step that ends where it began as converged, whatever its volumes.
+        self.diagnostics.status = -1;
+        Ok(step)
     }
 
     pub(crate) fn step_weighted(
@@ -2859,6 +2862,63 @@ pub(crate) mod native_iteration_cap_tests {
             ],
         ));
         area
+    }
+
+    /// The two-cell mesh with cell 0's storage steep from 100.75 to 101.25 ft. The first solve of a
+    /// 1024 ft³ inflow from 100.5 ft ends at 101.5 ft, and the second is back at 100.5 ft.
+    pub(crate) fn cycling_area() -> FlowArea {
+        let mut area = two_cell_area();
+        area.tables.cell_volume = std::sync::Arc::new(Tables::from_owned(
+            vec![0..5, 5..8, 8..8, 8..8],
+            vec![
+                [100.0, 0.0],
+                [100.75, 768.0],
+                [101.25, 1920.0],
+                [102.25, 2432.0],
+                [103.25, 2944.0],
+                [100.5, 0.0],
+                [101.5, 100.0],
+                [102.5, 200.0],
+            ],
+        ));
+        area
+    }
+
+    #[test]
+    fn a_step_that_ends_where_it_began_did_not_converge() {
+        let area = cycling_area();
+        let mut engine = DiffusionWave::new(&area, Box::new(SkylineSolver::new())).unwrap();
+        let controls = StepControls {
+            seconds: 1.0,
+            theta: 1.0,
+            stage_tolerance: 1e-6,
+            volume_tolerance: 1e-6,
+            max_iterations: 1,
+            native_iteration_cap: true,
+            native_partial_structure_seeds: false,
+        };
+        let (start, faces) = ([100.5, 100.5], [FaceTerm::Closed; 3]);
+        // The cap by itself reports it as HEC-RAS does.
+        let step = engine.step(&start, &faces, &[1024.0, 0.0], controls);
+        assert_eq!(
+            (step.unwrap().stage[0], engine.diagnostics().status),
+            (100.5, 7)
+        );
+        let step = engine.step_weighted_or_unbalanced(
+            &start,
+            &faces,
+            &[1024.0, 0.0],
+            StepControls {
+                native_iteration_cap: false,
+                ..controls
+            },
+            None,
+            None,
+        );
+        assert_eq!(
+            (step.unwrap().stage[0], engine.diagnostics().status),
+            (100.5, -1)
+        );
     }
 
     #[test]
