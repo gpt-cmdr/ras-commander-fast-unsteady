@@ -1,4 +1,4 @@
-//! Output rows of a fixed-step resident diffusion-wave run, recorded beside the solver.
+//! Output rows of a resident diffusion-wave run, recorded beside the solver.
 //!
 //! A row needs the accepted state, the state its step started from and the boundary forcing of
 //! that step. The first two come over on the copy stream of the device
@@ -8,7 +8,7 @@
 //! not sampled at these rows: the device envelopes fold in every step.
 
 use super::vram_dw::{
-    HilbertOrder, RowStart, VramSession, rebuild_step_forcing, record_output_row,
+    HilbertOrder, RowMemo, RowStart, VramSession, rebuild_step_forcing, record_output_row,
 };
 use super::{AreaOutput, Model};
 use crate::boundary::BoundaryKind;
@@ -25,10 +25,13 @@ pub(super) struct RowStep<'r> {
     pub(super) line_stages: &'r [Option<f32>],
     pub(super) face_stages: &'r [f32],
     /// Seconds after the start at the end of the step.
-    pub(super) time: i64,
+    pub(super) time: f64,
     pub(super) seconds: f64,
     /// Gross rain depth of every cell so far, ft.
     pub(super) rain_total: Option<&'r [f64]>,
+    /// Courant maxima refer to the whole interval even after a redo.
+    pub(super) courant: Option<(f32, i32)>,
+    pub(super) withdrawal: Option<&'r [f64]>,
 }
 
 struct Job {
@@ -36,11 +39,13 @@ struct Job {
     line_stages: Vec<Option<f32>>,
     /// Empty without imposed-flow lines: the stored stages never change then.
     face_stages: Vec<f32>,
-    time: i64,
+    time: f64,
     seconds: f64,
     rain_total: Option<Vec<f64>>,
     base: bool,
     dss: bool,
+    courant: Option<(f32, i32)>,
+    withdrawal: Option<Vec<f64>>,
 }
 
 /// The writer thread's own part of the run, handed back at the end.
@@ -89,6 +94,7 @@ impl<'scope, 'a: 'scope> RowStream<'scope, 'a> {
             .iter()
             .map(|face| face.minimum_elevation)
             .collect();
+        let mut memo = RowMemo::default();
         let writer = RowWriter::start(
             scope,
             IO_SLOTS,
@@ -115,11 +121,11 @@ impl<'scope, 'a: 'scope> RowStream<'scope, 'a> {
                     &previous,
                     &job.line_stages,
                     &face_stages,
-                    job.time as f64,
+                    job.time,
                     None,
                     job.seconds,
                     theta * job.seconds,
-                    None,
+                    job.withdrawal.as_deref(),
                 )?;
                 record_output_row(
                     area,
@@ -139,7 +145,16 @@ impl<'scope, 'a: 'scope> RowStream<'scope, 'a> {
                     output,
                     job.base,
                     job.dss,
-                )
+                    &mut memo,
+                )?;
+                if let Some(courant) = job.courant {
+                    output
+                        .computations
+                        .last_mut()
+                        .expect("queued base row")
+                        .courant = Some(courant);
+                }
+                Ok(())
             },
         );
         fast_unsteady_gpu_dw_cuda::record_async_session();
@@ -173,6 +188,8 @@ impl<'scope, 'a: 'scope> RowStream<'scope, 'a> {
             time: step.time,
             seconds: step.seconds,
             rain_total: step.rain_total.map(<[f64]>::to_vec),
+            courant: step.courant,
+            withdrawal: step.withdrawal.map(<[f64]>::to_vec),
             base,
             dss,
         })

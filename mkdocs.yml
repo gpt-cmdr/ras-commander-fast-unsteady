@@ -22,11 +22,14 @@ nav:
   - Overview: README.md
   - Parity & Scope:
       - Known Gaps: known-gaps.md
+      - HEC-RAS 2025 Explicit Scheme: ras2025-explicit.md
       - Omitted Outputs: omitted-outputs.md
+      - Project DSS File: dss-output.md
       - Results Schema: results-schema.md
       - Rulesets (HEC-RAS 7.0 & 6.6): rulesets.md
       - Argmin-Threshold L2 Rule: argmin-threshold-rule.md
       - Settled-Cell Parity: settled-parity.md
+      - Steps That Do Not Converge: converged-steps.md
       - Q019 L1 Gate: q019-l1-gate.md
       - Intel libm Parity: libm.md
       - Volume Balance: volume-balance.md

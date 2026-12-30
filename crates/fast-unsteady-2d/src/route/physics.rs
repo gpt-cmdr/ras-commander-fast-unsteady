@@ -11,6 +11,8 @@ use super::Refusal;
 pub const PHYSICS_SWE_HLL_TSG: &str = "physics.swe_hll_tsg";
 /// Opt-in key of [`PhysicsMode::SweSx`].
 pub const PHYSICS_SWE_SX: &str = "physics.swe_sx";
+/// Opt-in key of [`PhysicsMode::Ras2025Explicit`].
+pub const PHYSICS_RAS2025_EXPLICIT: &str = "physics.ras2025_explicit";
 /// Refusal key of a research engine that the caller opted in to and this build does not have.
 pub const PHYSICS_NOT_WIRED: &str = "physics.not_wired";
 
@@ -24,10 +26,18 @@ pub enum PhysicsMode {
     SweHllTsg,
     /// Conservative shallow water with weighted semi-explicit splitting. No parity claim.
     SweSx,
+    /// The explicit scheme of HEC-RAS 2025, a development release. No claim of parity with
+    /// HEC-RAS 7.0.2.
+    Ras2025Explicit,
 }
 
 impl PhysicsMode {
-    pub const ALL: [Self; 3] = [Self::HecRas702, Self::SweHllTsg, Self::SweSx];
+    pub const ALL: [Self; 4] = [
+        Self::HecRas702,
+        Self::SweHllTsg,
+        Self::SweSx,
+        Self::Ras2025Explicit,
+    ];
 
     /// The name of the mode on the command line and in the run records.
     pub fn name(self) -> &'static str {
@@ -35,6 +45,7 @@ impl PhysicsMode {
             Self::HecRas702 => "hecras-702",
             Self::SweHllTsg => "swe-hll-tsg",
             Self::SweSx => "swe-sx",
+            Self::Ras2025Explicit => "ras2025-explicit",
         }
     }
 
@@ -52,6 +63,7 @@ impl PhysicsMode {
             Self::HecRas702 => None,
             Self::SweHllTsg => Some(PHYSICS_SWE_HLL_TSG),
             Self::SweSx => Some(PHYSICS_SWE_SX),
+            Self::Ras2025Explicit => Some(PHYSICS_RAS2025_EXPLICIT),
         }
     }
 
@@ -110,11 +122,13 @@ mod tests {
     fn a_research_mode_needs_its_own_key_and_then_has_no_engine() {
         assert_eq!(PhysicsMode::HecRas702.refusal(|_| false), None);
         assert_eq!(PhysicsMode::HecRas702.refusal(|_| true), None);
-        let keys = [PHYSICS_SWE_HLL_TSG, PHYSICS_SWE_SX];
-        for (mode, key) in [PhysicsMode::SweHllTsg, PhysicsMode::SweSx]
-            .into_iter()
-            .zip(keys)
-        {
+        let keys = [
+            PHYSICS_SWE_HLL_TSG,
+            PHYSICS_SWE_SX,
+            PHYSICS_RAS2025_EXPLICIT,
+        ];
+        let research = PhysicsMode::ALL.into_iter().skip(1);
+        for (mode, key) in research.zip(keys) {
             // Every key but the mode's own leaves it ungranted.
             let refused = mode.refusal(|granted| granted != key).unwrap();
             assert_eq!(refused.key, key);

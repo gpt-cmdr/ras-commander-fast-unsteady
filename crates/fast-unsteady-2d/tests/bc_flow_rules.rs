@@ -81,9 +81,8 @@ const LARGE_A: Fixture = Fixture {
     rows_per_base: 60,
     // A line that has never carried flow reports +0 natively (open item).
     zero_sign_rows: Some(1..=150),
-    // Row 0: starting per-face stage (unchanged from 0.1.1-exp). Rows 184-190: the native
-    // line-stage threshold on that path is unresolved (open item).
-    stage_rows: &[(0, 0), (184, 190)],
+    // The native line-stage threshold on that path is unresolved (open item).
+    stage_rows: &[(184, 190)],
 };
 
 fn run(fixture: &Fixture, corrections: Corrections) {
@@ -112,7 +111,7 @@ fn run(fixture: &Fixture, corrections: Corrections) {
     let native = H5::open(Path::new(&native)).unwrap();
     let mut model = Model::read(&bundle).unwrap();
     model.corrections = corrections;
-    let dss = DssIntervals::read(&bundle, model.base_step_seconds).unwrap();
+    let dss = DssIntervals::read(&bundle, model.base_step_seconds()).unwrap();
     let solver = match std::env::var("FAST_UNSTEADY_BCFLOW_BACKEND").as_deref() {
         #[cfg(feature = "mkl-link")]
         Ok("mkl") => dw::mkl_solver,

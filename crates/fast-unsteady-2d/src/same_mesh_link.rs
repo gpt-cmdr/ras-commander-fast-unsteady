@@ -16,6 +16,9 @@
 //! (`Gate::law`) covers weir flow through the opening, free and submerged sluice flow and reverse
 //! flow. A run stops when it would take a submerged state outside the graded band
 //! (`SameMeshLink::check_gate_state`).
+//!
+//! An outlet rating curve beside the gates is one more transfer, between the cells of the interval
+//! that holds the curve's station (`same_mesh_outlet`).
 
 use crate::cell_beds::CellBeds;
 use crate::coupling::Series;
@@ -27,6 +30,7 @@ use crate::same_mesh::{CREST_ABOVE_LAST_KNOT_KEY, GATE_RANGE_KEY};
 use crate::same_mesh_breach::{BreachState, LinkBreach};
 use crate::same_mesh_culvert::Culvert;
 use crate::same_mesh_layout::SameMeshLayout;
+use crate::same_mesh_outlet::OutletCurve;
 use crate::same_mesh_weir::{Overflow as EquationOverflow, WeirWater};
 use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_fd1d::structure_user_gate::UserGateCurve;
@@ -67,6 +71,8 @@ struct Gate {
 pub(crate) struct SameMeshLink {
     pub(crate) layout: SameMeshLayout,
     gate: Option<Arc<Gate>>,
+    /// The outlet rating curve beside the gates.
+    outlet: Option<Arc<OutletCurve>>,
     culvert: Option<Arc<Culvert>>,
     equation_overflow: Option<EquationOverflow>,
     user_curve: Option<UserGateCurve>,
@@ -121,6 +127,7 @@ impl SameMeshLink {
         Self {
             layout: self.layout.clone(),
             gate: self.gate.clone(),
+            outlet: self.outlet.clone(),
             culvert: self.culvert.clone(),
             equation_overflow: self.equation_overflow.clone(),
             user_curve: self.user_curve.clone(),
@@ -254,6 +261,7 @@ impl SameMeshLink {
                 }
                 _ => return Err(format!("{}: more than one gate group", layout.name)),
             };
+            let outlet = OutletCurve::read(h, &geometry.areas[layout.area], &layout)?.map(Arc::new);
             let culvert = if culvert_counts
                 .get(layout.structure)
                 .is_some_and(|&count| count > 0.0)
@@ -275,16 +283,10 @@ impl SameMeshLink {
             };
             let prepared = prepare_crest(&layout.crest, &layout.stations);
             let crest = install_crest_sections(geometry, &layout, &prepared)?;
-            // A weir-equation connection refers its stages to the middle of the lowest run.
-            let [first_low, run_middle] = low_stations
+            let weir_low_station = low_stations
                 .get(layout.structure)
                 .copied()
-                .unwrap_or([f32::NAN; 2]);
-            let weir_low_station = if equation_overflow.is_some() {
-                run_middle
-            } else {
-                first_low
-            };
+                .unwrap_or(f32::NAN);
             let record = match usize::try_from(layout.node_pointer) {
                 Ok(node) => crate::breach::for_node(bundle, &breaches, node)?,
                 Err(_) => None,
@@ -297,9 +299,10 @@ impl SameMeshLink {
                 ));
             }
             let breach = match record {
-                Some(_) if culvert.is_some() || equation_overflow.is_some() => {
+                Some(_) if culvert.is_some() || equation_overflow.is_some() || outlet.is_some() => {
                     return Err(format!(
-                        "{}: a breach beside culverts or weir-equation overflow is unsupported",
+                        "{}: a breach beside culverts, weir-equation overflow or an outlet rating \
+                         curve is unsupported",
                         layout.name
                     ));
                 }
@@ -313,6 +316,7 @@ impl SameMeshLink {
                 breach,
                 layout,
                 gate,
+                outlet,
                 culvert,
                 equation_overflow,
                 user_curve,
@@ -348,12 +352,15 @@ impl SameMeshLink {
     /// Whether the connection passes its flow only over the crest: through the mesh faces, or by
     /// the weir equation. These are the forms SWE-ELM steps.
     pub(crate) fn is_overflow_only(&self) -> bool {
-        self.gate.is_none() && self.culvert.is_none()
+        self.gate.is_none() && self.culvert.is_none() && self.outlet.is_none()
     }
 
     /// Whether the connection has a prescribed transfer between cells.
     pub(crate) fn has_outlets(&self) -> bool {
-        self.gate.is_some() || self.culvert.is_some() || self.equation_overflow.is_some()
+        self.gate.is_some()
+            || self.outlet.is_some()
+            || self.culvert.is_some()
+            || self.equation_overflow.is_some()
     }
 
     /// The headwater and tailwater cells that seed the step-start active grid of a diffusion-wave
@@ -412,6 +419,32 @@ impl SameMeshLink {
         }
     }
 
+    /// Stop the run when the outlet rating curve ended a step with its head-water cell dry. `taken`
+    /// is what the step took from every connection and `group` this one's place among them. The
+    /// curve gives the same flow however little water the cell holds, and HEC-RAS 7.0.2 then takes
+    /// the cell far below its bed and swings from step to step (BaldEagle p06 with an added
+    /// curve): there is no result to match.
+    pub(crate) fn check_outlet_source(
+        &self,
+        taken: &[Transfer],
+        group: usize,
+        beds: &CellBeds,
+        stage: &[f64],
+        hour: f32,
+    ) -> Result<(), String> {
+        let Some(outlet) = &self.outlet else {
+            return Ok(());
+        };
+        let cell = self.layout.headwater_cells[outlet.interval];
+        let gates = self.gate.as_ref().map_or(0, |gate| gate.openings.len());
+        let flows = (taken.iter().filter(|t| t.group == group).nth(gates))
+            .is_some_and(|t| t.discharge != 0.0);
+        if flows && !beds.wet(cell, stage[cell]) {
+            return Err(outlet_source_stop(&self.layout.name, cell, hour));
+        }
+        Ok(())
+    }
+
     /// The transfer of each opening at a stage, in opening order. Refused where the gate law has
     /// no value: the weir part of a spillway that is not broad-crested, from 0.76 of the head.
     pub(crate) fn outlet_transfers(
@@ -421,12 +454,15 @@ impl SameMeshLink {
         hour: f32,
     ) -> Result<Vec<Transfer>, String> {
         let stage = water.stage;
-        // Gate openings, then culvert barrels, then weir-equation faces: every evaluation gives
-        // the same transfers in the same order, as relaxation needs.
+        // Gate openings, then the outlet rating curve, then culvert barrels, then weir-equation
+        // faces: every evaluation gives the same transfers in the same order, as relaxation needs.
         let mut transfers = match &self.gate {
             Some(gate) => self.gate_transfers(gate, area, stage, hour)?,
             None => Vec::new(),
         };
+        if let Some(outlet) = &self.outlet {
+            transfers.push(outlet.transfer(&self.layout, &area.mesh, water));
+        }
         if let Some(culvert) = &self.culvert {
             transfers.extend(culvert.transfers(stage)?);
         }
@@ -463,7 +499,7 @@ impl SameMeshLink {
         });
         let barrels = self.culvert.as_ref().map_or(0, |c| c.transfer_count());
         let faces = (self.equation_overflow.as_ref()).map_or(0, EquationOverflow::face_count);
-        gates + barrels + faces
+        gates + usize::from(self.outlet.is_some()) + barrels + faces
     }
 
     /// The transfer of each gate opening at a stage, in opening order.
@@ -559,6 +595,12 @@ impl SameMeshLink {
     /// through weir flow at 0.71, the band at 0.88, orifice flow alone from 0.80 to 0.85 and the
     /// submerged sluice blend down to 0.67: the engine's Gate Flow is within 0.45 cfs of native's
     /// on those rows and every cell water surface within 0.0094 ft until the crest overtops.
+    ///
+    /// Weir flow through the opening of a broad-crested group (the higher water at or below the
+    /// opening) runs at every submergence and in both directions. A reference plan whose outlet rating
+    /// curve lifts the tail water above the head water (HEC-RAS 7.0.2, one core) takes it to
+    /// submergence 0.98 with the flow reversed, and the law is within 0.2 cfs of native's Gate
+    /// Flow on every row.
     pub(crate) fn check_gate_state(&self, stage: &[f64], hour: f32) -> Result<(), String> {
         if self.user_curve.is_some() {
             return Ok(());
@@ -576,7 +618,8 @@ impl SameMeshLink {
                 continue;
             }
             let submergence = head.min(tail).max(0.0) / high;
-            let graded = tail <= head && submergence < SUBMERGED_GRADED_BELOW;
+            let weir = gate.broad_crested && high <= opening;
+            let graded = weir || (tail <= head && submergence < SUBMERGED_GRADED_BELOW);
             if submergence >= SUBMERGED_FROM && !graded {
                 let name = &self.layout.name;
                 return Err(submerged_state_stop(
@@ -589,13 +632,19 @@ impl SameMeshLink {
 }
 
 impl SameMeshLink {
-    /// Interval faces of the gate openings, each once, in opening order.
+    /// Interval faces of the gate openings, each once, in opening order, and of the outlet rating
+    /// curve.
     pub(crate) fn gate_faces(&self) -> Vec<usize> {
         let mut faces = Vec::new();
         for opening in self.gate.iter().flat_map(|gate| &gate.openings) {
             if !faces.contains(&opening.face) {
                 faces.push(opening.face);
             }
+        }
+        if let Some(outlet) = &self.outlet
+            && !faces.contains(&outlet.face)
+        {
+            faces.push(outlet.face);
         }
         faces
     }
@@ -628,6 +677,7 @@ impl SameMeshLink {
             gate_name,
             culvert: self.culvert.as_ref().map(|culvert| culvert.output_groups()),
             equation_weir: self.equation_overflow.is_some(),
+            outlet_curve: self.outlet.is_some(),
             node_pointer: l.node_pointer,
             starting_station: l.starting_station(),
             reference_station: reference,
@@ -805,19 +855,35 @@ impl SameMeshLink {
         } else if !self.has_outlets() && self.weir_low_station.is_finite() {
             // A connection without an outlet reports the accepted stages of the cells either side
             // of the face interval that holds the weir's low point (two benchmark plans, 19 of 19
-            // connections, every row exact).
-            let k = l.interval(self.weir_low_station);
+            // connections, every row exact). A low point at the very end of the connection gives
+            // the last interval at time zero and the first one on every later row (two crests on
+            // Chippewa_2D, HEC-RAS 7.0.2, at 20 s and 5 s).
+            let at_end = self.weir_low_station >= l.stations[l.stations.len() - 1];
+            let k = if at_end && hour > 0.0 {
+                0
+            } else {
+                l.interval(self.weir_low_station)
+            };
             head_stage = stage[l.headwater_cells[k]] as f32;
             tail_stage = stage[l.tailwater_cells[k]] as f32;
         }
         if let Some(gate) = &self.gate {
             let opening = gate.schedule.at(hour);
-            let mut area_open = 0.0_f32;
+            // The stages are those of the cells beside the face interval that holds the openings'
+            // reference station, which need not be the first opening's: a reference plan has eight
+            // openings over two intervals (HEC-RAS 7.0.2, one core).
+            let openings = l.gates.first().map_or(&[][..], |g| g.openings.as_slice());
+            let reference = l.interval(reference_station(openings));
+            let [head_cell, tail_cell] =
+                [l.headwater_cells[reference], l.tailwater_cells[reference]];
+            [head_stage, tail_stage] = [stage[head_cell] as f32, stage[tail_cell] as f32];
             // The gate table reports the stages its law was last evaluated at (`used`);
             // Structure Variables reports the accepted ones. Derived BaldEagle p03 (HEC-RAS
             // 7.0.2, Sayers Dam, 30 s output): the gate Stage HW is exact on 4478 of 5281 rows
             // this way against 4124 at the accepted stage, Stage TW on 1039 against 725.
-            let [mut gate_head, mut gate_tail] = [f32::NAN; 2];
+            let [gate_head, gate_tail] = [used[head_cell] as f32, used[tail_cell] as f32];
+            let mut area_open = 0.0_f64;
+            let mut submerged = Submergence::default();
             for (i, o) in gate.openings.iter().enumerate() {
                 let used_head = used[o.headwater_cell] as f32 - gate.invert;
                 let used_tail = used[o.tailwater_cell] as f32 - gate.invert;
@@ -839,45 +905,58 @@ impl SameMeshLink {
                     ),
                 };
                 gate_flow += q;
-                // Native reports the area of one opening, relaxed over the outer iterations with
-                // the weights of the flow (BaldEagle p03: 2 x 7 ft at 2 ft; p06's partly open
-                // rows).
-                area_open = taken.get(i).map_or_else(
+                // Native reports the mean area of the openings, relaxed over the outer iterations
+                // with the weights of the flow (BaldEagle p03: 2 x 7 ft at 2 ft; p06's partly open
+                // rows; a reference plan with openings over two intervals).
+                area_open += f64::from(taken.get(i).map_or_else(
                     || gate.open_area(opening, used_head, used_tail),
                     |t| t.open_area,
+                ));
+                // And their mean submergence, weighted by flow, relaxed like the area (stock
+                // BaldEagle p06 row 974, and that plan; HEC-RAS 7.0.2).
+                submerged.add(
+                    q,
+                    match taken.get(i) {
+                        Some(t) => t.submergence,
+                        None if self.user_curve.is_none() && q != 0.0 => {
+                            submergence(used_head, used_tail)
+                        }
+                        None => 0.0,
+                    },
                 );
                 // The gate's segment takes the law at the last evaluation, not the relaxed flow.
                 segment_flows[gate_interval(&l.faces, o.face)] +=
                     taken.get(i).map_or(q, |t| t.evaluated);
-                if i == 0 {
-                    head_stage = stage[o.headwater_cell] as f32;
-                    tail_stage = stage[o.tailwater_cell] as f32;
-                    gate_head = used[o.headwater_cell] as f32;
-                    gate_tail = used[o.tailwater_cell] as f32;
-                }
             }
             // A tabulated gate that starts closed has no initial submergence value.
             // Later rows report zero for this gate method, including while it passes flow.
-            // The value of the first opening, relaxed like its area (stock BaldEagle p06 row 974,
-            // HEC-RAS 7.0.2).
             let submergence = if self.user_curve.is_some() && opening == 0.0 && hour == 0.0 {
                 f32::NAN
-            } else if let Some(t) = taken.first() {
-                t.submergence
-            } else if self.user_curve.is_none() && gate_flow != 0.0 {
-                submergence(gate_head - gate.invert, gate_tail - gate.invert)
             } else {
-                0.0
+                submerged.mean()
             };
             gate_row = [
                 gate_flow,
                 opening,
                 gate_head,
                 gate_tail,
-                area_open,
+                (area_open / gate.openings.len() as f64) as f32,
                 submergence,
             ];
         }
+        // The outlet rating curve: the relaxed flow in the total and its own column, the flow of
+        // the last evaluation in its segment, as for a gate.
+        let curve_flow = self.outlet.as_ref().map(|outlet| {
+            let (applied, evaluated) = match taken.get(gates) {
+                Some(t) => (t.headwater_flow(), t.evaluated),
+                None => {
+                    let q = outlet.flow(l, water);
+                    (q, q)
+                }
+            };
+            segment_flows[outlet.interval] += evaluated;
+            applied
+        });
         let culvert = self
             .culvert
             .as_ref()
@@ -905,6 +984,9 @@ impl SameMeshLink {
             0.0
         };
         let mut total = weir + gate_flow + culvert_flow;
+        if let Some(flow) = curve_flow {
+            total += flow;
+        }
         let breach_row = self.breach.as_ref().map(|model| {
             let k = model.interval();
             let [head, tail] = model.cells(l);
@@ -939,7 +1021,14 @@ impl SameMeshLink {
             breach: breach_row,
             gate: gate_row,
             culvert,
-            structure: [total, weir, head_stage, tail_stage, outlet_flow],
+            structure: [
+                total,
+                weir,
+                head_stage,
+                tail_stage,
+                outlet_flow,
+                curve_flow.unwrap_or(0.0),
+            ],
             weir: self
                 .equation_overflow
                 .as_ref()
@@ -1103,10 +1192,9 @@ impl CapRowTally {
 }
 
 /// Same-mesh crest tables read above their last knot, over accepted steps, at the stage
-/// each step read them. A face with more than one knot would read our cap row there (100 ft
-/// above the crest's highest point), a range no HEC-RAS result has been compared with:
-/// `check_crest_reads` stops the run before such a step, so these counts stay 0 in a finished
-/// run and the warning is the backstop for a caller that skips the check. A flat face's single
+/// each step read them. HEC-RAS 7.0 diffusion-wave results cover this range
+/// (`docs/same-mesh-connections.md`); elsewhere `check_crest_reads` stops the run before such a
+/// step unless the caller opted in, and the caller prints [`Self::warning`]. A flat face's single
 /// knot is its crest, so every wet flat face reads the cap row; only its largest head is
 /// reported (`docs/same-mesh-connections.md` gives the comparison with HEC-RAS).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1163,14 +1251,15 @@ impl CapRowReads {
         out
     }
 
-    /// The stderr warning, when a stepped face read above its last knot.
+    /// The stderr warning, when a stepped face read above its last knot in a plan outside the
+    /// form HEC-RAS results cover.
     pub fn warning(&self) -> Option<String> {
         let (connection, face, hour) = self.at.as_ref()?;
         Some(format!(
             "same-mesh crest tables were read above their last knot on {} accepted steps ({} \
              faces; largest {:.4} ft above the last knot, {connection} face {face}, step \
-             starting {hour:.4} h after the simulation start). The rows there are ours: this \
-             range has not been compared with HEC-RAS.",
+             starting {hour:.4} h after the simulation start). In this kind of plan that range \
+             has not been compared with HEC-RAS.",
             self.steps, self.faces, self.largest_height_ft
         ))
     }
@@ -1183,22 +1272,24 @@ fn gate_interval(faces: &[usize], face: usize) -> usize {
 /// Reported face-point water surfaces of one side, as on the two-mesh connection: the mean of
 /// two wet cells, else the lower stage, and the end cell at either end of the map.
 pub(crate) fn point_stages(stage: &[f64], cells: &[usize], beds: &CellBeds) -> Vec<f32> {
-    let n = cells.len() + 1;
-    let stages: Vec<f32> = cells.iter().map(|&c| stage[c] as f32).collect();
-    let wet = |i: usize| stage[cells[i]] > beds.levels()[cells[i]];
-    (0..n)
-        .map(|j| {
-            if j == 0 {
-                stages[0]
-            } else if j + 1 == n {
-                stages[n - 2]
-            } else if wet(j - 1) && wet(j) {
-                0.5 * (stages[j - 1] + stages[j])
-            } else {
-                stages[j - 1].min(stages[j])
-            }
-        })
+    (0..=cells.len())
+        .map(|j| point_stage(stage, cells, beds, j))
         .collect()
+}
+
+/// The water surface at face point `j` of one side ([`point_stages`]).
+pub(crate) fn point_stage(stage: &[f64], cells: &[usize], beds: &CellBeds, j: usize) -> f32 {
+    let at = |i: usize| stage[cells[i]] as f32;
+    let wet = |i: usize| beds.wet(cells[i], stage[cells[i]]);
+    if j == 0 {
+        at(0)
+    } else if j == cells.len() {
+        at(j - 1)
+    } else if wet(j - 1) && wet(j) {
+        0.5 * (at(j - 1) + at(j))
+    } else {
+        at(j - 1).min(at(j))
+    }
 }
 
 /// The stages a same-mesh gate row's discharge is evaluated at.
@@ -1260,6 +1351,9 @@ impl StructureFlux<'_> {
             beds: self.beds,
         };
         for (group, link) in self.links.iter().enumerate() {
+            if let Some(breach) = &link.breach {
+                breach.evaluated_at(&self.breaches[group], &link.layout, self.beds, stage);
+            }
             let transfers = link.outlet_transfers(self.area, water, self.hour)?;
             // Without a gate the pipe's flow is reported but moves no water (`same_mesh_breach`).
             let piped = link.breach.as_ref().filter(|_| link.gate.is_some());
@@ -1306,19 +1400,114 @@ impl crate::dw::InteriorFlux for StructureFlux<'_> {
         let tolerance = self
             .tolerance
             .ok_or("a same-mesh gate without flow tolerances")?;
-        crate::gate_coupling::relax(fresh, applied, k, tolerance)
+        crate::gate_coupling::relax_with(fresh, applied, k, tolerance, |group, weight| {
+            if let Some(breach) = self.breaches.get(group) {
+                breach.blend_heads(k, weight);
+            }
+        })
     }
 
     fn applied(&self, transfers: &[Transfer]) {
+        for breach in self.breaches {
+            breach.hold_heads();
+        }
         let mut applied = self.applied.borrow_mut();
         applied.clear();
         applied.extend_from_slice(transfers);
     }
 }
 
+/// The structures of an area in a step of its own initial-conditions ramp
+/// (`2D Initial Conditions Ramp Up Time`).
+///
+/// HEC-RAS 7.0.2 carries a structure's flow through these steps by another rule than through the
+/// event and the combined warm-up, whose steps [`StructureFlux`] takes:
+///
+/// - every outer iteration applies 0.15 of its own evaluation and 0.85 of a flow before it: in the
+///   step's first iteration the last evaluation of the step before, as the law gave it, and in
+///   each later one the flow applied before;
+/// - the flow tolerances do not keep the step going: the stage tolerance alone ends it.
+///
+/// Read off BaldEagle p03 with its 20 h ramp cut at each step around the first gate flow (one
+/// core): docs/same-mesh-connections.md, "Initial-condition ramp-up". Assumptions: the first step
+/// of a ramp has no flow before it (no plan with a wet gate there was compared), and an outlet
+/// curve, a culvert and weir-equation overflow follow the gate's rule.
+pub(crate) struct RampFlux<'a> {
+    pub(crate) flux: StructureFlux<'a>,
+    /// The last evaluation of the ramp step before; empty before the first.
+    before: &'a [Transfer],
+    /// The latest evaluation, before blending.
+    pub(crate) evaluated: std::cell::RefCell<Vec<Transfer>>,
+    /// The step's first outer iteration has its flows.
+    entered: std::cell::Cell<bool>,
+}
+
+impl<'a> RampFlux<'a> {
+    pub(crate) fn new(flux: StructureFlux<'a>, before: &'a [Transfer]) -> Self {
+        Self {
+            flux,
+            before,
+            evaluated: Default::default(),
+            entered: Default::default(),
+        }
+    }
+}
+
+impl crate::dw::InteriorFlux for RampFlux<'_> {
+    fn evaluate(&self, stage: &[f64]) -> Result<Vec<Transfer>, String> {
+        let mut transfers = self.flux.evaluate(stage)?;
+        self.evaluated.replace(transfers.clone());
+        if !self.entered.get() {
+            crate::gate_coupling::relax_ramp(&mut transfers, self.before)?;
+        }
+        Ok(transfers)
+    }
+
+    fn relax(
+        &self,
+        fresh: &mut [Transfer],
+        applied: &[Transfer],
+        _k: usize,
+    ) -> Result<bool, String> {
+        crate::gate_coupling::relax_ramp(fresh, applied)?;
+        Ok(false)
+    }
+
+    fn applied(&self, transfers: &[Transfer]) {
+        self.entered.set(true);
+        self.flux.applied(transfers);
+    }
+}
+
 /// The lower over the higher water above the gate invert, 0 with the lower below it.
 fn submergence(head: f32, tail: f32) -> f32 {
     head.min(tail).max(0.0) / head.max(tail)
+}
+
+/// The flow-weighted mean of the openings' submergence. Without flow it is the first opening's.
+/// Openings that share a submergence give exactly that value.
+#[derive(Debug, Default)]
+struct Submergence {
+    first: Option<f32>,
+    weighted: f64,
+    flow: f64,
+}
+
+impl Submergence {
+    fn add(&mut self, flow: f32, submergence: f32) {
+        self.first.get_or_insert(submergence);
+        let weight = f64::from(flow.abs());
+        self.weighted += weight * f64::from(submergence);
+        self.flow += weight;
+    }
+
+    fn mean(&self) -> f32 {
+        if self.flow > 0.0 {
+            (self.weighted / self.flow) as f32
+        } else {
+            self.first.unwrap_or(0.0)
+        }
+    }
 }
 
 /// The flow of one opening out of its upstream side.
@@ -1521,13 +1710,12 @@ fn reference_station(openings: &[crate::same_mesh_layout::SameMeshOpening]) -> f
     0.5 * (low + high)
 }
 
-/// Two stations of the lowest part of each structure's centerline profile, by structure row
-/// (`Table Info` `Centerline Profile` into `Profile Data`): the first lowest point
-/// ([`lowest_station`]) and the middle of the first run of consecutive lowest points
-/// ([`lowest_run_middle`]), NaN for a structure without a profile. A plan without the tables
-/// gives an empty list. A connection without an outlet reports one of them as `Weir Sta for WS
-/// HW` and `TW`: mesh overflow the first, weir-equation overflow the middle.
-fn weir_low_stations(bundle: &Bundle) -> Result<Vec<[f32; 2]>, String> {
+/// The low point of each structure's centerline profile, by structure row (`Table Info`
+/// `Centerline Profile` into `Profile Data`): the middle of the first run of consecutive lowest
+/// points ([`lowest_run_middle`]), NaN for a structure without a profile. A plan without the
+/// tables gives an empty list. A connection without an outlet reports it as `Weir Sta for WS HW`
+/// and `TW`.
+fn weir_low_stations(bundle: &Bundle) -> Result<Vec<f32>, String> {
     let h = &bundle.h5;
     if !h.exists(TABLES)? || !h.exists(PROFILES)? {
         return Ok(Vec::new());
@@ -1544,23 +1732,22 @@ fn weir_low_stations(bundle: &Bundle) -> Result<Vec<[f32; 2]>, String> {
         .zip(&counts)
         .map(|(&start, &count)| {
             if !(start >= 0.0 && count >= 1.0) {
-                return [f32::NAN; 2];
+                return f32::NAN;
             }
             let start = start as usize;
             profile
                 .get(start..start.saturating_add(count as usize))
-                .map_or([f32::NAN; 2], |points| {
-                    [lowest_station(points), lowest_run_middle(points)]
-                })
+                .map_or(f32::NAN, lowest_run_middle)
         })
         .collect())
 }
 
 /// The middle of the first run of consecutive points at the profile's lowest finite elevation,
-/// NaN without one. A single lowest point gives its own station. A weir-equation connection
-/// reports this station: BaldEagle g03's levees (single low points at 7990.29, 10025.5 and
+/// NaN without one. A single lowest point gives its own station. HEC-RAS 7.0.2 reports this
+/// station with mesh overflow (Chippewa_2D crests with one, two and 32 lowest points, and with
+/// two separate low runs) and with weir-equation overflow: BaldEagle g03's levees (single low points at 7990.29, 10025.5 and
 /// 2819.67 ft) and Sayers Dam with a weir-equation crest (657 ft from 1774.3 to 2374.3 ft,
-/// reported 2074.3 ft), HEC-RAS 7.0.2.
+/// reported 2074.3 ft).
 pub(crate) fn lowest_run_middle(points: &[[f32; 2]]) -> f32 {
     let low = points
         .iter()
@@ -1577,17 +1764,6 @@ pub(crate) fn lowest_run_middle(points: &[[f32; 2]]) -> f32 {
         + first
         - 1;
     0.5 * (points[first][0] + points[last][0])
-}
-
-/// The station of the first lowest (station, elevation) point, NaN without a finite elevation.
-fn lowest_station(points: &[[f32; 2]]) -> f32 {
-    let mut low: Option<[f32; 2]> = None;
-    for &point in points {
-        if point[1].is_finite() && low.is_none_or(|l| point[1] < l[1]) {
-            low = Some(point);
-        }
-    }
-    low.map_or(f32::NAN, |point| point[0])
 }
 
 /// The run-time stop on a submerged state the run would take. Whether a run reaches one depends
@@ -1612,6 +1788,15 @@ fn submerged_state_stop(
     )
 }
 
+/// The run-time stop when an outlet rating curve has emptied the cell it draws from.
+fn outlet_source_stop(connection: &str, cell: usize, hour: f32) -> String {
+    format!(
+        "{GATE_RANGE_KEY}: {connection}: the outlet rating curve has emptied its head-water cell \
+         {cell} {hour:.4} h after the simulation start. HEC-RAS then takes the cell below its bed, \
+         so there is no result to compare with; the run stops here and writes no results."
+    )
+}
+
 /// The run-time stop when the gate law has no value at a stage the step evaluates it at.
 fn no_flow_law_stop(
     connection: &str,
@@ -1633,8 +1818,8 @@ fn no_flow_law_stop(
 }
 
 /// The run-time stop when a step would read a stepped crest face's table above its last knot.
-/// The section above that knot is not established and no HEC-RAS result has been compared with
-/// it, so the run does not solve there. The stable key leads the detail.
+/// The section above that knot has been compared with HEC-RAS only in 2D-only 7.0 diffusion-wave
+/// plans, so any other run does not solve there. The stable key leads the detail.
 fn crest_above_last_knot_stop(
     connection: &str,
     face: usize,
@@ -1645,8 +1830,9 @@ fn crest_above_last_knot_stop(
     format!(
         "{CREST_ABOVE_LAST_KNOT_KEY}: {connection}: the crest table of mesh face {face} would be \
          read {height:.4} ft above its last knot ({last:.5} ft) in the step starting {hour:.4} h \
-         after the simulation start (0 in a warm-up step). The section above the last knot is \
-         not established, so the run stops here and writes no results."
+         after the simulation start (0 in a warm-up step). The section above the last knot \
+         has not been compared with HEC-RAS in this kind of plan, so the run stops here and \
+         writes no results."
     )
 }
 
@@ -2324,10 +2510,10 @@ mod same_mesh_form_tests {
         assert!(super::reference_station(&[]).is_nan());
     }
 
-    /// A weir-equation connection refers to the middle of the first run of lowest points; a
+    /// A connection without outlets refers to the middle of the first run of lowest points; a
     /// lowest point on its own gives its station, a later run at the same elevation is ignored.
     #[test]
-    fn weir_equation_reference_is_the_middle_of_the_lowest_run() {
+    fn the_reported_low_point_is_the_middle_of_the_lowest_run() {
         let sayers = [
             [0.0, 683.0],
             [1774.3, 657.0],
@@ -2340,16 +2526,7 @@ mod same_mesh_form_tests {
         let two_runs = [[0.0, 84.0], [10.0, 84.0], [20.0, 90.0], [30.0, 84.0]];
         assert_eq!(super::lowest_run_middle(&two_runs), 5.0);
         assert!(super::lowest_run_middle(&[[0.0, f32::NAN]]).is_nan());
-    }
-
-    /// The first lowest profile point gives the station; no finite elevation gives NaN.
-    #[test]
-    fn weir_low_station_is_the_first_lowest_profile_point() {
-        let profile = [[0.0, 90.0], [12.5, 84.0], [30.0, 84.0], [44.0, 88.0]];
-        assert_eq!(super::lowest_station(&profile), 12.5);
-        assert_eq!(super::lowest_station(&profile[2..]), 30.0);
-        assert!(super::lowest_station(&[]).is_nan());
-        assert!(super::lowest_station(&[[3.0, f32::NAN]]).is_nan());
+        assert!(super::lowest_run_middle(&[]).is_nan());
     }
 
     /// The submerged pieces at p06's gate, at stages a solver passed through (an independent
@@ -2468,7 +2645,10 @@ mod same_mesh_form_tests {
 mod gate_p06_tests;
 
 #[cfg(test)]
-mod crest_stop_tests;
+mod outlet_tests;
+
+#[cfg(test)]
+pub(crate) mod crest_stop_tests;
 
 #[cfg(test)]
 mod breach_tests;

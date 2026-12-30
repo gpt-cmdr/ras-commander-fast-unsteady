@@ -307,6 +307,8 @@ struct Tally {
     rates: [f32; 2],
     /// Cumulative values at the last write of each block.
     snapshot: [[f64; 3]; 2],
+    /// The totals began before model start (HEC-RAS 6.6, [`RegionRun::new`]).
+    carried: bool,
     /// Storage at the last write of each block, ft³.
     volume_snapshot: [f64; 2],
     /// Clock of the last write of each block, hours.
@@ -346,6 +348,13 @@ impl<'a> RegionRun<'a> {
     /// 26.25 cfs in, 31.26 cfs out), while the totals start at model start. A region in an area
     /// whose only warm-up is its initial-conditions ramp reports zero (Silver Creek p10, 7.0.2:
     /// a 1 h ramp and 19 regions, all zero), as does an area without a warm-up.
+    ///
+    /// HEC-RAS 6.6 does not clear the totals at model start. Row 0 of a block then holds the
+    /// volumes (ft³) that crossed the perimeter in the combined warm-up steps, and row 1, a mean
+    /// over the first interval, counts them again (stock BaldEagle p03: 14,632.2 on row 0 and
+    /// 53.81 cfs on row 1, which is 14,632.2 / 600 s above the interval's own 29.42 cfs).
+    /// [`AreaRun::region_warmup`] has those totals; only the steps an area takes on its own
+    /// book them, so linked meshes keep the 7.0.2 rows (no 6.6 result was compared).
     pub(super) fn new(geometry: &'a CalibrationRegions, runs: &mut [AreaRun<'_>]) -> Self {
         for region in &geometry.regions {
             let run = &mut runs[region.area];
@@ -365,6 +374,12 @@ impl<'a> RegionRun<'a> {
                 if !connection_warmed(&runs[region.area]) {
                     tally.rates = [0.0; 2];
                 }
+            }
+        }
+        for (k, (region, tally)) in geometry.regions.iter().zip(&mut this.tallies).enumerate() {
+            if let Some(&totals) = runs[region.area].region_warmup.get(k) {
+                tally.cumulative = totals;
+                tally.carried = true;
             }
         }
         this
@@ -419,10 +434,24 @@ impl<'a> RegionRun<'a> {
         }
     }
 
+    /// Every region's totals, in region order.
+    pub(super) fn totals(&self) -> Vec<[f64; 3]> {
+        self.tallies.iter().map(|tally| tally.cumulative).collect()
+    }
+
     /// Book the perimeter flow of an accepted step of `hours` (the step's clock increment).
     pub(super) fn step(&mut self, runs: &[AreaRun<'_>], hours: f64) {
+        for (area, run) in runs.iter().enumerate() {
+            self.step_area(area, run, hours);
+        }
+    }
+
+    /// [`Self::step`] for the regions of one area.
+    pub(super) fn step_area(&mut self, area: usize, run: &AreaRun<'_>, hours: f64) {
         for (region, tally) in self.geometry.regions.iter().zip(&mut self.tallies) {
-            let run = &runs[region.area];
+            if region.area != area {
+                continue;
+            }
             let (terms, prepared) = run.forcing.prepared_terms();
             let stage = &run.state.stage;
             let (mut inflow, mut outflow, mut internal) = (0.0_f64, 0.0_f64, 0.0_f64);
@@ -494,7 +523,7 @@ impl<'a> RegionRun<'a> {
             let stage = &run.state.stage;
             let volume_stage = run.engine.volume_stage().unwrap_or(stage);
             let beds = run.engine.beds();
-            let table_stage = |cell, z| beds.table_stage(cell, z);
+            let table_stage = |cell, z| beds.stored_stage(cell, z);
             statistics(
                 region,
                 tally,
@@ -518,7 +547,7 @@ impl<'a> RegionRun<'a> {
         stage: &[f64],
         volume_stage: &[f64],
     ) {
-        let table_stage = |cell, z| beds.table_stage(cell, z);
+        let table_stage = |cell, z| beds.stored_stage(cell, z);
         self.write_rows(slot, hours, |region, tally| {
             statistics(region, tally, area, stage, volume_stage, table_stage);
         });
@@ -557,14 +586,22 @@ impl<'a> RegionRun<'a> {
                 // rates (zero before any step, the last warm-up step's after a warm-up), not the
                 // cumulative totals. Its net comes from the unchanged totals, not from those
                 // rates: HEC-RAS 7.0.2 writes -0 after a warm-up (derived BaldEagle p18 and p19).
-                let [rate_in, rate_out] = tally.rates.map(f64::from);
-                let mut net_out = 0.0_f64;
+                let carried = tally.carried && !tally.written[slot];
+                let [rate_in, rate_out] = if carried {
+                    [cum_in, cum_out]
+                } else {
+                    tally.rates.map(f64::from)
+                };
+                let mut net_out = if carried { cum_out - cum_in } else { 0.0 };
                 net_out += cum_internal;
                 tally.volume_snapshot[slot] = tally.volume;
                 let error = (tally.volume - tally.volume_snapshot[slot]) + net_out * 0.0;
                 series_row(rate_in, rate_out, -cum_internal, net_out, error, tally)
             };
-            tally.snapshot[slot] = tally.cumulative;
+            // Totals carried into the first row are counted again in the next one.
+            if tally.written[slot] || !tally.carried {
+                tally.snapshot[slot] = tally.cumulative;
+            }
             tally.volume_snapshot[slot] = tally.volume;
             tally.last_write[slot] = hours;
             tally.written[slot] = true;
@@ -697,7 +734,7 @@ fn series_row(
 
 /// Storage (at native's last cell-volume evaluation) and water-surface statistics (at the
 /// accepted stage) of the region. `table_stage` gives the elevation a cell's volume table is read
-/// at (`CellBeds::table_stage`).
+/// at (`CellBeds::stored_stage`).
 fn statistics(
     region: &Region,
     tally: &mut Tally,
@@ -940,6 +977,39 @@ mod tests {
         assert!((first[2] - 15.0).abs() < 1e-5);
         assert!((first[3] - 30.0).abs() < 1e-5);
         assert_eq!(first[4], 20.0);
+    }
+
+    /// HEC-RAS 6.6 writes the warm-up volume on row 0 and counts it again on row 1 (stock
+    /// BaldEagle p03: 14,632.2, then 53.81 cfs for an interval of 29.42 cfs).
+    #[test]
+    fn totals_carried_from_a_warm_up_enter_the_first_two_rows() {
+        let area = crate::forcing::tests::two_cell_area();
+        let geometry = CalibrationRegions {
+            regions: vec![Region {
+                area: 0,
+                cells: vec![0],
+                member: vec![true, false, false, false],
+                faces: vec![(0, -1.), (2, 1.)],
+                reference: 100.,
+            }],
+        };
+        let mut run = RegionRun::start(&geometry);
+        run.tallies[0].cumulative = [14_632.2, 600., 0.];
+        run.tallies[0].carried = true;
+        let stage = [101., 100.5];
+        run.write_swe(0, 0., &area, &stage);
+        for row in 1..=2 {
+            run.step_swe(&[29.42, 0., 1.], (&[], &[]), 600.);
+            run.write_swe(0, f64::from(row) / 6., &area, &stage);
+        }
+        let series = run.finish().blocks[0].series.clone();
+        let near = |found: &[f32], wanted: [f32; 3]| {
+            for (found, wanted) in found.iter().zip(wanted) {
+                assert!((found - wanted).abs() < 2e-3, "{found} {wanted}");
+            }
+        };
+        near(&series[1], [14_632.2, 53.807, 29.42]);
+        near(&series[4], [600., 2., 1.]);
     }
 
     #[test]

@@ -332,7 +332,7 @@ fn fenchel_certificate(
     };
     let base = crate::par::ordered_scan(
         pool,
-        Cost::Light,
+        Cost::DiffusionStep,
         rhs.len(),
         |range| {
             range
@@ -473,12 +473,14 @@ pub struct DiffusionWave<'a> {
     /// Per-step work buffers, reused across steps (refilled to their initial contents).
     scratch: DwScratch,
     storage: StorageCache,
+    /// [`Self::set_conserve_drying`].
+    conserve_drying: bool,
     /// Stage of native's last cell-volume evaluation per physical cell, when tracked
     /// (calibration-region storage). `None` when not tracked.
     volume_stage: Option<Vec<f64>>,
     last_solve_seconds: Option<f64>,
-    /// Assumption switch, off by default (`FAST_UNSTEADY_IMPOSED_GHOSTS_DO_NOT_SEED`): a
-    /// ghost with an imposed stage does not seed the local re-solve grid.
+    /// Rule switch, on by default (`FAST_UNSTEADY_IMPOSED_GHOSTS_DO_NOT_SEED`): a ghost with
+    /// an imposed stage does not seed the local re-solve grid.
     imposed_ghosts_do_not_seed: bool,
     /// Rule switch, on by default ([`DISCHARGE_AFTER_FLOOR_ENV`]): the face discharges see the
     /// stages floored at the cell minimum.
@@ -510,6 +512,8 @@ pub struct DiffusionWave<'a> {
     newton_diag: Option<diag::NewtonDiag>,
     /// Reusable local partial-grid workspace.
     partial_work: PartialWorkspace,
+    /// Whether the last step ended on a local grid.
+    ended_on_grid: bool,
     /// Reusable local nonlinear pre-collapse workspace (`Front-ASPIN-Lite`).
     aspin_work: aspin::AspinWorkspace,
 }
@@ -681,9 +685,7 @@ impl<'a> DiffusionWave<'a> {
             solver,
             matrix,
             face_slots,
-            // Native reports the initial condition as a step without a solve: no residual or
-            // correction cell, status 0, and the full domain active.
-            diagnostics: dw_iteration_record(0, 0, (0.0, -1), (0.0, -1), true, 100.0),
+            diagnostics: starting_record(),
             outer_reference: vec![0.0; n],
             active_boundaries: Vec::new(),
             active_structures: Vec::new(),
@@ -699,6 +701,7 @@ impl<'a> DiffusionWave<'a> {
             rain_last: false,
             outer2_skip: outer2_skip_from_env()?,
             strict_volume: false,
+            conserve_drying: false,
             diag: DwDiag::from_env(),
             fenchel: fenchel_gate_from_env()?,
             fenchel_counts: FenchelCounts::default(),
@@ -708,6 +711,7 @@ impl<'a> DiffusionWave<'a> {
             cells: fused::CellArrays::new(mesh),
             newton_diag: diag::NewtonDiag::from_env(mesh)?,
             partial_work: PartialWorkspace::new(mesh),
+            ended_on_grid: false,
             aspin_work: aspin::AspinWorkspace::new(n),
         })
     }
@@ -715,6 +719,11 @@ impl<'a> DiffusionWave<'a> {
     /// The cell beds the next step reads.
     pub(crate) fn beds(&self) -> &Arc<CellBeds> {
         &self.beds
+    }
+
+    /// The cells of the local grid the last step ended on; `None` when it ended on the full mesh.
+    pub(crate) fn final_grid(&self) -> Option<&[usize]> {
+        self.ended_on_grid.then(|| self.partial_work.last_grid())
     }
 
     /// Read these cell beds from the next step on.
@@ -729,6 +738,16 @@ impl<'a> DiffusionWave<'a> {
     /// unless the caller asks: the engine reads no variable for it.
     pub fn set_strict_volume(&mut self, on: bool) {
         self.strict_volume = on;
+    }
+
+    /// Whether a cell that drains gives no more water than it holds (correction ND-4,
+    /// docs/native-defects.md). Off, as in HEC-RAS, unless the caller asks. With it, `stage`,
+    /// `discharge` and the sources of a returned [`Step`] balance in every cell to rounding, which
+    /// `maximum_volume_residual` then holds, and a limited face reports the discharge it carried.
+    /// A step with interior structures, or whose sources take more than a cell can give, is an
+    /// error.
+    pub fn set_conserve_drying(&mut self, on: bool) {
+        self.conserve_drying = on;
     }
 
     /// Take the HEC-RAS 6.6 ending of a step on an empty local grid
@@ -863,6 +882,7 @@ impl<'a> DiffusionWave<'a> {
     ) -> Result<Step, String> {
         let _p = crate::prof::phase("dw.step");
         let limits = std::mem::take(&mut self.volume_limits);
+        self.ended_on_grid = false;
         let mesh = &self.area.mesh;
         let n = mesh.physical_cell_count;
         if previous_stage.len() != n
@@ -892,6 +912,12 @@ impl<'a> DiffusionWave<'a> {
                 return Err(format!("cell {i}: invalid initial stage or source rate"));
             }
         }
+        if self.conserve_drying && (interior.is_some() || !limits.is_empty()) {
+            return Err(
+                "the drying-cell correction does not cover flows of structures inside the mesh"
+                    .into(),
+            );
+        }
         if self.dry_step_skip
             && dry_and_unfed(
                 mesh,
@@ -902,14 +928,15 @@ impl<'a> DiffusionWave<'a> {
                 interior,
             )?
         {
-            return Ok(self.skip_dry_step(previous_stage, face_terms));
+            return Ok(self.skip_dry_step(previous_stage, face_terms, controls.seconds));
         }
         let flow_area = self.area;
         let beds = &*Arc::clone(&self.beds);
         let workers = self.workers.clone();
         let adjacency = self.adjacency.clone();
         // The pool and its incidence lists, when this mesh is large enough to repay them.
-        let parallel = pool_for(workers.as_deref(), n, Cost::Light).zip(adjacency.as_deref());
+        let parallel =
+            pool_for(workers.as_deref(), n, Cost::DiffusionStep).zip(adjacency.as_deref());
         let evaluations_before = self.storage.evaluations;
         let p_assemble = crate::prof::phase("dw.assemble");
         let dt = controls.seconds;
@@ -1094,6 +1121,7 @@ impl<'a> DiffusionWave<'a> {
             mesh,
             beds.levels(),
             previous_stage,
+            source_rates,
             &self.active_boundaries,
             &self.active_structures,
             &self.matrix.pattern,
@@ -1467,14 +1495,17 @@ impl<'a> DiffusionWave<'a> {
                     );
                     self.active_cache.park(active.take());
                     self.report_storage(evaluations_before);
-                    return Ok(self.finish_step(
+                    let outer = outer_iterations > 1;
+                    return self.finish_accepted(
                         previous_stage,
-                        controls.theta,
+                        controls,
                         stage,
                         &terms,
+                        source_rates,
+                        &|face| last_weight(face_weights, prepared, outer, &terms, face),
                         iterations,
                         maximum_volume_residual,
-                    ));
+                    );
                 }
                 if self.diag.enabled && outer_iterations == 1 {
                     self.diag.outer2_entered += 1;
@@ -1559,11 +1590,13 @@ impl<'a> DiffusionWave<'a> {
                     }
                     if let Some(cells) = selected {
                         let cell_count = cells.len();
-                        let active_pct = (100.0 * (cell_count as f64 / n as f64)) as f32;
                         let maybe_partial = self.partial_work.try_correction(
                             &cells,
                             PartialStep {
                                 mesh,
+                                active: CurrentGrid {
+                                    cells: active.as_ref().map(ActiveDomain::grid_cells),
+                                },
                                 beds: beds.levels(),
                                 face_slots: &self.face_slots,
                                 full: &self.matrix,
@@ -1601,6 +1634,7 @@ impl<'a> DiffusionWave<'a> {
                             }
                         }
                         if let Some(partial) = maybe_partial {
+                            self.ended_on_grid = true;
                             if let Some(d) = self.newton_diag.as_mut() {
                                 d.note_partial_applied(cell_count, partial.solves);
                                 d.end_step(
@@ -1642,7 +1676,8 @@ impl<'a> DiffusionWave<'a> {
                                     partial.residual,
                                     partial.correction,
                                     !partial.capped,
-                                    active_pct,
+                                    // The last grid the step solved on.
+                                    (100.0 * (partial.cells as f64 / n as f64)) as f32,
                                 )
                             };
                             self.active_cache.park(active.take());
@@ -1651,14 +1686,18 @@ impl<'a> DiffusionWave<'a> {
                             for &(face, discharge) in partial.limited.iter().chain(&replaced) {
                                 terms.to_mut()[face] = FaceTerm::Flux { discharge };
                             }
-                            return Ok(self.finish_step(
+                            return self.finish_accepted(
                                 previous_stage,
-                                controls.theta,
+                                controls,
                                 partial.stage,
                                 &terms,
+                                source_rates,
+                                &|face| {
+                                    last_weight(face_weights, Some(prepared), true, &terms, face)
+                                },
                                 iterations + 1,
                                 partial.maximum_volume_residual,
-                            ));
+                            );
                         }
                     }
                 }
@@ -1825,22 +1864,75 @@ impl<'a> DiffusionWave<'a> {
 
     /// The step [`DRY_STEP_SKIP_ENV`] leaves unsolved: the stages stay, the record is that of a
     /// step without a solve, and only the prescribed fluxes carry a discharge.
-    fn skip_dry_step(&mut self, previous_stage: &[f64], terms: &[FaceTerm]) -> Step {
+    ///
+    /// A flux prescribed out of a dry cell has no water to take. As after a solve, it is still
+    /// reported, and the volume residual holds what the cell did not deliver. With
+    /// [`Self::set_conserve_drying`] the face carries nothing and nothing is left over.
+    fn skip_dry_step(&mut self, previous_stage: &[f64], terms: &[FaceTerm], seconds: f64) -> Step {
         self.outer_reference.copy_from_slice(previous_stage);
         self.diagnostics = dw_iteration_record(0, 0, (0.0, -1), (0.0, -1), true, 100.0);
-        let discharge = terms
-            .iter()
-            .map(|&term| match term {
-                FaceTerm::Flux { discharge } => discharge,
-                _ => 0.0,
-            })
-            .collect();
+        let delivered = |&term: &FaceTerm| match term {
+            FaceTerm::Flux { discharge } if !self.conserve_drying => discharge,
+            _ => 0.0,
+        };
+        let discharge: Vec<f64> = terms.iter().map(delivered).collect();
+        let mesh = &self.area.mesh;
+        let undelivered = (0..mesh.physical_cell_count).map(|cell| {
+            let faces = mesh.cell_faces(cell).iter();
+            let out: f64 = faces
+                .map(|entry| f64::from(entry.orientation) * discharge[entry.face])
+                .sum();
+            (seconds * out).abs()
+        });
+        let maximum_volume_residual = undelivered.fold(0.0, f64::max);
         Step {
             stage: previous_stage.to_vec(),
             discharge,
             iterations: 0,
-            maximum_volume_residual: 0.0,
+            maximum_volume_residual,
         }
+    }
+
+    /// [`Self::finish_step`], with the balance of every cell closed when
+    /// [`Self::set_conserve_drying`] asks for it. `weight` gives the implicit volume weight of a
+    /// face in the last system.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_accepted(
+        &self,
+        previous_stage: &[f64],
+        controls: StepControls,
+        stage: Vec<f64>,
+        terms: &[FaceTerm],
+        sources: &[f64],
+        weight: &dyn Fn(usize) -> f64,
+        iterations: usize,
+        maximum_volume_residual: f64,
+    ) -> Result<Step, String> {
+        let StepControls { seconds, theta, .. } = controls;
+        let solved = self.conserve_drying.then(|| stage.clone());
+        let mut step = self.finish_step(
+            previous_stage,
+            theta,
+            stage,
+            terms,
+            iterations,
+            maximum_volume_residual,
+        );
+        if let Some(stage) = &solved {
+            let solved = crate::drying::Solved {
+                area: self.area,
+                beds: &self.beds,
+                previous_stage,
+                stage,
+                sources,
+                terms,
+                weight,
+                seconds,
+                theta,
+            };
+            crate::drying::close(&solved, &mut step)?;
+        }
+        Ok(step)
     }
 
     fn finish_step(
@@ -1862,7 +1954,7 @@ impl<'a> DiffusionWave<'a> {
                     *stage = stage.max(bed);
                 }
             };
-            match pool_for(workers, stage.len(), Cost::Light) {
+            match pool_for(workers, stage.len(), Cost::DiffusionStep) {
                 Some(pool) if stage.len() == beds.len() => {
                     let run = crate::par::run_length(pool, stage.len());
                     let parts = stage.chunks_mut(run).zip(beds.chunks(run));
@@ -1892,7 +1984,7 @@ impl<'a> DiffusionWave<'a> {
             }
             face_discharge(mesh, &stage, face, term)
         };
-        let discharge = match pool_for(self.workers.as_deref(), terms.len(), Cost::Light) {
+        let discharge = match pool_for(self.workers.as_deref(), terms.len(), Cost::DiffusionStep) {
             Some(pool) => parallel::discharges(pool, terms.len(), discharge_at),
             None => (0..terms.len()).map(discharge_at).collect(),
         };
@@ -1911,6 +2003,21 @@ impl Drop for DiffusionWave<'_> {
         if let Some(d) = self.newton_diag.as_ref() {
             d.print_summary();
         }
+    }
+}
+
+/// The implicit volume weight that the last system of a step gave `face`: from the second outer
+/// iteration on (`outer`) an imposed stage takes its corrected weight.
+fn last_weight(
+    weights: &[f64],
+    prepared: Option<PreparedFaces<'_>>,
+    outer: bool,
+    terms: &[FaceTerm],
+    face: usize,
+) -> f64 {
+    match (terms[face], prepared) {
+        (FaceTerm::Stage { .. }, Some(prepared)) if outer => prepared.outer_stage_weights[face],
+        _ => weights[face],
     }
 }
 
@@ -2262,6 +2369,12 @@ pub(crate) fn iteration_record(
     }
 }
 
+/// Native reports the initial condition as a step without a solve: no residual or correction
+/// cell, status 0, and the full domain active.
+pub(crate) fn starting_record() -> AreaIteration {
+    dw_iteration_record(0, 0, (0.0, -1), (0.0, -1), true, 100.0)
+}
+
 /// DW iteration record. Native stops the outer loop on an exactly zero correction
 /// and reports status 7 for it, whichever solve produced the accepted stage.
 pub(crate) fn dw_iteration_record(
@@ -2288,7 +2401,7 @@ pub(crate) fn dw_iteration_record(
 
 /// The record of a step that an empty local grid ended (HEC-RAS 6.6): status 7, no residual or
 /// correction cell, and no active cell.
-fn empty_grid_record(solves: usize, outer: usize) -> AreaIteration {
+pub(crate) fn empty_grid_record(solves: usize, outer: usize) -> AreaIteration {
     AreaIteration {
         status: 7,
         ..iteration_record(solves, outer, (0.0, -1), (0.0, -1), true, 0.0)
@@ -2353,7 +2466,14 @@ fn valid_conductance(value: f64) -> bool {
 /// Default sparse SPD backend.
 #[cfg(feature = "faer")]
 pub fn faer_solver() -> Box<dyn LinearSolver> {
-    Box::new(fast_unsteady_linalg::faer_spd::FaerSpdSolver::default())
+    Box::<fast_unsteady_linalg::faer_spd::FaerSpdSolver>::default()
+}
+
+/// faer for the full-mesh solves of the diffusion-wave engine: with four threads or more it
+/// factors a mesh from 16,000 cells in parallel (`FaerOptions::for_mesh`).
+#[cfg(feature = "faer")]
+pub fn faer_mesh_solver() -> Box<dyn LinearSolver> {
+    Box::new(fast_unsteady_linalg::faer_spd::FaerSpdSolver::for_mesh())
 }
 
 /// Settings of [`jacobi_solver`] in this process ([`fast_unsteady_linalg::jacobi`]).
@@ -2557,6 +2677,8 @@ mod dry_step_tests {
         assert_eq!(step.stage, stage);
         assert_eq!(step.iterations, 0);
         assert_eq!(step.discharge, [outflow, 0.0, 0.0]);
+        // The dry cell delivered none of the 0.25 cfs in 30 s.
+        assert_eq!(step.maximum_volume_residual, 7.5);
         let record = engine.diagnostics();
         assert_eq!(
             (record.inner, record.outer, record.status),

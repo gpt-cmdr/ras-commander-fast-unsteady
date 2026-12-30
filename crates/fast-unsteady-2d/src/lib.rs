@@ -13,6 +13,7 @@ pub mod cell_velocity;
 mod checkpoint;
 pub mod corrections;
 mod coupling;
+mod drying;
 pub mod dw;
 mod dw_active;
 mod dw_gradient;
@@ -31,6 +32,9 @@ pub mod mesh_connection;
 pub mod model;
 mod native_pow;
 pub mod par;
+pub mod phases;
+mod pieces;
+pub use pieces::{FOLLOW_RAS_EXACTLY_ENV, RedoneSteps};
 mod plan_gravity;
 pub mod precipitation;
 pub mod prof;
@@ -45,6 +49,7 @@ mod same_mesh_breach;
 mod same_mesh_culvert;
 pub mod same_mesh_layout;
 mod same_mesh_link;
+mod same_mesh_outlet;
 mod same_mesh_weir;
 mod start_row;
 pub mod step_stats;
@@ -61,8 +66,8 @@ pub mod xs_slices;
 pub use coupling::{
     POOL_GATE_SUBMERGED_ENV, POOL_GATE_SUBMERGED_FEATURE, pool_gate_submerged_from_env,
 };
-/// The default-off assumption switch for imposed-stage ghosts, for callers that report it
-/// before a solve.
+/// The default-on rule switch for imposed-stage ghosts, for callers that report it before a
+/// solve.
 pub use dw_partial::{IMPOSED_GHOSTS_DO_NOT_SEED_ENV, imposed_ghosts_do_not_seed_from_env};
 pub use rule_switches::RuleSwitches;
 
@@ -79,8 +84,11 @@ pub use model::{DIRECT_NATIVE_HANDOVER_ENV, DIRECT_XS_SPLIT_ENV, direct_native_h
 pub const SOLVER_SWITCHES: &[&str] = &[
     "FAST_UNSTEADY_DW_ASPIN",
     "FAST_UNSTEADY_DW_DIAG",
+    "FAST_UNSTEADY_GPU_AMG_SELECTIVE_REFRESH",
+    "FAST_UNSTEADY_GPU_SWE_FP32_IR",
     "FAST_UNSTEADY_GPU_HILBERT",
     "FAST_UNSTEADY_GPU_HOST_RAIN",
+    "FAST_UNSTEADY_GPU_SWE_LINE_WATCH",
     "FAST_UNSTEADY_GPU_VRAM_ENVELOPE_CHECK",
     "FAST_UNSTEADY_GPU_VRAM_RAIN",
 ];

@@ -22,7 +22,8 @@
 //! | `FAST_UNSTEADY_FAER_TOP_CHUNKED` | off | with top parallelism, apply all descendant updates of a top supernode of at least 64 columns in one parallel region split by target-column ranges, each range running serial GEMMs, instead of one threaded GEMM per descendant (one fork-join per supernode instead of per update). Same updates in the same order per entry; last bits may differ. |
 //! | `FAST_UNSTEADY_FAER_SMALL_UPDATE` | `0` | with subtree parallelism, apply serial descendant updates of at most this many multiply-adds (`rows x cols x k`; `1024` measured best on the 980k-row DW system) with a direct scatter loop instead of the GEMM kernel, whose fixed call cost dominates the hundreds of thousands of tiny updates of a 2D mesh. `0` keeps the GEMM kernel; last bits may differ. |
 //! | `FAST_UNSTEADY_FAER_WOODBURY` | off | Path-Woodbury Newton solves (`woodbury`): when a solve the caller marks as a later Newton iterate of the same step differs from the last factored matrix only in at most this many diagonal entries (`on` or `1` = 128), keep the factor and apply the exact low-rank update along the elimination-tree paths of those rows instead of refactoring. Exact up to rounding: the solution is refined in FP64 for at most `FAST_UNSTEADY_FAER_WOODBURY_REFINE` steps (default `2`) while its componentwise backward error exceeds `FAST_UNSTEADY_FAER_WOODBURY_REFINE_TOL` (`1e-15`). The solver refactors when the error stays above `FAST_UNSTEADY_FAER_WOODBURY_TOL` (`1e-14`; `0` = no check and no refinement) or the small solve magnifies rounding by more than `FAST_UNSTEADY_FAER_WOODBURY_AMP` (`1e8`). |
-//! | `FAST_UNSTEADY_FAER_PATH_REFACTOR` | on | when a solve the caller marks as a later Newton iterate of the same step changes some entries of the last factored matrix, refactor only the supernodes that hold a changed entry and their elimination-tree ancestors, and keep the other blocks of the factor. Bitwise the full factorization, at any number of changed entries. Supernodal factors from 20,000 rows. `0` refactors the whole matrix. |
+//! | `FAST_UNSTEADY_FAER_PATH_REFACTOR` | on | when a solve the caller marks as a later Newton iterate of the same step changes some entries of the last factored matrix, refactor only the supernodes that hold a changed entry and their elimination-tree ancestors, and keep the other blocks of the factor. Bitwise the full factorization, at any number of changed entries. Supernodal factors from 16,000 rows. `0` refactors the whole matrix. |
+//! | `FAST_UNSTEADY_FAER_MESH_PARALLEL` | on | factor the mesh matrices of the diffusion-wave engine with the supernodal factorization over a nested dissection ordering, where faer's flop ratio picks its one-thread simplicial one: from 16,000 rows with at least 4 threads, and from 40,000 with at least 2. Below 60,000 rows at most 4 threads factor. Another factorization, so a validated-level change; the result is the same on 4 threads and on more. Setting `FAST_UNSTEADY_FAER_SUPERNODAL`, `_ORDERING` or `_PAR_MIN_ROWS` to something else also leaves the choice to those. |
 //!
 //! A numeric factorization never re-analyses: the symbolic analysis and numeric plan belong to
 //! the sparsity pattern, so new values (a new time step `dt`, new conductances) reuse them.
@@ -33,6 +34,7 @@ mod pcg;
 mod shadow;
 mod woodbury;
 
+use crate::faer_0fma;
 use crate::faer_subtree::{self, FactorConfig, SubtreePlan};
 use crate::fp_mode;
 use crate::nd_order;
@@ -43,8 +45,8 @@ use crate::{CsrMatrix, CsrPattern, LinearSolver, SolverError};
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::perm::PermRef;
 use faer::sparse::linalg::cholesky::{
-    CholeskySymbolicParams, LltNumericPlan, LltRef, SymbolicCholesky, SymbolicCholeskyRaw,
-    SymmetricOrdering, factorize_symbolic_cholesky, simplicial, supernodal,
+    CholeskySymbolicParams, SymbolicCholesky, SymbolicCholeskyRaw, SymmetricOrdering,
+    factorize_symbolic_cholesky, simplicial, supernodal,
 };
 use faer::sparse::linalg::{SupernodalThreshold, SymbolicSupernodalParams};
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
@@ -72,6 +74,16 @@ pub enum Ordering {
 pub const DEFAULT_ND_MIN_ROWS: usize = 20_000;
 /// Default minimum matrix dimension for multi-threaded numeric factorization.
 pub const DEFAULT_PAR_MIN_ROWS: usize = 40_000;
+/// Smallest matrix of a diffusion-wave mesh that [`FaerOptions::for_mesh`] factors in parallel.
+/// On BaldEagle p06 (18,066 rows) that saved a sixth of the run time on four threads, and one
+/// thread took a third longer than with the simplicial factorization.
+pub const MESH_PAR_MIN_ROWS: usize = 16_000;
+/// Threads [`FaerOptions::for_mesh`] gives a factorization below [`MESH_PAR_ALL_ROWS`] rows, and
+/// the fewest it needs below [`DEFAULT_PAR_MIN_ROWS`]. Eight were slower than four on BaldEagle
+/// p06 and on Kalamazoo (48,124 rows).
+pub const MESH_PAR_THREADS: usize = 4;
+/// Smallest diffusion-wave mesh matrix factored on every thread asked for.
+pub const MESH_PAR_ALL_ROWS: usize = 60_000;
 
 /// How faer chooses between the simplicial and supernodal factorizations.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -378,10 +390,13 @@ pub struct FaerOptions {
     /// supernodes on the elimination-tree paths of the changed entries (bitwise the full
     /// factorization). On by default; `FAST_UNSTEADY_FAER_PATH_REFACTOR=0` turns it off.
     pub path_refactor: bool,
+    /// Factor the larger diffusion-wave mesh matrices in parallel ([`Self::for_mesh`]). On by
+    /// default; `FAST_UNSTEADY_FAER_MESH_PARALLEL=0` turns it off.
+    pub mesh_parallel: bool,
 }
 
 /// Minimum matrix dimension of [`FaerOptions::path_refactor`].
-const PATH_REFACTOR_MIN_ROWS: usize = 20_000;
+const PATH_REFACTOR_MIN_ROWS: usize = MESH_PAR_MIN_ROWS;
 
 impl Default for FaerOptions {
     fn default() -> Self {
@@ -416,6 +431,7 @@ impl Default for FaerOptions {
             reuse: ReuseOptions::default(),
             woodbury: WoodburyOptions::default(),
             path_refactor: true,
+            mesh_parallel: true,
         }
     }
 }
@@ -556,6 +572,47 @@ impl FaerOptions {
             reuse: ReuseOptions::from_env(),
             woodbury: WoodburyOptions::from_env(),
             path_refactor: settings::switch("FAST_UNSTEADY_FAER_PATH_REFACTOR", d.path_refactor),
+            mesh_parallel: settings::switch("FAST_UNSTEADY_FAER_MESH_PARALLEL", d.mesh_parallel),
+        }
+    }
+
+    /// These options for a mesh matrix of `rows` rows of the diffusion-wave engine. faer's flop
+    /// ratio picks its simplicial factorization, which runs on one thread, for such a mesh of tens
+    /// of thousands of cells. A run on enough threads takes the supernodal one from
+    /// [`MESH_PAR_MIN_ROWS`] rows instead, over a nested dissection ordering. That changes last
+    /// bits against a run on fewer threads; from [`MESH_PAR_THREADS`] threads on, the count does
+    /// not matter. An ordering, a supernodal choice or a row limit from the environment stays in
+    /// force, and `mesh_parallel` off leaves the options alone.
+    pub fn for_mesh(self, rows: usize) -> Self {
+        let chosen = self.supernodal != Supernodal::Auto
+            || self.ordering != Ordering::Auto
+            || self.par_min_rows != DEFAULT_PAR_MIN_ROWS;
+        let enough = if rows < DEFAULT_PAR_MIN_ROWS {
+            MESH_PAR_THREADS
+        } else {
+            2
+        };
+        if !self.mesh_parallel
+            || chosen
+            || !self.direct
+            || !cfg!(feature = "faer-parallel")
+            || self.threads < enough
+            || rows < MESH_PAR_MIN_ROWS
+        {
+            return self;
+        }
+        Self {
+            supernodal: Supernodal::Supernodal,
+            ordering: Ordering::NestedDissection {
+                min_rows: MESH_PAR_MIN_ROWS,
+            },
+            threads: if rows < MESH_PAR_ALL_ROWS {
+                self.threads.min(MESH_PAR_THREADS)
+            } else {
+                self.threads
+            },
+            par_min_rows: MESH_PAR_MIN_ROWS,
+            ..self
         }
     }
 
@@ -585,15 +642,6 @@ impl FaerOptions {
             Supernodal::FromRows(_) => SupernodalThreshold::FORCE_SIMPLICIAL,
         }
     }
-}
-
-fn make_par(threads: usize) -> Par {
-    #[cfg(feature = "faer-parallel")]
-    if threads > 1 {
-        return Par::rayon(threads);
-    }
-    let _ = threads;
-    Par::Seq
 }
 
 static OPTIONS: OnceLock<FaerOptions> = OnceLock::new();
@@ -682,6 +730,8 @@ pub struct FaerSpdSolver {
     /// Options of this solver instead of the process's (benchmarks and tests). Such a solver
     /// does not use the pattern cache, whose entries are built with the process options.
     own_options: Option<FaerOptions>,
+    /// Whether the process's options go through [`FaerOptions::for_mesh`].
+    mesh: bool,
     /// The caller's [`LinearSolver::hint_next_solve`] for the next solve: the matrix is the
     /// last one with new diagonal entries only (a later Newton iterate of the same step).
     diag_only_hint: bool,
@@ -715,27 +765,106 @@ pub struct FactorShape {
     pub subtree: Option<(usize, usize, f64)>,
 }
 
+/// Pre-permuted upper-triangular CSC gather plan for simplicial Cholesky (`0-FMA`).
+struct SimplicialUpperPlan<I> {
+    n: usize,
+    col_ptr: Vec<I>,
+    row_idx: Vec<I>,
+    gather: Vec<usize>,
+}
+
+impl<I: faer::traits::Index> SimplicialUpperPlan<I> {
+    #[allow(clippy::needless_range_loop)]
+    fn build(pattern: &CsrPattern, perm_inv: Option<&[I]>) -> Self {
+        let n = pattern.n;
+        let nnz = pattern.col_idx.len();
+        let mut counts = vec![0usize; n + 1];
+        for i in 0..n {
+            for &j in &pattern.col_idx[pattern.row_ptr[i]..pattern.row_ptr[i + 1]] {
+                let (pi, pj) = match perm_inv {
+                    Some(inv) => (inv[i].zx(), inv[j].zx()),
+                    None => (i, j),
+                };
+                let col = pi.max(pj);
+                counts[col + 1] += 1;
+            }
+        }
+        for c in 0..n {
+            counts[c + 1] += counts[c];
+        }
+        let col_ptr: Vec<I> = counts.iter().map(|&v| I::truncate(v)).collect();
+        let mut row_idx = vec![I::truncate(0); nnz];
+        let mut gather = vec![0usize; nnz];
+        for i in 0..n {
+            for k in pattern.row_ptr[i]..pattern.row_ptr[i + 1] {
+                let j = pattern.col_idx[k];
+                let (pi, pj) = match perm_inv {
+                    Some(inv) => (inv[i].zx(), inv[j].zx()),
+                    None => (i, j),
+                };
+                let (row, col) = (pi.min(pj), pi.max(pj));
+                let pos = counts[col];
+                row_idx[pos] = I::truncate(row);
+                gather[pos] = k;
+                counts[col] += 1;
+            }
+        }
+        Self {
+            n,
+            col_ptr,
+            row_idx,
+            gather,
+        }
+    }
+
+    fn factor(
+        &self,
+        sym: &simplicial::SymbolicSimplicialCholesky<I>,
+        values: &[f64],
+        l_values: &mut [f64],
+        stack: &mut MemStack,
+    ) -> Result<(), SolverError> {
+        let permuted_vals: Vec<f64> = self.gather.iter().map(|&k| values[k]).collect();
+        let sym_upper = SymbolicSparseColMatRef::new_unsorted_checked(
+            self.n,
+            self.n,
+            &self.col_ptr,
+            None,
+            &self.row_idx,
+        );
+        let mat = SparseColMatRef::new(sym_upper, &permuted_vals);
+        simplicial::factorize_simplicial_numeric_llt(l_values, mat, Default::default(), sym, stack)
+            .map(|_| ())
+            .map_err(|e| non_positive_pivot(false, e))
+    }
+}
+
 enum Symbolic {
-    /// The faer 0.24 call path: usize indices, permuted on every factorization.
-    Wide(SymbolicCholesky<usize>),
-    /// u32 indices and the pre-permuted plan of the analysed pattern.
+    /// usize-indexed symbolic structure (`FAST_UNSTEADY_FAER_DIRECT=0`).
+    Wide {
+        symbolic: SymbolicCholesky<usize>,
+        simplicial_plan: Option<SimplicialUpperPlan<usize>>,
+    },
+    /// u32-indexed symbolic structure (default).
     Direct {
         symbolic: SymbolicCholesky<u32>,
-        plan: LltNumericPlan<u32>,
+        simplicial_plan: Option<SimplicialUpperPlan<u32>>,
     },
 }
 
 impl Symbolic {
     fn len_val(&self) -> usize {
         match self {
-            Self::Wide(s) => s.len_val(),
+            Self::Wide { symbolic, .. } => symbolic.len_val(),
             Self::Direct { symbolic, .. } => symbolic.len_val(),
         }
     }
 
     fn supernodal(&self) -> bool {
         match self {
-            Self::Wide(s) => matches!(s.raw(), SymbolicCholeskyRaw::Supernodal(_)),
+            Self::Wide { symbolic, .. } => {
+                matches!(symbolic.raw(), SymbolicCholeskyRaw::Supernodal(_))
+            }
             Self::Direct { symbolic, .. } => {
                 matches!(symbolic.raw(), SymbolicCholeskyRaw::Supernodal(_))
             }
@@ -914,7 +1043,7 @@ impl Analysis {
             + self.solve_tmp.capacity()
             + 4 * self.pattern.n;
         let plan = match &self.symbolic {
-            Symbolic::Wide(_) => 0,
+            Symbolic::Wide { .. } => 0,
             Symbolic::Direct { .. } => 4 * (self.pattern.n + 3 * self.pattern.col_idx.len()),
         };
         8 * words
@@ -934,6 +1063,9 @@ impl Analysis {
 thread_local! {
     /// Pattern cache (`spd_reuse`): analyses parked by pattern.
     static PARKED: RefCell<Lru<Analysis>> = RefCell::new(Lru::default());
+    /// Analyses of local-grid blocks ([`FaerSpdSolver::for_block`]), apart from the mesh patterns
+    /// so that neither store evicts the other's entries.
+    static PARKED_BLOCKS: RefCell<Lru<Analysis>> = RefCell::new(Lru::default());
     static LAST_KIND: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
@@ -1188,10 +1320,75 @@ impl FaerSpdSolver {
             analysis: None,
             one_shot_comp: None,
             own_options: Some(options),
+            mesh: false,
             diag_only_hint: false,
             counters: spd_reuse::HandleCounters::default(),
             #[cfg(feature = "solver-stats")]
             shadow: None,
+        }
+    }
+
+    /// A solver for the mesh matrices of the diffusion-wave engine ([`FaerOptions::for_mesh`]).
+    pub fn for_mesh() -> Self {
+        let mut solver = Self::default();
+        solver.mesh = true;
+        solver
+    }
+
+    /// The options this solver analyses a matrix of `rows` rows with.
+    fn options_for(&self, rows: usize) -> FaerOptions {
+        let options = self.own_options.unwrap_or_else(|| *self::options());
+        if self.mesh {
+            options.for_mesh(rows)
+        } else {
+            options
+        }
+    }
+
+    /// A solver with its own options for one block of a local grid, holding the analysis this
+    /// thread parked for the block's pattern under the same options, if there is one.
+    /// A local grid that comes back step after step then keeps its orderings and symbolic
+    /// factors; the numeric factorization, and so the solution, is the same either way.
+    fn for_block(
+        pattern: &CsrPattern,
+        options: FaerOptions,
+        counters: &spd_reuse::HandleCounters,
+    ) -> Self {
+        let mut solver = Self::with_options(options);
+        solver.counters = counters.clone();
+        if spd_reuse::options().pattern_cache {
+            let key = spd_reuse::csr_key(pattern);
+            let found = PARKED_BLOCKS.with(|p| {
+                p.borrow_mut()
+                    .take(key, |a| a.base_options == options && &a.pattern == pattern)
+            });
+            counters.note_hit(found.is_some());
+            if let Some(mut found) = found {
+                spd_reuse::count("faer.block_cache_hit");
+                found.count_in(counters);
+                solver.analysis = Some(found);
+            }
+        }
+        solver
+    }
+
+    /// Park the analysis of a solver from [`Self::for_block`] for the next block of its pattern.
+    fn park_block(&mut self) {
+        let options = spd_reuse::options();
+        if !options.pattern_cache {
+            return;
+        }
+        if let Some(analysis) = self.analysis.take() {
+            let key = spd_reuse::csr_key(&analysis.pattern);
+            let bytes = analysis.bytes();
+            let options = spd_reuse::Options {
+                budget_bytes: options.budget_bytes / 4,
+                ..*options
+            };
+            PARKED_BLOCKS.with(|p| {
+                p.borrow_mut()
+                    .put(key, analysis, bytes, &options, &self.counters)
+            });
         }
     }
 
@@ -1213,11 +1410,11 @@ impl FaerSpdSolver {
     pub fn factor_shape(&self) -> Option<FactorShape> {
         let a = self.analysis.as_ref()?;
         let raw = match &a.symbolic {
-            Symbolic::Wide(s) => {
+            Symbolic::Wide { symbolic, .. } => {
                 return Some(FactorShape {
                     rows: a.pattern.n,
                     supernodal: a.symbolic.supernodal(),
-                    len_val: s.len_val(),
+                    len_val: symbolic.len_val(),
                     supernodes: 0,
                     flops: 0.0,
                     subtree: None,
@@ -1321,7 +1518,6 @@ impl FaerSpdSolver {
             };
         }
         let factor_threads = faer_options.factor_threads(pattern.n);
-        let fac_par = make_par(factor_threads);
         let symbolic_error = |e| SolverError::Backend(format!("faer symbolic LLT: {e:?}"));
         if faer_options.direct {
             let (col_ptr, row_idx) = (narrow(&pattern.row_ptr)?, narrow(&pattern.col_idx)?);
@@ -1337,11 +1533,24 @@ impl FaerSpdSolver {
             };
             let symbolic = factorize_symbolic_cholesky(lower, Side::Lower, ordering, params)
                 .map_err(symbolic_error)?;
-            let plan = symbolic.llt_numeric_plan(lower, Side::Lower);
-            let layout = symbolic
-                .factorize_numeric_llt_with_plan_scratch::<f64>(fac_par, Default::default())
-                .or(symbolic.solve_in_place_scratch::<f64>(1, Par::Seq));
-            Ok((Symbolic::Direct { symbolic, plan }, layout, factor_threads))
+            let (simplicial_plan, layout) = match symbolic.raw() {
+                SymbolicCholeskyRaw::Simplicial(_) => (
+                    Some(SimplicialUpperPlan::build(
+                        pattern,
+                        symbolic.perm().map(|p| p.arrays().1),
+                    )),
+                    simplicial::factorize_simplicial_numeric_llt_scratch::<u32, f64>(pattern.n),
+                ),
+                SymbolicCholeskyRaw::Supernodal(_) => (None, StackReq::EMPTY),
+            };
+            Ok((
+                Symbolic::Direct {
+                    symbolic,
+                    simplicial_plan,
+                },
+                layout,
+                factor_threads,
+            ))
         } else {
             let symbolic = factorize_symbolic_cholesky(
                 as_lower_csc(pattern),
@@ -1350,10 +1559,24 @@ impl FaerSpdSolver {
                 params,
             )
             .map_err(symbolic_error)?;
-            let layout = symbolic
-                .factorize_numeric_llt_scratch::<f64>(fac_par, Default::default())
-                .or(symbolic.solve_in_place_scratch::<f64>(1, Par::Seq));
-            Ok((Symbolic::Wide(symbolic), layout, factor_threads))
+            let (simplicial_plan, layout) = match symbolic.raw() {
+                SymbolicCholeskyRaw::Simplicial(_) => (
+                    Some(SimplicialUpperPlan::build(
+                        pattern,
+                        symbolic.perm().map(|p| p.arrays().1),
+                    )),
+                    simplicial::factorize_simplicial_numeric_llt_scratch::<usize, f64>(pattern.n),
+                ),
+                SymbolicCholeskyRaw::Supernodal(_) => (None, StackReq::EMPTY),
+            };
+            Ok((
+                Symbolic::Wide {
+                    symbolic,
+                    simplicial_plan,
+                },
+                layout,
+                factor_threads,
+            ))
         }
     }
 
@@ -1436,11 +1659,9 @@ impl FaerSpdSolver {
                 return Ok(());
             }
         }
+        self.counters.note_work(0, 1, 0);
         let _timer = spd_reuse::timer("faer.numeric");
         let _flush = fp_mode::Scope::new(a.flush, a.factor_threads > 1);
-        let supernodal = a.symbolic.supernodal();
-        let numeric_error = |e| non_positive_pivot(supernodal, e);
-        let par = make_par(a.factor_threads);
         if let (Some(plan), Symbolic::Direct { symbolic, .. }) =
             (a.subtree.as_ref().or(a.serial_plan.as_ref()), &a.symbolic)
             && let SymbolicCholeskyRaw::Supernodal(sym) = symbolic.raw()
@@ -1507,55 +1728,54 @@ impl FaerSpdSolver {
             return Ok(());
         }
         match &a.symbolic {
-            Symbolic::Wide(symbolic) => {
-                let mat = SparseColMatRef::new(as_lower_csc(&a.pattern), values);
-                let mut run = || {
-                    symbolic
-                        .factorize_numeric_llt(
-                            &mut a.values,
-                            mat,
-                            Side::Lower,
-                            Default::default(),
-                            par,
-                            MemStack::new(&mut a.scratch),
-                            Default::default(),
-                        )
-                        .map(|_| ())
-                };
-                #[cfg(feature = "faer-parallel")]
-                let res = if a.factor_threads > 1 && supernodal {
-                    spindle::with_lock(a.factor_threads, run)
-                } else {
-                    run()
-                };
-                #[cfg(not(feature = "faer-parallel"))]
-                let res = run();
-                res.map_err(numeric_error)?;
-            }
-            Symbolic::Direct { symbolic, plan } => {
-                let mut run = || {
-                    symbolic
-                        .factorize_numeric_llt_with_plan(
-                            &mut a.values,
-                            values,
-                            plan,
-                            Default::default(),
-                            par,
-                            MemStack::new(&mut a.scratch),
-                            Default::default(),
-                        )
-                        .map(|_| ())
-                };
-                #[cfg(feature = "faer-parallel")]
-                let res = if a.factor_threads > 1 && supernodal {
-                    spindle::with_lock(a.factor_threads, run)
-                } else {
-                    run()
-                };
-                #[cfg(not(feature = "faer-parallel"))]
-                let res = run();
-                res.map_err(numeric_error)?;
-            }
+            Symbolic::Wide {
+                symbolic,
+                simplicial_plan,
+            } => match symbolic.raw() {
+                SymbolicCholeskyRaw::Simplicial(sym) => {
+                    simplicial_plan.as_ref().expect("simplicial plan").factor(
+                        sym,
+                        values,
+                        &mut a.values,
+                        MemStack::new(&mut a.scratch),
+                    )?;
+                }
+                SymbolicCholeskyRaw::Supernodal(sym) => {
+                    faer_0fma::factor_supernodal_serial_0fma(
+                        sym,
+                        symbolic.perm().map(|p| p.arrays().1),
+                        &a.pattern.row_ptr,
+                        &a.pattern.col_idx,
+                        values,
+                        &mut a.values,
+                    )
+                    .map_err(|row| SolverError::ZeroPivot { row })?;
+                }
+            },
+            Symbolic::Direct {
+                symbolic,
+                simplicial_plan,
+            } => match symbolic.raw() {
+                SymbolicCholeskyRaw::Simplicial(sym) => {
+                    simplicial_plan.as_ref().expect("simplicial plan").factor(
+                        sym,
+                        values,
+                        &mut a.values,
+                        MemStack::new(&mut a.scratch),
+                    )?;
+                }
+                SymbolicCholeskyRaw::Supernodal(sym) => {
+                    faer_0fma::factor_supernodal_serial_0fma(
+                        sym,
+                        symbolic.perm().map(|p| p.arrays().1),
+                        &a.pattern.row_ptr,
+                        &a.pattern.col_idx,
+                        values,
+                        &mut a.values,
+                    )
+                    .map_err(|row| SolverError::ZeroPivot { row })?;
+                }
+            },
         }
         remember(&mut a.input, values, track);
         a.factored = true;
@@ -2034,13 +2254,8 @@ fn diagonal_changes(
     scan(0..n, out).unwrap_or(DiagScan::Changes)
 }
 
-/// Run `run` with faer's threaded kernels on `threads` threads (`Par::Seq` for one).
-fn with_par<R: Send>(threads: usize, run: impl Send + FnOnce(Par) -> R) -> R {
-    #[cfg(feature = "faer-parallel")]
-    if threads > 1 {
-        return spindle::with_lock(threads, move || run(Par::rayon(threads)));
-    }
-    let _ = threads;
+/// Run `run` with faer's sequential parameter (`Par::Seq`, 0-FMA build without `faer/rayon`).
+fn with_par<R: Send>(_threads: usize, run: impl Send + FnOnce(Par) -> R) -> R {
     run(Par::Seq)
 }
 
@@ -3503,19 +3718,41 @@ fn solve_factor_raw(
     par_top_threads: usize,
 ) {
     let n = rhs.len();
+    let _ = fast_1rhs_solve;
     let stack = MemStack::new(scratch);
     match symbolic {
-        Symbolic::Wide(symbolic) => {
-            x.copy_from_slice(rhs);
-            let x = MatMut::from_column_major_slice_mut(x, n, 1);
-            LltRef::new(symbolic, factor_values).solve_in_place_with_conj(
-                Conj::No,
-                x,
-                Par::Seq,
-                stack,
-            );
+        Symbolic::Wide { symbolic, .. } => {
+            if solve_x_perm.len() < n {
+                solve_x_perm.resize(n, 0.0);
+            }
+            let x_buf: &mut [f64] = if let Some(perm) = symbolic.perm() {
+                let xp = &mut solve_x_perm[..n];
+                for (dst, &f) in xp.iter_mut().zip(perm.arrays().0) {
+                    *dst = rhs[f];
+                }
+                xp
+            } else {
+                x.copy_from_slice(rhs);
+                x
+            };
+            match symbolic.raw() {
+                SymbolicCholeskyRaw::Simplicial(sym) => {
+                    let this = simplicial::SimplicialLltRef::new(sym, factor_values);
+                    let mat = MatMut::from_column_major_slice_mut(x_buf, n, 1);
+                    this.solve_in_place_with_conj(Conj::No, mat, Par::Seq, stack);
+                }
+                SymbolicCholeskyRaw::Supernodal(sym) => {
+                    faer_0fma::solve_supernodal_1rhs_generic(sym, factor_values, x_buf, solve_tmp);
+                }
+            }
+            if let Some(perm) = symbolic.perm() {
+                let xp = &solve_x_perm[..n];
+                for (dst, &inv_i) in x.iter_mut().zip(perm.arrays().1) {
+                    *dst = xp[inv_i];
+                }
+            }
         }
-        Symbolic::Direct { symbolic, .. } if fast_1rhs_solve => {
+        Symbolic::Direct { symbolic, .. } => {
             solve_1rhs_direct(
                 symbolic,
                 factor_values,
@@ -3526,16 +3763,6 @@ fn solve_factor_raw(
                 stack,
                 subtree,
                 par_top_threads,
-            );
-        }
-        Symbolic::Direct { symbolic, .. } => {
-            x.copy_from_slice(rhs);
-            let x = MatMut::from_column_major_slice_mut(x, n, 1);
-            LltRef::new(symbolic, factor_values).solve_in_place_with_conj(
-                Conj::No,
-                x,
-                Par::Seq,
-                stack,
             );
         }
     }
@@ -3567,6 +3794,7 @@ impl LinearSolver for FaerSpdSolver {
             return Ok(());
         }
         pattern.validate_spd_upper()?;
+        let faer_options = self.options_for(pattern.n);
         let options = spd_reuse::options();
         let cached = options.pattern_cache && self.own_options.is_none();
         if spd_reuse::STATS || cached {
@@ -3574,9 +3802,8 @@ impl LinearSolver for FaerSpdSolver {
             spd_reuse::pattern("faer", key);
             if cached {
                 self.park();
-                if let Some(mut found) =
-                    PARKED.with(|p| p.borrow_mut().take(key, |a| &a.pattern == pattern))
-                {
+                let same = |a: &Analysis| a.base_options == faer_options && &a.pattern == pattern;
+                if let Some(mut found) = PARKED.with(|p| p.borrow_mut().take(key, same)) {
                     spd_reuse::count("faer.cache_hit");
                     self.counters.note_hit(true);
                     // The solve that parked it may be another one.
@@ -3588,26 +3815,24 @@ impl LinearSolver for FaerSpdSolver {
                 self.counters.note_hit(false);
             }
         }
+        self.counters.note_work(1, 0, 0);
         let _timer = spd_reuse::timer("faer.symbolic");
-        let faer_options = self.own_options.unwrap_or_else(|| *self::options());
         let (symbolic, layout, factor_threads) = Self::symbolic(pattern, &faer_options)?;
         let supernodal = symbolic.supernodal();
-        let path_refactor = faer_options.path_refactor && pattern.n >= PATH_REFACTOR_MIN_ROWS;
+        // Build the supernodal plan for 1-thread direct supernodal solves too so `serial_plan`
+        // uses our 0-FMA SSE2/AVX2/AVX-512F blocked kernels (`faer_0fma`) instead of `faer`'s
+        // `no_std` scalar `gemm` fallback, keeping `threads = 1` and `threads > 1` bitwise equal.
         let plan = match &symbolic {
-            Symbolic::Direct { symbolic, .. }
-                if faer_options.subtree && (factor_threads > 1 || path_refactor) =>
-            {
-                match symbolic.raw() {
-                    SymbolicCholeskyRaw::Supernodal(sym) => SubtreePlan::new(
-                        sym,
-                        symbolic.perm().map(|p| p.arrays().1),
-                        &pattern.row_ptr,
-                        &pattern.col_idx,
-                        factor_threads,
-                    ),
-                    SymbolicCholeskyRaw::Simplicial(_) => None,
-                }
-            }
+            Symbolic::Direct { symbolic, .. } if faer_options.subtree => match symbolic.raw() {
+                SymbolicCholeskyRaw::Supernodal(sym) => SubtreePlan::new(
+                    sym,
+                    symbolic.perm().map(|p| p.arrays().1),
+                    &pattern.row_ptr,
+                    &pattern.col_idx,
+                    factor_threads,
+                ),
+                SymbolicCholeskyRaw::Simplicial(_) => None,
+            },
             _ => None,
         };
         // One thread keeps the serial solve loops, so its solutions do not change.
@@ -3725,10 +3950,10 @@ impl LinearSolver for FaerSpdSolver {
     ) -> Result<(), SolverError> {
         self.one_shot_comp = None;
         let same_step = std::mem::take(&mut self.diag_only_hint);
-        if same_step && self.try_woodbury_solve(&matrix.values, rhs, x)? {
-            return Ok(());
-        }
-        if self.try_reused_solve(&matrix.values, rhs, x)? {
+        if (same_step && self.try_woodbury_solve(&matrix.values, rhs, x)?)
+            || self.try_reused_solve(&matrix.values, rhs, x)?
+        {
+            self.counters.note_work(0, 0, 1);
             return Ok(());
         }
         self.factor_values_hinted(&matrix.values, same_step)?;
@@ -3812,6 +4037,7 @@ impl LinearSolver for FaerSpdSolver {
     }
 
     fn solve(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<(), SolverError> {
+        self.counters.note_work(0, 0, 1);
         if let Some(one_shot) = self.one_shot_comp.as_mut() {
             let _timer = spd_reuse::timer("faer.solve");
             match one_shot {
@@ -3997,6 +4223,54 @@ impl LinearSolver for FaerSpdSolver {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "faer-parallel")]
+    #[test]
+    fn a_mesh_takes_the_parallel_factorization_from_its_size_and_threads() {
+        let of = |threads, rows| {
+            let options = FaerOptions {
+                threads,
+                ..FaerOptions::default()
+            };
+            (options, options.for_mesh(rows))
+        };
+        for (threads, rows) in [
+            (8, MESH_PAR_MIN_ROWS - 1),
+            (MESH_PAR_THREADS - 1, MESH_PAR_MIN_ROWS),
+            (1, 1_000_000),
+        ] {
+            let (own, mesh) = of(threads, rows);
+            assert_eq!(own, mesh, "{threads} threads, {rows} rows");
+        }
+        for (threads, rows, used) in [
+            (MESH_PAR_THREADS, MESH_PAR_MIN_ROWS, MESH_PAR_THREADS),
+            (8, MESH_PAR_MIN_ROWS, MESH_PAR_THREADS),
+            (2, DEFAULT_PAR_MIN_ROWS, 2),
+            (8, MESH_PAR_ALL_ROWS, 8),
+        ] {
+            let (_, mesh) = of(threads, rows);
+            assert_eq!(mesh.supernodal, Supernodal::Supernodal);
+            assert!(mesh.use_nd(rows));
+            assert_eq!(
+                mesh.factor_threads(rows),
+                used,
+                "{threads} threads, {rows} rows"
+            );
+        }
+        // A choice from the environment stays.
+        let amd = FaerOptions {
+            threads: 8,
+            ordering: Ordering::Amd,
+            ..FaerOptions::default()
+        };
+        assert_eq!(amd.for_mesh(50_000), amd);
+        let off = FaerOptions {
+            threads: 8,
+            mesh_parallel: false,
+            ..FaerOptions::default()
+        };
+        assert_eq!(off.for_mesh(50_000), off);
+    }
+
     /// A perturbed 5-point SPD grid matrix (upper CSR), numbered in a scrambled order.
     pub(crate) fn grid(side: usize, seed: u64) -> CsrMatrix {
         let n = side * side;
@@ -4104,6 +4378,7 @@ mod tests {
             }),
             one_shot_comp: None,
             own_options: None,
+            mesh: false,
             diag_only_hint: false,
             counters: Default::default(),
             #[cfg(feature = "solver-stats")]
@@ -4141,10 +4416,23 @@ mod tests {
             let symbolic =
                 factorize_symbolic_cholesky(lower, Side::Lower, Default::default(), params)
                     .unwrap();
-            let plan = symbolic.llt_numeric_plan(lower, Side::Lower);
-            let layout = symbolic
-                .factorize_numeric_llt_with_plan_scratch::<f64>(Par::Seq, Default::default());
-            (Symbolic::Direct { symbolic, plan }, layout)
+            let (simplicial_plan, layout) = match symbolic.raw() {
+                SymbolicCholeskyRaw::Simplicial(_) => (
+                    Some(SimplicialUpperPlan::build(
+                        &matrix.pattern,
+                        symbolic.perm().map(|p| p.arrays().1),
+                    )),
+                    simplicial::factorize_simplicial_numeric_llt_scratch::<u32, f64>(n),
+                ),
+                SymbolicCholeskyRaw::Supernodal(_) => (None, StackReq::EMPTY),
+            };
+            (
+                Symbolic::Direct {
+                    symbolic,
+                    simplicial_plan,
+                },
+                layout,
+            )
         } else {
             let wide = factorize_symbolic_cholesky(
                 as_lower_csc(&matrix.pattern),
@@ -4153,8 +4441,23 @@ mod tests {
                 params,
             )
             .unwrap();
-            let layout = wide.factorize_numeric_llt_scratch::<f64>(Par::Seq, Default::default());
-            (Symbolic::Wide(wide), layout)
+            let (simplicial_plan, layout) = match wide.raw() {
+                SymbolicCholeskyRaw::Simplicial(_) => (
+                    Some(SimplicialUpperPlan::build(
+                        &matrix.pattern,
+                        wide.perm().map(|p| p.arrays().1),
+                    )),
+                    simplicial::factorize_simplicial_numeric_llt_scratch::<usize, f64>(n),
+                ),
+                SymbolicCholeskyRaw::Supernodal(_) => (None, StackReq::EMPTY),
+            };
+            (
+                Symbolic::Wide {
+                    symbolic: wide,
+                    simplicial_plan,
+                },
+                layout,
+            )
         };
         let supernodal = symbolic.supernodal();
         let mut solver = FaerSpdSolver {
@@ -4200,6 +4503,7 @@ mod tests {
             }),
             one_shot_comp: None,
             own_options: None,
+            mesh: false,
             diag_only_hint: false,
             counters: Default::default(),
             #[cfg(feature = "solver-stats")]
@@ -4605,8 +4909,9 @@ mod tests {
         }
     }
 
-    /// The subtree-parallel factor and solve are bitwise the serial ones, with AMD and nested
-    /// dissection, and report the serial loop's non-positive pivot.
+    /// The subtree-parallel factor and solve are bitwise the serial 0-FMA ones, with AMD and
+    /// nested dissection, agree with faer's scalar fallback to rounding, and report the serial
+    /// loop's non-positive pivot.
     #[test]
     fn subtree_factor_and_solve_are_bitwise() {
         let _guard = FAST_PATH.lock().unwrap();
@@ -4624,18 +4929,48 @@ mod tests {
                 s.analyze(&matrix.pattern).unwrap();
                 s
             };
-            let mut serial = solver(1, false);
+            let mut serial = solver(1, true);
             let (l, x) = run(&mut serial, &matrix);
+            // Cross-check the 0-FMA serial supernodal plan against faer's unblocked reference path
+            // on every defined entry (lower triangle + below-diagonal of each supernode; faer's
+            // fallback leaves the strict upper triangle of `top` unspecified) and on the solution.
+            let mut faer_ref = solver(1, false);
+            let (l_ref, x_ref) = run(&mut faer_ref, &matrix);
+            let mut l_scale = 1.0_f64;
+            let mut l_err = 0.0_f64;
+            if let Symbolic::Direct { symbolic, .. } = &serial.analysis.as_ref().unwrap().symbolic
+                && let SymbolicCholeskyRaw::Supernodal(sym) = symbolic.raw()
+            {
+                let begin = sym.supernode_begin();
+                let end = sym.supernode_end();
+                let vp = sym.col_ptr_for_val();
+                for s in 0..sym.n_supernodes() {
+                    let ncols = (end[s] - begin[s]) as usize;
+                    let nrows = ncols + sym.supernode(s).pattern().len();
+                    let base = vp[s] as usize;
+                    for j in 0..ncols {
+                        for i in j..nrows {
+                            let idx = base + j * nrows + i;
+                            l_scale = l_scale.max(l_ref[idx].abs());
+                            l_err = l_err.max((l[idx] - l_ref[idx]).abs());
+                        }
+                    }
+                }
+            }
+            assert!(l_err <= 1e-12 * l_scale, "L vs faer_ref {side}: {l_err:e}");
+            let x_scale = x_ref.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            let x_err = x
+                .iter()
+                .zip(&x_ref)
+                .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+            assert!(x_err <= 1e-12 * x_scale, "x vs faer_ref {side}: {x_err:e}");
+
             for threads in [2, 3, 8] {
                 let mut parallel = solver(threads, true);
                 let shape = parallel.factor_shape().unwrap();
                 assert!(shape.supernodal);
                 #[cfg(all(feature = "faer-parallel", target_arch = "x86_64"))]
-                if std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("fma")
-                {
-                    assert!(shape.subtree.is_some_and(|(tasks, _, _)| tasks > 1));
-                }
+                assert!(shape.subtree.is_some_and(|(tasks, _, _)| tasks > 1));
                 // Twice: the second run reuses the plan and its work arrays.
                 for _ in 0..2 {
                     let (l_par, x_par) = run(&mut parallel, &matrix);
@@ -4708,9 +5043,16 @@ mod tests {
                 params,
             )
             .unwrap();
-            let wide_layout = wide
-                .factorize_numeric_llt_scratch::<f64>(Par::Seq, Default::default())
-                .or(wide.solve_in_place_scratch::<f64>(1, Par::Seq));
+            let (wide_plan, wide_layout) = match wide.raw() {
+                SymbolicCholeskyRaw::Simplicial(_) => (
+                    Some(SimplicialUpperPlan::build(
+                        &m.pattern,
+                        wide.perm().map(|p| p.arrays().1),
+                    )),
+                    simplicial::factorize_simplicial_numeric_llt_scratch::<usize, f64>(m.pattern.n),
+                ),
+                SymbolicCholeskyRaw::Supernodal(_) => (None, StackReq::EMPTY),
+            };
             let (cp, ri) = (
                 narrow(&m.pattern.row_ptr).unwrap(),
                 narrow(&m.pattern.col_idx).unwrap(),
@@ -4720,12 +5062,34 @@ mod tests {
             let symbolic =
                 factorize_symbolic_cholesky(lower, Side::Lower, Default::default(), params)
                     .unwrap();
-            let plan = symbolic.llt_numeric_plan(lower, Side::Lower);
-            let layout = symbolic
-                .factorize_numeric_llt_with_plan_scratch::<f64>(Par::Seq, Default::default())
-                .or(symbolic.solve_in_place_scratch::<f64>(1, Par::Seq));
-            let a = solve_with(&m, Symbolic::Wide(wide), wide_layout, false);
-            let b = solve_with(&m, Symbolic::Direct { symbolic, plan }, layout, false);
+            let (dir_plan, layout) = match symbolic.raw() {
+                SymbolicCholeskyRaw::Simplicial(_) => (
+                    Some(SimplicialUpperPlan::build(
+                        &m.pattern,
+                        symbolic.perm().map(|p| p.arrays().1),
+                    )),
+                    simplicial::factorize_simplicial_numeric_llt_scratch::<u32, f64>(m.pattern.n),
+                ),
+                SymbolicCholeskyRaw::Supernodal(_) => (None, StackReq::EMPTY),
+            };
+            let a = solve_with(
+                &m,
+                Symbolic::Wide {
+                    symbolic: wide,
+                    simplicial_plan: wide_plan,
+                },
+                wide_layout,
+                false,
+            );
+            let b = solve_with(
+                &m,
+                Symbolic::Direct {
+                    symbolic,
+                    simplicial_plan: dir_plan,
+                },
+                layout,
+                false,
+            );
             assert!(
                 spd_reuse::bitwise_equal(&a, &b),
                 "side {side} {threshold:?}"
@@ -4754,11 +5118,15 @@ mod tests {
                 let symbolic =
                     factorize_symbolic_cholesky(lower, Side::Lower, Default::default(), params)
                         .unwrap();
-                let plan = symbolic.llt_numeric_plan(lower, Side::Lower);
-                let layout = symbolic
-                    .factorize_numeric_llt_with_plan_scratch::<f64>(Par::Seq, Default::default())
-                    .or(symbolic.solve_in_place_scratch::<f64>(1, Par::Seq));
-                solve_with(&m, Symbolic::Direct { symbolic, plan }, layout, fast)
+                solve_with(
+                    &m,
+                    Symbolic::Direct {
+                        symbolic,
+                        simplicial_plan: None,
+                    },
+                    StackReq::EMPTY,
+                    fast,
+                )
             };
             let dense = solve(false);
             let fast = solve(true);

@@ -1,10 +1,6 @@
 name: ci
 
-# Runners depend on the repository, so this file is the same in the public repository and in the
-# private development repository. Public: standard jobs run on GitHub-hosted runners. Private:
-# every job runs on CLB's self-hosted runners. The q019, wl and cuda plugin jobs need CLB
-# runners and run in the private repository only. Pull requests from forks do not run; a
-# maintainer re-runs them from a branch in this repository.
+# Run on GitHub-hosted runners. A maintainer can re-run a fork PR from a local branch.
 on:
   push:
     branches: [main]
@@ -20,41 +16,13 @@ on:
         type: boolean
         default: false
       gpu_plugin_windows:
-        description: Run only the Windows CUDA plugin job (set qualify=false). Private repository only. The job downloads NVIDIA's pinned nvcc and cudart archives into its workspace, tests them with one trivial .cu, and removes them at the end
+        description: Run only the Windows CUDA plugin job (set qualify=false). The job downloads NVIDIA's pinned nvcc, cudart and CCCL archives into its workspace, tests them with one trivial .cu, and removes them at the end
         type: boolean
         default: false
       gpu_plugin_full:
         description: With gpu_plugin_windows, also build fast_unsteady_gpu_agmg.dll for the card list in cuda/release_archs.txt and upload the DLL; off means the small test only
         type: boolean
         default: false
-      q019_l1:
-        description: Run the Q-019 Windows L1 gate (set qualify=false; needs the three inputs below)
-        type: boolean
-        default: false
-      q019_data_root:
-        description: Read-only folder the runner can read (a network share of the native corpus), holding <label>/bundle and <label>/native
-        type: string
-        default: ""
-      q019_manifest:
-        description: Path of q019-l1-manifest.json on the runner
-        type: string
-        default: ""
-      q019_manifest_sha256:
-        description: SHA-256 of that manifest
-        type: string
-        default: ""
-      q019_tarball:
-        description: Optional path of the manifest-pinned input tarball on the runner, used only when the data root cannot be read
-        type: string
-        default: ""
-      wl_build:
-        description: WL - build the CLI and the 2D test binary of one commit on Windows and upload them (set qualify=false)
-        type: boolean
-        default: false
-      wl_head_sha:
-        description: WL - full 40-hex commit of this repository to build
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -72,7 +40,7 @@ jobs:
   fast:
     name: PR checks
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -91,23 +59,8 @@ jobs:
           fi
           echo "toolchain: $tc"; rustup run "$tc" rustc --version
 
-      # GitHub-hosted runners start empty; the CLB runners keep their own caches.
-      - name: Cargo cache (GitHub-hosted)
-        if: runner.environment == 'github-hosted'
+      - name: Cargo cache
         uses: Swatinem/rust-cache@v2
-
-      - name: Restore Cargo build artifacts
-        id: restore-target
-        if: runner.environment == 'self-hosted'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          # Cargo needs its marker to clean a restored target directory.
-          path: &ci-cache-paths |
-            target/CACHEDIR.TAG
-            target/ci
-          key: rust-ci-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/config*') }}
-        env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
 
       - name: Format and lint
         run: |
@@ -125,7 +78,7 @@ jobs:
 
       - name: Standalone solver tests and lint
         run: |
-          for features in mkl faer; do
+          for features in mkl faer faer-parallel; do
             cargo clippy --locked --profile ci -p ras-commander-fast-unsteady-linalg --all-targets --features "$features" -- -D warnings
             cargo test --locked --profile ci -p ras-commander-fast-unsteady-linalg --features "$features"
           done
@@ -136,6 +89,22 @@ jobs:
           target/ci/fast-unsteady --help > help.txt
           grep -q "fast-unsteady solve" help.txt
 
+      # The evidence ledger, the correction and accuracy-tier policy and the refusals of the command
+      # line. The `faer` tests solve a small plan and are empty without that feature. A filter or a
+      # feature that matches no test would pass too, so every file must run at least one.
+      - name: CLI policy and ledger tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cli=(cargo test --locked --profile ci -p ras-commander-fast-unsteady-cli)
+          ran() { awk '{ print } /^test result: ok\. 0 passed/ { empty = 1 } /^test result: ok\. [1-9]/ { ok = 1 } END { exit empty || !ok }'; }
+          "${cli[@]}" --test native_results --test mode2_forcing | ran
+          "${cli[@]}" --bin fast-unsteady flag_policy | ran
+          "${cli[@]}" --features faer --test corrections --test diagnostics --test provenance --test boundary_sidecar_intervals | ran
+
+      - name: Project DSS file
+        run: cargo test --locked --profile ci -p ras-commander-fast-unsteady-cli --features dss,faer --test dss_output
+
       - name: Dependency notices and faer pins
         run: |
           python3 -I scripts/third-party-crates.py --check THIRD_PARTY_NOTICES.md
@@ -143,7 +112,6 @@ jobs:
 
       # The pinned h5py and numpy have no wheels for the Python 3.14 of ubuntu-latest.
       - uses: actions/setup-python@v6
-        if: runner.environment == 'github-hosted'
         with:
           python-version: '3.13'
 
@@ -158,55 +126,25 @@ jobs:
 
       - name: Harness syntax and tests
         run: |
-          python3 -m py_compile harness/compare.py harness/check_ras_commander_open.py harness/tree_compare.py harness/test_tree_compare.py harness/test_compare_volume.py harness/test_compare_argmin_threshold.py harness/test_compare_wse_bulk.py harness/test_compare_settled.py harness/caps/*.py harness/test_caps_sweep.py scripts/*.py
+          python3 -m py_compile harness/compare.py harness/check_ras_commander_open.py harness/tree_compare.py harness/test_tree_compare.py harness/test_compare_volume.py harness/test_compare_argmin_threshold.py harness/test_compare_wse_bulk.py harness/test_compare_settled.py harness/test_compare_boundary.py harness/wl/lane_report.py harness/caps/*.py harness/test_caps_sweep.py scripts/*.py
           python3 -I harness/test_tree_compare.py
           python3 -I harness/test_compare_volume.py
           python3 -I harness/test_compare_argmin_threshold.py
           python3 -I harness/test_compare_wse_bulk.py
           python3 -I harness/test_compare_settled.py
+          python3 -I harness/test_compare_boundary.py
           python3 -I harness/test_rain_courant_summary.py
           python3 -I harness/test_caps_sweep.py
           python3 -I scripts/test_github_release.py
 
-      - name: Check Cargo cache size
-        id: target-size
-        if: runner.environment == 'self-hosted' && steps.restore-target.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          size=$(du --apparent-size -sm -- target/ci | cut -f1)
-          echo "Cargo CI artifacts: $size MiB before compression"
-          if (( size <= 3072 )); then
-            echo 'cacheable=true' >> "$GITHUB_OUTPUT"
-          else
-            echo '::notice::Skipping Cargo cache upload above 3 GiB'
-          fi
-
-      - name: Save Cargo build artifacts
-        if: steps.target-size.outputs.cacheable == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: *ci-cache-paths
-          key: ${{ steps.restore-target.outputs.cache-primary-key }}
-
-      - &clean-target
-        name: Remove job-local Cargo build artifacts
-        # Not on GitHub-hosted runners: they are discarded, and the Cargo cache is saved after this step.
-        if: always() && runner.environment == 'self-hosted'
-        shell: bash
-        run: |
-          if [[ -d target ]]; then
-            cargo clean --target-dir target
-          fi
-
   rust:
     name: windows / ${{ matrix.features }}
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualify)
-    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 'windows-latest' || fromJSON('["self-hosted", "Windows", "X64", "clb-ci-windows"]') }}
+    runs-on: windows-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      # One at a time on the CLB runners: those jobs share a runner host and its rustup home.
-      max-parallel: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 3 || 1 }}
+      max-parallel: 3
       matrix:
         include:
           - features: default
@@ -231,7 +169,6 @@ jobs:
           fi
           echo "toolchain: $tc"; rustup run "$tc" rustc --version
 
-      # The CLB Windows image has rustup but no proxies; put the toolchain's cargo first on PATH.
       - name: Put the toolchain's cargo on PATH
         shell: bash
         run: |
@@ -245,9 +182,7 @@ jobs:
           rustc --version --verbose
           cargo --version
 
-      # GitHub-hosted runners start empty; the CLB runners keep their own caches.
-      - name: Cargo cache (GitHub-hosted)
-        if: runner.environment == 'github-hosted'
+      - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.features }}
@@ -273,20 +208,17 @@ jobs:
         if: matrix.features == 'default'
         run: python -I scripts/third-party-crates.py --check THIRD_PARTY_NOTICES.md
 
-      # faer's nightly (AVX-512) feature would break bit equality; rayon ships with faer-parallel
-      # in release (Par::Seq at one thread); private-gemm-x86 stays at the baselines' 0.1.22.
+      # faer stays 0-FMA: no nightly, std, or rayon features, and private-gemm-x86 stays absent.
       - name: faer features and pins
         if: matrix.features == 'default'
         run: python -I scripts/check-faer-features.py
-
-      - *clean-target
 
   # The shipped configuration: pinned oneMKL 2026.1.0 from PyPI (SHA-256 checked) and faer in one
   # binary, oneMKL the default solver. Same steps as release.yml, without packaging.
   release-config:
     name: release config / ${{ matrix.os }}
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualify)
-    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && matrix.hosted || fromJSON(matrix.self_hosted) }}
+    runs-on: ${{ matrix.hosted }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -294,10 +226,8 @@ jobs:
         include:
           - os: windows
             hosted: windows-latest
-            self_hosted: '["self-hosted", "Windows", "X64", "clb-ci-windows"]'
           - os: linux
             hosted: ubuntu-24.04 # as in release.yml: the glibc the shipped binary is linked to
-            self_hosted: '["self-hosted", "Linux", "X64", "clb-ci-linux"]'
     steps:
       - uses: actions/checkout@v4
 
@@ -346,9 +276,7 @@ jobs:
           echo "RUSTFLAGS=-L native=$(realpath build/onemkl/lib) -C link-arg=-Wl,-rpath,\$ORIGIN" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$(realpath build/onemkl/runtime)" >> "$GITHUB_ENV"
 
-      # GitHub-hosted runners start empty; the CLB runners keep their own caches.
-      - name: Cargo cache (GitHub-hosted)
-        if: runner.environment == 'github-hosted'
+      - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}
@@ -369,20 +297,24 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "false"
         run: cargo test --locked --release --workspace --features faer,mkl-link -- --test-threads=1
 
-      - name: No FMA in the MKL-only binary (Windows)
+      - name: No FMA in MKL-only and release (faer + MKL) binaries (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
           cargo build --locked --release -p ras-commander-fast-unsteady-cli --features mkl-link
           ./harness/check_no_fma.ps1 -Exe target/release/fast-unsteady.exe
+          cargo build --locked --release -p ras-commander-fast-unsteady-cli --features release
+          ./harness/check_no_fma.ps1 -Exe target/release/fast-unsteady.exe
 
-      - name: No FMA in the MKL-only binary (Linux)
+      - name: No FMA in MKL-only and release (faer + MKL) binaries (Linux)
         if: matrix.os == 'linux'
         run: |
-          cargo build --locked --release -p ras-commander-fast-unsteady-cli --features mkl-link
-          count="$(objdump -d --no-show-raw-insn target/release/fast-unsteady | grep -cE '\bv?fn?m(add|sub)(132|213|231)?[ps][sd]\b|\bvfmaddsub|\bvfmsubadd' || true)"
-          echo "FMA-family instructions: ${count}"
-          test "${count}" = "0"
+          for feats in mkl-link release; do
+            cargo build --locked --release -p ras-commander-fast-unsteady-cli --features "${feats}"
+            count="$(objdump -d --no-show-raw-insn target/release/fast-unsteady | grep -cE '\bv?fn?m(add|sub)(132|213|231)?[ps][sd]\b|\bvfmaddsub|\bvfmsubadd' || true)"
+            echo "FMA-family instructions (${feats}): ${count}"
+            test "${count}" = "0"
+          done
 
       # The release binary and the oneMKL tests run from a folder holding only them and the
       # staged runtime, with a clean PATH and no LD_LIBRARY_PATH.
@@ -397,338 +329,6 @@ jobs:
           py=python3; command -v python3 >/dev/null 2>&1 || py=python
           $py -I scripts/bundle-smoke.py build/onemkl/runtime "$exe" $(cat tests.txt)
 
-      - *clean-target
-
-  # Windows L1 gate for the Q-019 broad-crested sluice route (Q-079). Dispatch only, one run per
-  # head: gh workflow run ci.yml --ref <branch> -f qualify=false -f q019_l1=true -f ... It builds
-  # the shipped release binary from this checkout and solves the manifest's case bundles on one
-  # core with the Intel libm required, then grades each candidate against its retained Windows
-  # native with harness/compare.py. It never starts HEC-RAS or Ras.exe. Inputs are read only,
-  # staged into the runner temp folder, and checked by SHA-256 before the copy and after it
-  # against a manifest whose own SHA-256 is a dispatch input; model data never enters the repo
-  # and is never uploaded as an artifact. Private repository only, on CLB's self-hosted Windows
-  # runners, as the Windows qualify jobs above are there.
-  # The first check is the Intel libm: its path and SHA-256 against the manifest pin, before any
-  # build. docs/q019-l1-gate.md is the design note.
-  # Input probe for the Q-019 gate. Presence only (the gate itself checks every SHA-256 and fails
-  # closed on a mismatch): the manifest, the data root or the pinned tarball, and the Intel libm at
-  # its pinned path. When any is absent from this runner the gate job below is SKIPPED, not passed,
-  # and the summary says "inputs not available on this runner, see receipt": the comparison then
-  # runs where the inputs are (the Windows lane) and its receipt carries the result. Empty
-  # dispatch inputs are a dispatch error and fail here. Same runner labels as the gate; the Windows
-  # runners boot one template image, so what this job finds holds for the gate job too.
-  q019-inputs:
-    name: q019 L1 gate / input probe
-    if: github.repository == 'gpt-cmdr/ras-commander-fast-unsteady-private' && github.event_name == 'workflow_dispatch' && inputs.q019_l1
-    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
-    timeout-minutes: 10
-    outputs:
-      available: ${{ steps.probe.outputs.available }}
-    env:
-      Q019_DATA_ROOT: ${{ inputs.q019_data_root }}
-      Q019_MANIFEST: ${{ inputs.q019_manifest }}
-      Q019_MANIFEST_SHA256: ${{ inputs.q019_manifest_sha256 }}
-      Q019_TARBALL: ${{ inputs.q019_tarball }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: harness/q019-l1.ps1
-          sparse-checkout-cone-mode: false
-
-      # The gate's pass/fail rule on fixed cases (l1 unchanged; l2 = verdict L1 or L2 and engine
-      # tier exactly L2). No inputs, no engine. A failure here stops the dispatch before the probe.
-      - name: Self-test of the gate's pass/fail rule
-        shell: pwsh
-        run: ./harness/q019-l1.ps1 -SelfTest
-
-      - name: Are the gate's inputs on this runner?
-        id: probe
-        shell: pwsh
-        run: |
-          foreach ($n in 'Q019_DATA_ROOT', 'Q019_MANIFEST', 'Q019_MANIFEST_SHA256') {
-            if ([string]::IsNullOrWhiteSpace((Get-Item "env:$n").Value)) { throw "dispatch input $n is empty; nothing was probed" }
-          }
-          # Each probe gets 60 s, so an unreachable share reads as absent instead of hanging the job.
-          function Test-Present([string]$path, [string]$type) {
-            $j = Start-Job -ArgumentList $path, $type -ScriptBlock {
-              param($p, $t)
-              if ($t -eq 'Container') { (Test-Path -LiteralPath $p -PathType Container) -and ($null -ne (Get-ChildItem -LiteralPath $p | Select-Object -First 1)) }
-              else { Test-Path -LiteralPath $p -PathType Leaf }
-            }
-            $done = Wait-Job $j -Timeout 60
-            $r = if ($done) { [bool](Receive-Job $j -ErrorAction SilentlyContinue) } else { $false }
-            Remove-Job $j -Force
-            return $r
-          }
-          $missing = @()
-          $libm = 'C:\Program Files (x86)\HEC\HEC-RAS\7.0.2\x64\libmmd.dll'
-          if (Test-Present $env:Q019_MANIFEST 'Leaf') {
-            $m = Get-Content -LiteralPath $env:Q019_MANIFEST -Raw | ConvertFrom-Json
-            if ($m.intel_libm.path) { $libm = "$($m.intel_libm.path)" }
-          } else { $missing += "manifest $env:Q019_MANIFEST" }
-          $data = Test-Present $env:Q019_DATA_ROOT 'Container'
-          $tar = $env:Q019_TARBALL -and (Test-Present $env:Q019_TARBALL 'Leaf')
-          if (-not ($data -or $tar)) { $missing += "data root $env:Q019_DATA_ROOT" + $(if ($env:Q019_TARBALL) { " and tarball $env:Q019_TARBALL" } else { '' }) }
-          if (-not (Test-Present $libm 'Leaf')) { $missing += "Intel libm $libm" }
-          $available = $missing.Count -eq 0
-          "available=$($available.ToString().ToLowerInvariant())" | Out-File -Append $env:GITHUB_OUTPUT
-          if ($available) {
-            Write-Host "q019 inputs present on $env:RUNNER_NAME; the gate runs and checks every SHA-256"
-          } else {
-            $msg = "SKIPPED: inputs not available on this runner ($env:RUNNER_NAME), see receipt. The Q-019 gate did not build, solve or compare; this is not a pass."
-            Write-Host "::notice title=q019 L1 gate skipped::$msg"
-            $missing | ForEach-Object { Write-Host "missing: $_" }
-            @('### Q-019 Windows L1 gate: SKIPPED', '', $msg, '', 'Not present on this runner:', '') + ($missing | ForEach-Object { "- $_" }) |
-              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          }
-
-  q019-l1:
-    name: q019 L1 gate / windows
-    needs: q019-inputs
-    if: github.repository == 'gpt-cmdr/ras-commander-fast-unsteady-private' && github.event_name == 'workflow_dispatch' && inputs.q019_l1 && needs.q019-inputs.outputs.available == 'true'
-    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
-    timeout-minutes: 60
-    env:
-      Q019_DATA_ROOT: ${{ inputs.q019_data_root }}
-      Q019_MANIFEST: ${{ inputs.q019_manifest }}
-      Q019_MANIFEST_SHA256: ${{ inputs.q019_manifest_sha256 }}
-      Q019_TARBALL: ${{ inputs.q019_tarball }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Intel libm path and SHA-256 (fail closed)
-        shell: pwsh
-        run: |
-          ./harness/check_intel_libm.ps1 -Manifest $env:Q019_MANIFEST -ManifestSha256 $env:Q019_MANIFEST_SHA256
-
-      - name: Rust toolchain
-        shell: bash
-        run: |
-          tc="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
-          if ! rustup run "$tc" cargo clippy --version >/dev/null 2>&1 \
-             || ! rustup run "$tc" rustfmt --version >/dev/null 2>&1 \
-             || ! rustup component list --toolchain "$tc" --installed 2>/dev/null | grep -q '^llvm-tools'; then
-            rustup toolchain install "$tc" --profile minimal --component clippy,rustfmt,llvm-tools
-          fi
-          echo "toolchain: $tc"; rustup run "$tc" rustc --version
-          cargo_exe="$(rustup which cargo)"
-          cargo_exe="${cargo_exe//\//}"
-          echo "${cargo_exe%/*}" >> "$GITHUB_PATH"
-
-      - name: Stage oneMKL 2026.1.0
-        shell: pwsh
-        run: |
-          python -I scripts/fetch-onemkl.py build/onemkl
-          "LIB=$((Resolve-Path build/onemkl/lib).Path);$env:LIB" | Out-File -Append $env:GITHUB_ENV
-          "$((Resolve-Path build/onemkl/runtime).Path)" | Out-File -Append $env:GITHUB_PATH
-
-      - name: Build the release binary
-        run: cargo build --locked --release -p ras-commander-fast-unsteady-cli --features release
-
-      - name: Harness Python dependencies
-        shell: pwsh
-        run: |
-          python -m venv "$env:RUNNER_TEMP\harness-venv"
-          & "$env:RUNNER_TEMP\harness-venv\Scripts\python.exe" -m pip install --quiet --disable-pip-version-check -r harness/requirements-ci.txt
-          "$env:RUNNER_TEMP\harness-venv\Scripts" | Out-File -Append $env:GITHUB_PATH
-
-      - name: Q-019 L1 gate
-        shell: pwsh
-        run: |
-          $extra = @()
-          if ($env:Q019_TARBALL) { $extra += @('-Tarball', $env:Q019_TARBALL) }
-          ./harness/q019-l1.ps1 -DataRoot $env:Q019_DATA_ROOT -Manifest $env:Q019_MANIFEST -ManifestSha256 $env:Q019_MANIFEST_SHA256 -Exe target/release/fast-unsteady.exe -OutRoot "$env:RUNNER_TEMP\q019-out" -WorkRoot "$env:RUNNER_TEMP\q019-work" @extra
-
-      # The staged model inputs and the candidate HDFs stay on the runner only for this job.
-      - name: Remove the staged inputs and candidates
-        if: always()
-        shell: pwsh
-        run: |
-          foreach ($d in "q019-work", "q019-out") {
-            Remove-Item -Recurse -Force -LiteralPath (Join-Path $env:RUNNER_TEMP $d) -ErrorAction SilentlyContinue
-          }
-
-      - *clean-target
-
-  # WL binaries (slot WL), dispatch only. Builds one exact commit on a clb-ci-windows runner with
-  # no model inputs: the release CLI (--features release) and the 2D crate's test binary
-  # (cargo test --no-run, --features mkl-link), and uploads them as a short-lived artifact with the
-  # oneMKL 2026.1.0 runtime they load (the same pinned set release.yml ships next to the
-  # executable) and that commit's compare harness scripts. The comparison itself runs elsewhere
-  # (a Windows host with the Intel libm). The artifact never holds a HEC-RAS file, a native, model data or
-  # libmmd.dll. Release qualifies go first: wl-gate holds the build while any other Windows job is
-  # queued or running, and the build job runs one at a time.
-  wl-gate:
-    name: wl gate / wait for Windows qualify
-    if: github.repository == 'gpt-cmdr/ras-commander-fast-unsteady-private' && github.event_name == 'workflow_dispatch' && inputs.wl_build
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
-    timeout-minutes: 55
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - name: Validate the dispatch inputs
-        env:
-          HEAD: ${{ inputs.wl_head_sha }}
-          QUALIFY: ${{ inputs.qualify }}
-        run: |
-          [[ "$HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::wl_head_sha must be a full 40-hex commit, got '$HEAD'"; exit 1; }
-          [[ "$QUALIFY" == "false" ]] || { echo "::error::dispatch the WL build with qualify=false"; exit 1; }
-          echo "head=$HEAD"
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          sparse-checkout: harness/wl
-      - name: Wait until no qualify or other Windows job is waiting
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -I harness/wl/wait_for_qualify.py --max-wait-min 50 --poll-s 60
-
-  wl-build:
-    name: wl build / windows
-    needs: wl-gate
-    if: github.repository == 'gpt-cmdr/ras-commander-fast-unsteady-private' && github.event_name == 'workflow_dispatch' && inputs.wl_build
-    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
-    timeout-minutes: 120
-    concurrency:
-      group: wl-build
-      cancel-in-progress: false
-    env:
-      WL_HEAD: ${{ inputs.wl_head_sha }}
-    steps:
-      - name: Lane tools (this workflow's commit)
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          path: lane
-          sparse-checkout: harness/wl
-
-      - name: Commit to build
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.wl_head_sha }}
-          path: src
-
-      - name: Confirm the commit
-        shell: bash
-        run: |
-          got="$(git -C src rev-parse HEAD)"
-          [[ "$got" == "$WL_HEAD" ]] || { echo "::error::checked out $got, asked for $WL_HEAD"; exit 1; }
-          echo "building $got"
-
-      - name: Rust toolchain
-        shell: bash
-        working-directory: src
-        run: |
-          tc="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
-          if ! rustup run "$tc" cargo --version >/dev/null 2>&1; then
-            rustup toolchain install "$tc" --profile minimal
-          fi
-          echo "toolchain: $tc"; rustup run "$tc" rustc --version --verbose
-          cargo_exe="$(rustup which cargo)"
-          cargo_exe="${cargo_exe//\//}"
-          echo "${cargo_exe%/*}" >> "$GITHUB_PATH"
-
-      - name: Stage oneMKL 2026.1.0
-        shell: pwsh
-        working-directory: src
-        run: |
-          python -I scripts/fetch-onemkl.py build/onemkl
-          "LIB=$((Resolve-Path build/onemkl/lib).Path);$env:LIB" | Out-File -Append $env:GITHUB_ENV
-          "$((Resolve-Path build/onemkl/runtime).Path)" | Out-File -Append $env:GITHUB_PATH
-
-      - name: Restore our build output
-        id: wl-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: &wl-cache-paths |
-            target/CACHEDIR.TAG
-            target/release
-          key: wl-build-v1-${{ runner.os }}-${{ hashFiles('src/rust-toolchain.toml', 'src/Cargo.lock') }}-${{ inputs.wl_head_sha }}
-          restore-keys: |
-            wl-build-v1-${{ runner.os }}-${{ hashFiles('src/rust-toolchain.toml', 'src/Cargo.lock') }}-
-            wl-build-v1-${{ runner.os }}-
-        env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
-
-      - name: Build the CLI and the 2D test binary
-        shell: pwsh
-        working-directory: src
-        run: |
-          $t = Get-Date
-          cargo build --locked --release -p ras-commander-fast-unsteady-cli --features release
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked --release -p ras-commander-fast-unsteady-2d --features mkl-link --lib --no-run --message-format=json > "$env:RUNNER_TEMP\wl-test-build.json"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # The CLI integration tests (shipped configuration), run on the Windows libm host with FAST_UNSTEADY_BIN (#89).
-          cargo test --locked --release -p ras-commander-fast-unsteady-cli --features release --tests --no-run --message-format=json >> "$env:RUNNER_TEMP\wl-test-build.json"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # The 2D crate's oracle integration tests named in harness/wl/oracle-tests.txt (only those this commit has).
-          $oracles = @(Get-Content ../lane/harness/wl/oracle-tests.txt | Where-Object { $_ -match '^\w+$' } | Where-Object { Test-Path "crates/fast-unsteady-2d/tests/$_.rs" })
-          if ($oracles.Count -gt 0) {
-            $oracleArgs = @($oracles | ForEach-Object { '--test'; $_ })
-            cargo test --locked --release -p ras-commander-fast-unsteady-2d --features mkl-link @oracleArgs --no-run --message-format=json >> "$env:RUNNER_TEMP\wl-test-build.json"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          "WL_BUILD_S=$([math]::Round(((Get-Date) - $t).TotalSeconds))" | Out-File -Append $env:GITHUB_ENV
-
-      - name: Check build output size
-        id: wl-size
-        if: steps.wl-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          size=$(du --apparent-size -sm -- target/release | cut -f1)
-          echo "WL build output: $size MiB before compression"
-          if (( size <= 4096 )); then echo 'cacheable=true' >> "$GITHUB_OUTPUT"; else echo '::notice::WL cache not saved above 4 GiB'; fi
-
-      - name: Save our build output
-        if: steps.wl-size.outputs.cacheable == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: *wl-cache-paths
-          key: ${{ steps.wl-cache.outputs.cache-primary-key }}
-
-      - name: Package and hash
-        shell: pwsh
-        run: |
-          ./lane/harness/wl/package-binaries.ps1 -Src src -TestBuildJson "$env:RUNNER_TEMP\wl-test-build.json" `
-            -Lane lane -Out "$env:RUNNER_TEMP\wl-binaries" -CacheHit '${{ steps.wl-cache.outputs.cache-hit }}'
-
-      # WL-SKIP-CHECK self-test of the packaged runner, on the packaged binaries (no model data): a known
-      # skip must fail it, a real pass must pass it, and a build without FAST_UNSTEADY_BIN must refuse CLI tests.
-      - name: Self-test the test runner
-        shell: pwsh
-        run: |
-          & "$env:RUNNER_TEMP\wl-binaries\wl\run-tests.ps1" -BinDir "$env:RUNNER_TEMP\wl-binaries" -Out "$env:RUNNER_TEMP\wl-selftest" -SelfTest
-          $rc = $LASTEXITCODE
-          Get-ChildItem "$env:RUNNER_TEMP\wl-selftest" -Recurse -Filter results.md | ForEach-Object { Get-Content $_.FullName | Add-Content $env:GITHUB_STEP_SUMMARY }
-          exit $rc
-
-      - name: Upload the self-test record
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: wl-selftest-${{ inputs.wl_head_sha }}
-          path: ${{ runner.temp }}/wl-selftest/
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Upload the binaries (short-lived)
-        uses: actions/upload-artifact@v4
-        with:
-          name: wl-binaries-${{ inputs.wl_head_sha }}
-          path: ${{ runner.temp }}/wl-binaries/
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Remove job-local build output
-        if: always()
-        shell: pwsh
-        run: |
-          foreach ($d in 'wl-binaries', 'wl-selftest') { Remove-Item -Recurse -Force -LiteralPath (Join-Path $env:RUNNER_TEMP $d) -ErrorAction SilentlyContinue }
-          if (Test-Path target) { Remove-Item -Recurse -Force target -ErrorAction SilentlyContinue }
-
   # The host side of the opt-in CUDA solver on Windows: fast-unsteady.exe with faer and gpu-amg, no
   # oneMKL and no Intel runtime. The CUDA plugin DLL (fast_unsteady_gpu_agmg.dll) is NOT built here: it
   # needs a CUDA compiler (job gpu-plugin-windows below builds it, by dispatch). The exe only loads the DLL at run time, and a
@@ -737,7 +337,7 @@ jobs:
   gpu-amg-windows:
     name: windows / faer + gpu-amg
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.qualify || inputs.gpu_amg_windows))
-    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-unsteady' && 'windows-latest' || fromJSON('["self-hosted", "Windows", "X64", "clb-ci-windows"]') }}
+    runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -764,9 +364,7 @@ jobs:
           rustc --version --verbose
           cargo --version
 
-      # GitHub-hosted runners start empty; the CLB runners keep their own caches.
-      - name: Cargo cache (GitHub-hosted)
-        if: runner.environment == 'github-hosted'
+      - name: Cargo cache
         uses: Swatinem/rust-cache@v2
 
       - name: cargo clippy (faer, gpu-amg)
@@ -820,13 +418,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - *clean-target
-
   # The ready-built GPU plugin for Windows: fast_unsteady_gpu_agmg.dll. The CUDA compiler is NOT on the runner image. This job
-  # downloads two NVIDIA redistributable archives (cuda_nvcc 12.4.131 and cuda_cudart 12.4.127) from NVIDIA's official site into
+  # downloads NVIDIA archives (cuda_nvcc 12.4.131, cuda_cudart and cuda_cccl 12.4.127) from NVIDIA's official site into
   # the job's workspace, checks their pinned SHA-256, unpacks them there, uses them in one step only (paths are set for that
   # step, nothing machine-wide), and removes its own files at the end by listed path, also when the job fails.
-  # Guards: the private repository only, workflow_dispatch only, gpu_plugin_windows=true. By default (gpu_plugin_full=false) it
+  # Guards: workflow_dispatch only, gpu_plugin_windows=true. By default (gpu_plugin_full=false) it
   # runs the small test only: download, hash check, one trivial .cu compiled to a DLL with the image's MSVC. With
   # gpu_plugin_full=true it also builds the plugin for the card list in cuda/release_archs.txt. The only artifact is the DLL.
   # The DLL contains NVIDIA's statically linked CUDA runtime (cudart_static.lib, a file the CUDA 12.4.1 licence lists as
@@ -837,8 +433,8 @@ jobs:
   # LNK4098 (two C runtimes in one DLL).
   gpu-plugin-windows:
     name: windows / cuda plugin
-    if: github.repository == 'gpt-cmdr/ras-commander-fast-unsteady-private' && github.event_name == 'workflow_dispatch' && inputs.gpu_plugin_windows
-    runs-on: [self-hosted, Windows, X64, clb-ci-windows]
+    if: github.event_name == 'workflow_dispatch' && inputs.gpu_plugin_windows
+    runs-on: windows-latest
     timeout-minutes: 60
     env:
       FULL_BUILD: ${{ inputs.gpu_plugin_full }}
@@ -851,15 +447,21 @@ jobs:
       CUDART_ZIP: cuda_cudart-windows-x86_64-12.4.127-archive.zip
       CUDART_SHA256: 6a1c32e68ee1a95ca17334691ff9ad1ffe7f352c24a083d55e4c96b8063b2bcb
       CUDART_BYTES: '2474721'
+      # CUB headers for the SWE block scan and Mode 2 reductions.
+      CCCL_DIR: cuda_cccl/windows-x86_64/
+      CCCL_ZIP: cuda_cccl-windows-x86_64-12.4.127-archive.zip
+      CCCL_SHA256: 908742d8f3c6fdd6d1d6316a7b919b5c506474f9551f491aa7335cb4f50bffbd
+      CCCL_BYTES: '3171223'
     steps:
-      - name: Guard (private repository, dispatch only)
+      - name: Verify manual dispatch
         shell: pwsh
         run: |
-          if ($env:GITHUB_REPOSITORY -ne 'gpt-cmdr/ras-commander-fast-unsteady-private') { throw "not the private repository: $env:GITHUB_REPOSITORY" }
           if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw "not a dispatch: $env:GITHUB_EVENT_NAME" }
           "repository $env:GITHUB_REPOSITORY, event $env:GITHUB_EVENT_NAME, runner $env:RUNNER_NAME, ref $env:GITHUB_REF_NAME, commit $env:GITHUB_SHA, full build $env:FULL_BUILD"
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # Everything the compiler needs is fetched, used and removed inside this step's workspace folder cuda-redist\.
       # PATH, CUDA_PATH and TEMP are set for this step's process only (no GITHUB_ENV, no GITHUB_PATH, no machine or user
@@ -895,7 +497,7 @@ jobs:
             return $dest
           }
 
-          # Unpack one archive into $Dest without its top folder. A path that leaves $Dest stops the job. Both archives
+          # Unpack one archive into $Dest without its top folder. A path that leaves $Dest stops the job. All archives
           # carry the same LICENSE file; any other name that is already there stops the job.
           function Expand-Redist([string]$Zip, [string]$Dest) {
             $root = [IO.Path]::GetFullPath($Dest).TrimEnd('\') + '\'
@@ -909,7 +511,7 @@ jobs:
                 if ($e.FullName.EndsWith('/')) { New-Item -ItemType Directory -Force -Path $target | Out-Null; continue }
                 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
                 if (Test-Path -LiteralPath $target) {
-                  if ($parts[1] -ne 'LICENSE' -or (Get-Item -LiteralPath $target).Length -ne $e.Length) { throw "name collision between the two archives: $($parts[1])" }
+                  if ($parts[1] -ne 'LICENSE' -or (Get-Item -LiteralPath $target).Length -ne $e.Length) { throw "name collision between archives: $($parts[1])" }
                   continue
                 }
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $false)
@@ -920,9 +522,11 @@ jobs:
           Write-Host "=== download and hash check"
           $nvccZip = Get-Pinned $env:NVCC_DIR $env:NVCC_ZIP $env:NVCC_SHA256 ([int64]$env:NVCC_BYTES)
           $cudartZip = Get-Pinned $env:CUDART_DIR $env:CUDART_ZIP $env:CUDART_SHA256 ([int64]$env:CUDART_BYTES)
+          $ccclZip = Get-Pinned $env:CCCL_DIR $env:CCCL_ZIP $env:CCCL_SHA256 ([int64]$env:CCCL_BYTES)
           Expand-Redist $nvccZip $cuda
           Expand-Redist $cudartZip $cuda
-          foreach ($need in 'bin\nvcc.exe', 'bin\nvcc.profile', 'bin\ptxas.exe', 'bin\fatbinary.exe', 'bin\cudafe++.exe', 'nvvm\bin\cicc.exe', 'include\crt\host_config.h', 'include\cuda_runtime.h', 'lib\x64\cudart_static.lib') {
+          Expand-Redist $ccclZip $cuda
+          foreach ($need in 'bin\nvcc.exe', 'bin\nvcc.profile', 'bin\ptxas.exe', 'bin\fatbinary.exe', 'bin\cudafe++.exe', 'nvvm\bin\cicc.exe', 'include\crt\host_config.h', 'include\cuda_runtime.h', 'include\cub\cub.cuh', 'include\cub\block\block_scan.cuh', 'lib\x64\cudart_static.lib') {
             if (-not (Test-Path -LiteralPath (Join-Path $cuda $need))) { throw "missing after unpacking: $need" }
           }
 
@@ -957,6 +561,7 @@ jobs:
           Write-Host "=== small test: one trivial .cu compiled to a DLL"
           $src = @(
             '#include <cuda_runtime.h>',
+            '#include <cub/cub.cuh>',
             '__global__ void fu_smoke_kernel(int* p) { p[0] = 42; }',
             'extern "C" __declspec(dllexport) int fu_smoke_runtime_version(void) { int v = 0; cudaRuntimeGetVersion(&v); return v; }',
             'extern "C" __declspec(dllexport) int fu_smoke_launch(int* d) { fu_smoke_kernel<<<1, 1>>>(d); return (int)cudaGetLastError(); }'
@@ -1029,6 +634,7 @@ jobs:
             "- cl: $cl",
             "- nvcc archive $env:NVCC_ZIP sha256 $env:NVCC_SHA256 (verified)",
             "- cudart archive $env:CUDART_ZIP sha256 $env:CUDART_SHA256 (verified)",
+            "- CCCL archive $env:CCCL_ZIP sha256 $env:CCCL_SHA256 (verified)",
             "- nvcc.exe sha256 $(& $sha $nvcc), cudart_static.lib sha256 $(& $sha (Join-Path $cuda 'lib\x64\cudart_static.lib'))",
             "- exports: $($names -join ' ')",
             "- imports (dumpbin /dependents): $($imports -join ' ')",
@@ -1095,6 +701,7 @@ jobs:
           $items = @(
             @{ Path = "$base\zips\cuda_nvcc-windows-x86_64-12.4.131-archive.zip"; Recurse = $false },
             @{ Path = "$base\zips\cuda_cudart-windows-x86_64-12.4.127-archive.zip"; Recurse = $false },
+            @{ Path = "$base\zips\cuda_cccl-windows-x86_64-12.4.127-archive.zip"; Recurse = $false },
             @{ Path = "$base\unpack"; Recurse = $true },
             @{ Path = "$base\smoke"; Recurse = $true },
             @{ Path = "$base\tmp"; Recurse = $true },

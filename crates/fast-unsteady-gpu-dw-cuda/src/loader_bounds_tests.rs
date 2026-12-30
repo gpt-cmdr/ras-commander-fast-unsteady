@@ -80,6 +80,13 @@ unsafe extern "C" fn dw_step(
 ) -> i32 {
     called()
 }
+unsafe extern "C" fn dw_keep_start(_: *mut FuGpuDwHandle, on: i32) -> i32 {
+    assert_eq!(on, 1);
+    called()
+}
+unsafe extern "C" fn dw_undo_step(_: *mut FuGpuDwHandle) -> i32 {
+    called()
+}
 unsafe extern "C" fn dw_read1(_: *mut FuGpuDwHandle, _: *mut f64) -> i32 {
     called()
 }
@@ -175,6 +182,12 @@ unsafe extern "C" fn swe_set_carry(
 ) -> i32 {
     called()
 }
+unsafe extern "C" fn swe_set_theta(_: *mut FuGpuSweHandle, _: f64) -> i32 {
+    called()
+}
+unsafe extern "C" fn swe_undo(_: *mut FuGpuSweHandle) -> i32 {
+    called()
+}
 
 unsafe extern "C" fn dw_seed(
     _: *mut FuGpuDwHandle,
@@ -201,9 +214,11 @@ unsafe extern "C" fn swe_cut(
 fn library(hinted: bool) -> &'static AgmgLibrary {
     Box::leak(Box::new(AgmgLibrary {
         fn_dw_enclosure_stats: None,
+        fn_dw_refresh_stats: None,
         fn_dw_set_cn_state: Some(dw_seed),
         fn_dw_read_cn_rates: Some(dw_read2),
         fn_dw_read_outer_stage: Some(dw_read1),
+        fn_dw_undo: Some((dw_keep_start, dw_undo_step)),
         dw_structure_syms: None,
         swe_io_syms: None,
         dw_io_syms: None,
@@ -250,6 +265,7 @@ fn library(hinted: bool) -> &'static AgmgLibrary {
             fn_read: dw_velocity_envelope,
         }),
         fn_dw_set_dry_step_skip: None,
+        fn_dw_set_empty_grid_rule: None,
         fn_dw_set_active_seeds: None,
         dw_volume_audit_syms: None,
         dw_connection_syms: Some(DwConnectionSymbols {
@@ -261,6 +277,10 @@ fn library(hinted: bool) -> &'static AgmgLibrary {
         fn_dw_shared_peak: None,
         dw_device_syms: None,
         swe_syms: Some(SweSymbols {
+            fn_theta: hinted.then_some(swe_set_theta as SweThetaFn),
+            fn_undo: hinted.then_some([swe_undo as SweUndoFn; 2]),
+            fn_create_split: None,
+            fn_ir_stats: None,
             fn_momentum: None,
             fn_read_sections: None,
             fn_set_cut_faces: Some(swe_cut),
@@ -283,6 +303,15 @@ fn dw_handle() -> GpuDwHandle {
     mesh.num_faces = FACES as i32;
     // SAFETY: as above.
     unsafe { library(true).create_dw(&mesh, &cfg) }.expect("counting create")
+}
+
+#[test]
+fn legacy_plugin_requires_interleaved_tables_and_full_reference_output() {
+    let lib = library(false);
+    assert!(!lib.has_split_tables() && !lib.has_ir_stats() && !lib.has_refresh_stats());
+    let legacy = swe_handle();
+    assert!(!legacy.has_reference_watch());
+    assert!(legacy.ir_stats().is_none());
 }
 
 fn swe_handle() -> GpuSweHandle {
@@ -537,4 +566,71 @@ fn ensemble_offsets_cannot_escape_the_declared_pattern() {
         assert_eq!(check_row_ptr(&ptr).unwrap_err().0, FfiStatus::InvalidArg);
     }
     check_row_ptr(&[0, 2, 3]).unwrap();
+}
+
+#[test]
+fn swe_set_theta_forwards_when_exported_and_refuses_when_absent() {
+    let mut with_theta = swe_handle();
+    assert!(with_theta.has_set_theta());
+    let (res, calls) = calls_of(|| with_theta.set_theta(0.6));
+    assert!(res.is_ok());
+    assert_eq!(calls, 1);
+
+    // SAFETY: zeroed descriptor; counting create reads nothing.
+    let mut mesh = unsafe { std::mem::zeroed::<CudaSweMeshDesc>() };
+    mesh.num_cells = CELLS as i32;
+    mesh.num_physical = CELLS as i32 - 1;
+    mesh.num_faces = FACES as i32;
+    // `library(false)` omits optional `fu_gpu_swe_set_theta`.
+    let mut without_theta =
+        unsafe { library(false).create_swe(&mesh, &CudaSweConfig::default()) }.unwrap();
+    assert!(!without_theta.has_set_theta());
+    let (res, calls) = calls_of(|| without_theta.set_theta(0.6));
+    let (status, msg) = res.unwrap_err();
+    assert_eq!(status, FfiStatus::AbiMismatch);
+    assert!(msg.contains("fu_gpu_swe_set_theta"), "{msg}");
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn a_step_is_undone_only_with_both_exports() {
+    let mut dw = dw_handle();
+    assert!(dw.can_undo());
+    let (res, calls) = calls_of(|| dw.keep_start().and_then(|()| dw.undo_step()));
+    assert!(res.is_ok() && calls == 2);
+
+    let mut session = swe_handle();
+    assert!(session.can_undo());
+    let (res, calls) = calls_of(|| session.keep_start().and_then(|()| session.undo_step()));
+    assert!(res.is_ok() && calls == 2);
+
+    // SAFETY: zeroed descriptor; counting create reads nothing.
+    let mut mesh = unsafe { std::mem::zeroed::<CudaSweMeshDesc>() };
+    mesh.num_cells = CELLS as i32;
+    mesh.num_physical = CELLS as i32 - 1;
+    mesh.num_faces = FACES as i32;
+    let mut old = unsafe { library(false).create_swe(&mesh, &CudaSweConfig::default()) }.unwrap();
+    assert!(!old.can_undo());
+    let (res, calls) = calls_of(|| old.undo_step());
+    assert!(res.unwrap_err().1.contains("fu_gpu_swe_undo_step") && calls == 0);
+}
+
+#[test]
+fn cuda_plugin_header_declares_swe_set_theta_and_export_parity_guard() {
+    let header = include_str!("../cuda/agmg_plugin.h");
+    assert!(
+        header.contains("fu_gpu_swe_set_theta(FuGpuSweHandle *h, double theta)"),
+        "agmg_plugin.h must declare fu_gpu_swe_set_theta"
+    );
+    let build_sh = include_str!("../cuda/build_plugin.sh");
+    assert!(
+        build_sh.contains("nm -D --defined-only libfast_unsteady_gpu_agmg.so"),
+        "build_plugin.sh must enforce nm -D export parity against agmg_plugin.h"
+    );
+    assert!(
+        build_sh.contains("-fmad=false")
+            && !build_sh.contains("agmg_plugin.cu dw_vram_engine.cu ensemble_agmg.cu \"${SWE_OBJ}\" \"${IO_OBJ}\" -o libfast_unsteady_gpu_agmg.so\n")
+            || build_sh.contains("-fmad=false \\\n    -Xcompiler -fPIC -Xcompiler -ffp-contract=off -shared"),
+        "build_plugin.sh must compile all CUDA translation units with -fmad=false"
+    );
 }

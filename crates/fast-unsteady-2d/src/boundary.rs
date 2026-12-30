@@ -252,21 +252,13 @@ impl InternalLine {
 }
 
 /// Seed each cell on an initial-stage line up to the prescribed level, even
-/// behind a raised perimeter face (a 1.13M-cell estuary plan). Only propagation
-/// from those cells into the mesh requires a submerged connecting face.
+/// behind a raised perimeter face. Only propagation from those cells into the
+/// mesh requires a submerged connecting face.
+///
+/// HEC-RAS 7.0.2 starts all 27 cells behind such a face on a 1.13M-cell estuary
+/// plan at the coast stage, on diffusion wave and on SWE-ELM alike. Two of them
+/// have no lower face to a seeded neighbour, so only this rule wets them.
 pub fn initial_stage(mesh: &Mesh, boundaries: &[BoundaryLine]) -> Vec<f64> {
-    seeded_stage(mesh, boundaries, false)
-}
-
-/// [`initial_stage`] with every cell along a line seeded, also behind a boundary face whose
-/// invert is above the stage: HEC-RAS 7.0.2 starts all 27 such cells of a 1.1M-cell plan at the
-/// coast stage. Two of them have no lower face to a seeded neighbour, so [`initial_stage`] leaves
-/// them dry. In use for SWE-ELM with theta below one; the other forms keep their graded starts.
-pub(crate) fn whole_line_initial_stage(mesh: &Mesh, boundaries: &[BoundaryLine]) -> Vec<f64> {
-    seeded_stage(mesh, boundaries, true)
-}
-
-fn seeded_stage(mesh: &Mesh, boundaries: &[BoundaryLine], whole_line: bool) -> Vec<f64> {
     let mut stage: Vec<_> = mesh.cells[..mesh.physical_cell_count]
         .iter()
         .map(|cell| f64::from(cell.minimum_elevation))
@@ -283,8 +275,7 @@ fn seeded_stage(mesh: &Mesh, boundaries: &[BoundaryLine], whole_line: bool) -> V
         let water_surface = series.at(0.0);
         for face in &boundary.faces {
             let (cell, _) = mesh.boundary_cell(face.index).unwrap();
-            let open = water_surface > f64::from(mesh.faces[face.index].minimum_elevation);
-            if (whole_line || open) && water_surface > stage[cell] {
+            if water_surface > stage[cell] {
                 stage[cell] = water_surface;
                 pending.push(cell);
             }
@@ -386,6 +377,10 @@ pub(crate) fn read_with_reach(
                 .iter()
                 .position(|area| area.name == area_name)
                 .ok_or_else(|| format!("{path}: unknown area {area_name:?}"))?;
+            if bundle.leaves_out(&path) {
+                continue;
+            }
+            bundle.check_line_number(&path)?;
             if text_attr(&attrs, "Check TW Stage").is_some_and(|v| v != "False") {
                 return Err(format!("{path}: tailwater check enabled"));
             }
@@ -566,12 +561,11 @@ mod tests {
                 fraction: 1.0,
             }],
         };
-        assert_eq!(initial_stage(&mesh, &[line(4.0)]), [1.0, 1.0]);
-        assert_eq!(whole_line_initial_stage(&mesh, &[line(4.0)]), [4.0, 4.0]);
-        // Above the boundary face the two starts agree, and below the bed neither wets.
+        // The boundary face stands at 5 ft: the line wets its cell below that face as well.
+        assert_eq!(initial_stage(&mesh, &[line(4.0)]), [4.0, 4.0]);
         assert_eq!(initial_stage(&mesh, &[line(6.0)]), [6.0, 6.0]);
-        assert_eq!(whole_line_initial_stage(&mesh, &[line(6.0)]), [6.0, 6.0]);
-        assert_eq!(whole_line_initial_stage(&mesh, &[line(0.5)]), [1.0, 1.0]);
+        // Below the bed it wets nothing.
+        assert_eq!(initial_stage(&mesh, &[line(0.5)]), [1.0, 1.0]);
     }
 
     /// Silver Creek p10's Subbasin-19 crosses two cells; each takes the line flow times its part

@@ -342,6 +342,7 @@ impl March<'_, '_, '_> {
                 self.courant_scale,
                 &mut face_courant,
                 &mut area_courant,
+                None,
             )?;
             ticks = step.end;
             hours = step.end_hours;

@@ -18,7 +18,8 @@
 //! attribute except the times at which HEC-RAS compiled the geometry,
 //! [`crate::hdf::COMPILE_STAMPS`]), also share the values of [`Bundle::shared_geometry`], which
 //! are read from that group alone and read no such time. Every other value stays with its own
-//! bundle.
+//! bundle. [`Bundle::shared_topology`] also shares the invariant mesh and cell data across
+//! changes to Manning's n and loss layers. Uploads and warm-up snapshots require exact geometry.
 
 use crate::{Bundle, BundleError};
 use std::any::{Any, TypeId};
@@ -52,6 +53,8 @@ pub struct PoolStats {
     /// The distinct `Geometry` groups of the bundles opened, in a pool that shares geometry
     /// (0 in one that does not).
     pub geometries: u64,
+    /// Distinct meshes after allowing per-storm roughness and loss parameters.
+    pub topologies: u64,
 }
 
 type Key = (PathBuf, Option<String>);
@@ -60,6 +63,12 @@ type Opened = Result<Arc<Bundle>, BundleError>;
 /// The group whose identical copies share geometry values.
 const GEOMETRY: &str = "Geometry";
 
+#[derive(Default)]
+struct Geometries {
+    exact: HashMap<u64, Vec<Arc<Bundle>>>,
+    topologies: Vec<Arc<Bundle>>,
+}
+
 /// The bundles open for the threads that entered it.
 #[derive(Default)]
 pub struct Pool {
@@ -67,7 +76,7 @@ pub struct Pool {
     counters: Arc<Counters>,
     /// In a pool that shares geometry, the first bundle opened with each distinct `Geometry`
     /// group; it carries that group's [`Slots`].
-    geometries: Option<Mutex<Vec<Arc<Bundle>>>>,
+    geometries: Option<Mutex<Geometries>>,
 }
 
 thread_local! {
@@ -114,12 +123,20 @@ impl Pool {
 
     pub fn stats(&self) -> PoolStats {
         let c = &self.counters;
+        let (geometries, topologies) = self.geometries.as_ref().map_or((0, 0), |groups| {
+            let groups = lock(groups);
+            (
+                groups.exact.values().map(|v| v.len() as u64).sum(),
+                groups.topologies.len() as u64,
+            )
+        });
         PoolStats {
             bundles_opened: c.bundles_opened.load(Ordering::Relaxed),
             bundles_reused: c.bundles_reused.load(Ordering::Relaxed),
             values_built: c.values_built.load(Ordering::Relaxed),
             values_reused: c.values_reused.load(Ordering::Relaxed),
-            geometries: self.geometries.as_ref().map_or(0, |g| lock(g).len() as u64),
+            geometries,
+            topologies,
         }
     }
 
@@ -129,23 +146,53 @@ impl Pool {
         let Some(geometries) = &self.geometries else {
             return Ok(Arc::new(bundle));
         };
+        let hint = bundle.h5.storm_hint().map_err(BundleError::Read)?;
         let mut geometries = lock(geometries);
-        let mut same = None;
-        for seen in geometries.iter() {
-            let difference = seen.h5.mesh_difference(&bundle.h5, GEOMETRY);
-            if difference.map_err(BundleError::Read)?.is_none() {
-                same = seen.geometry_slots.clone();
+        let mut bundle = bundle;
+        // The same bytes can decode differently under different unit systems and rulesets.
+        let compatible = |seen: &Bundle| {
+            seen.summary.units_system == bundle.summary.units_system
+                && seen.summary.ruleset == bundle.summary.ruleset
+        };
+        for seen in geometries.exact.get(&hint).into_iter().flatten() {
+            if compatible(seen)
+                && seen
+                    .h5
+                    .mesh_difference(&bundle.h5, GEOMETRY)
+                    .map_err(BundleError::Read)?
+                    .is_none()
+            {
+                bundle.geometry_slots = seen.geometry_slots.clone();
+                bundle.geometry_id = seen.geometry_id;
+                bundle.topology_slots = seen.topology_slots.clone();
+                return Ok(Arc::new(bundle));
+            }
+        }
+        for seen in &geometries.topologies {
+            if compatible(seen)
+                && seen
+                    .h5
+                    .topology_difference(&bundle.h5, GEOMETRY)
+                    .map_err(BundleError::Read)?
+                    .is_none()
+            {
+                bundle.topology_slots = seen.topology_slots.clone();
                 break;
             }
         }
-        let new = same.is_none();
-        let mut bundle = bundle;
-        bundle.geometry_slots =
-            Some(same.unwrap_or_else(|| Arc::new(Slots::new(self.counters.clone()))));
+        let fresh = || Arc::new(Slots::new(self.counters.clone()));
+        let new_topology = bundle.topology_slots.is_none();
+        bundle.topology_slots.get_or_insert_with(fresh);
+        bundle.geometry_slots = Some(fresh());
         let bundle = Arc::new(bundle);
-        if new {
-            geometries.push(bundle.clone());
+        if new_topology {
+            geometries.topologies.push(bundle.clone());
         }
+        geometries
+            .exact
+            .entry(hint)
+            .or_default()
+            .push(bundle.clone());
         Ok(bundle)
     }
 
@@ -262,6 +309,29 @@ impl Bundle {
             Some(slots) => slots.get(key, build),
             None => self.shared(key, build),
         }
+    }
+
+    /// Process-local identity of the first bundle with this exact geometry in this pool.
+    pub fn geometry_id(&self) -> u64 {
+        self.geometry_id
+    }
+
+    /// As [`Bundle::shared_geometry`], for values independent of all fields excluded by
+    /// [`crate::hdf::H5::topology_difference`]. Never cache loss or roughness data here.
+    pub fn shared_topology<T: Any + Send + Sync, E>(
+        &self,
+        key: &str,
+        build: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E> {
+        match &self.topology_slots {
+            Some(slots) => slots.get(key, build),
+            None => self.shared(key, build),
+        }
+    }
+
+    /// Whether the same topology slots serve both bundles in this pool.
+    pub fn shares_topology_with(&self, other: &Bundle) -> bool {
+        matches!((&self.topology_slots, &other.topology_slots), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
     }
 
     /// Whether this bundle and `other` share the values of [`Bundle::shared_geometry`]: both

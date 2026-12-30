@@ -4,7 +4,8 @@
 //! `fjury`, `fsecant`, `fhll`, `fktab`, `fcharge`) and of the C++ headers of the same kernels that
 //! `swe_mode2_engine.cu` embeds. Rust never fuses a multiply and an add, so these give the bits
 //! of the headers built with `-ffp-contract=off` and of the CUDA kernels, which call
-//! `__dadd_rn` / `__dmul_rn`. The transcriptions are tested, not themselves proved.
+//! `__dadd_rn` / `__dmul_rn`. The transcriptions are tested, not themselves proved: a unit test
+//! compares the bits of their results with those of the headers.
 //!
 //! Do not reorder, fuse or reassociate anything here: the proofs are about these very sums.
 
@@ -422,6 +423,178 @@ mod tests {
         assert_eq!(hll::STILL, 7.888609052210118e-31);
         assert_eq!(pow2(0), 1.0);
         assert_eq!(pow2(10), 1024.0);
+    }
+
+    /// Folds the bits of results into one number.
+    struct Digest(u64);
+    impl Digest {
+        fn add(&mut self, value: u64) {
+            self.0 = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            self.0 ^= self.0 >> 32;
+        }
+        fn f(&mut self, value: f64) {
+            self.add(value.to_bits());
+        }
+    }
+
+    /// The result bits of every kernel over made-up inputs, many of them on the edge of a yes or a
+    /// no. The numbers come from the C++ headers in `cuda/mode2_proved`, which are copies of the
+    /// proved crates: `cuda/test_proved_copies.cpp` draws the same inputs and prints them. A new
+    /// number here means that the arithmetic of this file changed and is no longer the proved one.
+    /// Don't paste it in: change the proved crate and the header first (see `AGENTS.md`).
+    #[test]
+    fn the_transcriptions_give_the_bits_of_the_headers() {
+        let few = |rng: &mut Rng, n: u64| (rng.next() % n) as usize;
+        let mut got = Vec::new();
+
+        let (mut rng, mut d) = (Rng(1), Digest(0));
+        for _ in 0..20000 {
+            let faces = 1 + few(&mut rng, 7);
+            let scale = pow2(few(&mut rng, 80) as i64 - 40);
+            let dry = few(&mut rng, 5) == 0;
+            let volume = rng.unit() * scale * if dry { 0.0 } else { 1.0 };
+            let dt = 0.01 + rng.unit() * 5.0;
+            let [mut out, mut inn, mut theirs, mut other] = [[0.0; 7]; 4];
+            for k in 0..faces {
+                let closed = few(&mut rng, 3) == 0;
+                out[k] = rng.unit() * scale * if closed { 0.0 } else { 0.5 };
+                inn[k] = rng.unit() * scale;
+                theirs[k] = rng.unit();
+                other[k] = rng.unit();
+            }
+            let f = donor::donor_factor(volume, faces, &|k| out[k], dt);
+            d.f(f);
+            d.f(donor::new_volume(
+                volume,
+                f,
+                faces,
+                &|k| out[k],
+                &|k| other[k],
+                &|k| inn[k],
+                &|k| theirs[k],
+                dt,
+            ));
+        }
+        got.push(("fdonor", d.0));
+
+        let (mut rng, mut d, mut yes) = (Rng(2), Digest(0), 0);
+        for _ in 0..20000 {
+            let faces = 1 + few(&mut rng, 6);
+            let theta = 0.5 + rng.unit() * 0.5;
+            let (mut w, mut g) = ([0.0; 6], [0.0; 6]);
+            let (mut sum, mut least) = (0.0, 1.0);
+            for k in 0..faces {
+                w[k] = rng.unit();
+                g[k] = rng.unit();
+                sum += w[k];
+                least = if g[k] < least { g[k] } else { least };
+            }
+            let nudge = 1.0 + (few(&mut rng, 81) as f64 - 40.0) * pow2(-50);
+            let storage = sum / (theta * (1.0 + least)) * nudge;
+            let ok = jury::stable(faces, &|k| w[k], &|k| g[k], storage, theta);
+            yes += u32::from(ok);
+            d.add(u64::from(ok));
+        }
+        assert!(
+            (2000..18000).contains(&yes),
+            "{yes}: both answers are tried"
+        );
+        got.push(("fjury", d.0));
+
+        let (mut rng, mut d) = (Rng(3), Digest(0));
+        for _ in 0..20000 {
+            let a = rng.unit() * 10.0;
+            let level = few(&mut rng, 8) == 0;
+            let far = rng.unit() * 10.0;
+            let b = if level { a } else { far };
+            let straight = few(&mut rng, 2) == 0;
+            let deep = |z: f64| if z > 2.0 { z - 2.0 } else { 0.0 };
+            let (xa, xb) = (deep(a), deep(b));
+            let (ka, kb) = (1.7 * xa * xa, 1.7 * xb * xb);
+            d.f(secant::secant_area(
+                a,
+                b,
+                ka,
+                kb,
+                3.4 * xa,
+                3.4 * xb,
+                straight,
+            ));
+        }
+        got.push(("fsecant", d.0));
+
+        let (mut rng, mut d) = (Rng(4), Digest(0));
+        for _ in 0..20000 {
+            let mut side = || {
+                let area = rng.unit() * 9.0;
+                let u = (rng.unit() - 0.5) * 20.0;
+                let still = few(&mut rng, 4) == 0;
+                let wave = rng.unit() * if still { 0.0 } else { 6.0 };
+                (area, u, wave)
+            };
+            let (l, r) = (side(), side());
+            let (from_l, from_r) = hll::face(l.0, l.1, l.2, r.0, r.1, r.2);
+            d.f(from_l);
+            d.f(from_r);
+            d.f(hll::net(from_l, from_r));
+        }
+        got.push(("fhll", d.0));
+
+        let (mut rng, mut d) = (Rng(5), Digest(0));
+        for _ in 0..20000 {
+            let n = 1 + few(&mut rng, 12);
+            let (mut z, mut a, mut k) = ([0.0f32; 12], [0.0f32; 12], [0.0f64; 12]);
+            z[0] = (rng.unit() * 100.0) as f32;
+            for i in 1..n {
+                let twice = few(&mut rng, 9) == 0;
+                let rise = rng.unit() * if twice { 0.0 } else { 2.0 };
+                z[i] = (f64::from(z[i - 1]) + rise) as f32;
+                a[i] = (f64::from(a[i - 1]) + rng.unit() * 30.0) as f32;
+                let (z0, z1) = (f64::from(z[i - 1]), f64::from(z[i]));
+                let (a0, a1) = (f64::from(a[i - 1]), f64::from(a[i]));
+                k[i] = ktab::knot(z0, z1, a0, a1, k[i - 1]);
+            }
+            let width = rng.unit() * 50.0;
+            let (low, high) = (f64::from(z[0]), f64::from(z[n - 1]));
+            let eta = low - 1.0 + rng.unit() * (high - low + 2.0);
+            let p = ktab::look(&z[..n], &a[..n], &k[..n], width, eta);
+            d.f(p.area);
+            d.f(p.k);
+        }
+        got.push(("fktab", d.0));
+
+        let (mut rng, mut d, mut yes) = (Rng(6), Digest(0), 0);
+        for _ in 0..20000 {
+            let faces = 1 + few(&mut rng, 6);
+            let own = 0.01 + rng.unit() * 4.0;
+            let margin = rng.unit() * 0.9;
+            let (mut w, mut p, mut sum) = ([0.0; 6], [0.0; 6], 0.0);
+            for k in 0..faces {
+                w[k] = rng.unit() * 2.0;
+                p[k] = 0.01 + rng.unit() * 4.0;
+                sum += w[k] * (1.0 + p[k] / own);
+            }
+            let nudge = 1.0 + (few(&mut rng, 161) as f64 - 80.0) * pow2(-50);
+            let storage = sum / (4.0 * (1.0 - margin)) * nudge;
+            let ok = charge::charged(faces, &|k| w[k], &|k| p[k], own, storage, margin);
+            yes += u32::from(ok);
+            d.add(u64::from(ok));
+        }
+        assert!(
+            (2000..18000).contains(&yes),
+            "{yes}: both answers are tried"
+        );
+        got.push(("fcharge", d.0));
+
+        let want = [
+            ("fdonor", 0xf09f_feec_9ab4_9b06),
+            ("fjury", 0x2517_5416_0913_df60),
+            ("fsecant", 0x0bb8_341c_25bb_8c0a),
+            ("fhll", 0xd9aa_d9dd_7fa9_fead),
+            ("fktab", 0xd630_eef8_daf3_cc46),
+            ("fcharge", 0x6c98_78e8_09cc_0f9d),
+        ];
+        assert_eq!(got, want, "not the proved arithmetic any more");
     }
 
     #[test]

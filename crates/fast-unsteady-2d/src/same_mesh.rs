@@ -13,6 +13,8 @@
 //!   constant, open and within the gate height for the whole run ([`gate_disqualifiers`]);
 //! - with a gate, the water surface as the weir reference (`Use WS for Weir Reference = 1`), or on
 //!   a diffusion-wave plan the energy grade (`= 0`) behind the opt-in ([`ENERGY_REFERENCE`]);
+//! - beside one sluice gate group on a HEC-RAS 7.0 diffusion-wave plan, one outlet rating curve
+//!   against the head-water stage, behind the opt-in ([`OUTLET_CURVE`], `same_mesh_outlet`);
 //! - without gates, weir-equation overflow (`Use 2D for Overflow = 0`) over a broad crest with the
 //!   water surface as the weir reference (`same_mesh_weir`), and culvert groups beside either
 //!   overflow, in the barrel forms the 1D culvert implements (`same_mesh_culvert`);
@@ -20,16 +22,19 @@
 //! - a 2D-only diffusion-wave plan, or a 2D-only SWE-ELM plan whose connections have neither
 //!   gates nor culverts and overflow through the 2D equations.
 //!
-//! A breach of such a connection has its own refusal and opt-in, `plan.breach`
-//! (`same_mesh_breach`). Mode-32 bridges have their own (`crate::bridge`) and may stand beside
+//! A breach of such a connection has its own refusal key, `plan.breach` (`same_mesh_breach`),
+//! which the graded form needs no opt-in for (`crate::route::breach_by_default`). Mode-32 bridges have their own (`crate::bridge`) and may stand beside
 //! these connections.
 //!
-//! The form with a gate group runs by default ([`GATED_QUALIFIED`]); the form without one needs
-//! the opt-in [`UNQUALIFIED_KEY`].
+//! The form with a gate group runs by default ([`GATED_QUALIFIED`]). So does a connection without
+//! gates and culverts that overflows through the mesh, in the plan form of
+//! `crate::route::plan_fixed_step_gap`, also with gridded rain without a loss layer
+//! ([`UNGATED_QUALIFIED`]). Any other needs the opt-in [`UNQUALIFIED_KEY`].
 //!
 //! Default-off switches extend this route to prescribed user gate curves with weir-equation
 //! overflow. Other forms are refused with [`REFUSAL_KEY`] and a detail for each disqualifier.
 
+use crate::same_mesh_outlet::CurveRecord;
 use fast_unsteady_bundle::{Bundle, hdf::Value, ruleset::RuleSet};
 use std::collections::BTreeMap;
 
@@ -60,9 +65,14 @@ pub const GATE_RANGE_KEY: &str = "geometry.same_mesh_gate_range";
 /// its key instead of the generic `route.solve_rejected`.
 pub const STOP_KEYS: [&str; 2] = [CREST_ABOVE_LAST_KNOT_KEY, GATE_RANGE_KEY];
 
-/// Whether a connection without gates that fits the experimental form is admitted without the
-/// opt-in. It stays `false` until the form grades against HEC-RAS 7.0.2 on its qualifying models.
-pub const WEIR_ONLY_QUALIFIED: bool = false;
+/// The capability key of a connection without gates that runs without the opt-in. It has its own
+/// key because no accuracy-tier row counts one.
+pub const OVERFLOW_KEY: &str = "geometry.same_mesh_overflow";
+
+/// Whether a connection without gates that fits the experimental form can be admitted without the
+/// opt-in. On for mesh overflow without culverts in the graded plan form ([`ungated_reason`]):
+/// docs/same-mesh-connections.md, "Connections without gates".
+pub const UNGATED_QUALIFIED: bool = true;
 
 /// Whether a connection with one sluice gate group that fits the experimental form is admitted
 /// without the opt-in. On: stock BaldEagle p06 (120 h) and seven derived p03 plans, four of them
@@ -76,7 +86,7 @@ pub const fn default_admitted(gated: bool) -> bool {
     if gated {
         GATED_QUALIFIED
     } else {
-        WEIR_ONLY_QUALIFIED
+        UNGATED_QUALIFIED
     }
 }
 
@@ -475,6 +485,35 @@ fn connection_disqualifiers(
     out
 }
 
+/// The disqualifiers of the outlet rating curves `own` of one connection: HEC-RAS results cover
+/// one curve beside one sluice gate group with overflow through the 2D equations, on a HEC-RAS 7.0
+/// diffusion-wave plan (`same_mesh_outlet`).
+fn outlet_disqualifiers(
+    row: &ConnectionRow,
+    gates: &[GateRow],
+    plan: &PlanContext,
+    own: &[&CurveRecord],
+) -> Vec<String> {
+    let mut out: Vec<String> = own.iter().flat_map(|r| r.disqualifiers()).collect();
+    if own.len() > 1 {
+        out.push(format!("{} outlet rating curves (one only)", own.len()));
+    }
+    let sluice = matches!(gates, [gate] if gate.method == 0.0);
+    let compared = sluice
+        && row.gate_groups == Some(1.0)
+        && row.culvert_groups == Some(0.0)
+        && row.use_2d_for_overflow == Some(1.0)
+        && plan.ruleset == RuleSet::Hecras70;
+    if !own.is_empty() && !compared {
+        out.push(
+            "an outlet rating curve outside a HEC-RAS 7.0 connection with one sluice gate group, \
+             no culverts and overflow through the 2D equations"
+                .into(),
+        );
+    }
+    out
+}
+
 fn texts(value: Option<&Value>) -> Vec<String> {
     match value {
         Some(Value::Texts(v)) => v.clone(),
@@ -507,6 +546,30 @@ pub fn admitted_by_default(bundle: &Bundle) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// The names of the connections without gates admitted by default ([`OVERFLOW_KEY`]), in
+/// structure-table order.
+pub fn overflow_by_default(bundle: &Bundle) -> Result<Vec<String>, String> {
+    Ok(connections(bundle)?
+        .into_iter()
+        .filter(|c| !c.gated && c.admitted_by_default())
+        .map(|c| c.classified.name)
+        .collect())
+}
+
+/// For each connection that needs the opt-in and whose form a comparison showed to differ from
+/// HEC-RAS, its name and what differed. The other forms were compared and match, or were never
+/// compared.
+pub fn recorded_mismatches(bundle: &Bundle) -> Result<Vec<String>, String> {
+    Ok(connections(bundle)?
+        .into_iter()
+        .filter(|c| c.classified.is_qualified() && !c.admitted_by_default())
+        .filter_map(|c| {
+            c.mismatch
+                .map(|what| format!("{}: {what}", c.classified.name))
+        })
+        .collect())
+}
+
 /// Whether the plan has a same-mesh connection with gates, admitted or not.
 pub fn has_gated_connection(bundle: &Bundle) -> Result<bool, String> {
     Ok(connections(bundle)?.iter().any(|c| c.gated))
@@ -524,6 +587,8 @@ struct Connection {
     gated: bool,
     /// The form runs only with the opt-in, whatever [`default_admitted`] says for it.
     opt_in_only: bool,
+    /// What a comparison with HEC-RAS showed to differ for the form ([`mismatch`]).
+    mismatch: Option<&'static str>,
 }
 
 impl Connection {
@@ -533,11 +598,10 @@ impl Connection {
 }
 
 /// Why a gated connection needs the opt-in on a Courant plan that starts with an initial-condition
-/// ramp-up ([`initial_ramp`]). How native carries the gate flow through that warm-up is not
-/// established (a native takes one outer iteration per warm-up step once the gate flows; this
-/// engine iterates), and the small difference it leaves at time zero grows under Courant stepping:
-/// two derived BaldEagle p03 plans with Courant stepping miss L2 by up to 2.5 ft on six cells
-/// beside the gate, which the same plans on a fixed step do not (docs/same-mesh-connections.md).
+/// ramp-up ([`initial_ramp`]). The ramp itself is reproduced: after ramps of 0.5 to 20 h the start
+/// and the first output rows are those of HEC-RAS 7.0.2. Over 72 h, derived BaldEagle p03 with
+/// stock p06's Courant controls is still 0.017 ft off on two of 18,066 cells, near hours 37 and 49
+/// (docs/same-mesh-connections.md).
 pub const COURANT_AFTER_RAMP: &str = "a gated connection under Courant stepping after an initial-condition ramp-up is not graded at L2";
 
 /// Why a diffusion-wave connection whose weir or gate heads are set to the energy grade
@@ -552,10 +616,16 @@ pub const COURANT_AFTER_RAMP: &str = "a gated connection under Courant stepping 
 pub const ENERGY_REFERENCE: &str = "weir and gate heads from the energy grade (Use WS for Weir Reference = 0) run as water-surface heads, which HEC-RAS 7.0.2 takes for both settings on a diffusion-wave mesh";
 
 /// Why a gated connection of a HEC-RAS 6.6 plan that starts with an initial-condition ramp-up needs
-/// the opt-in, on a fixed step too: BaldEagle p03 differs from HEC-RAS 6.6 by up to 0.65 ft on three
-/// cells beside the gate, from the small difference that ramp-up leaves at time zero
+/// the opt-in, on a fixed step too: BaldEagle p03, the one such plan compared with HEC-RAS 6.6, is
+/// at L2 with the faer solver and 0.0126 ft off on one cell below the gate with oneMKL
 /// (docs/rulesets.md).
-pub const HECRAS_66_AFTER_RAMP: &str = "a gated connection of a HEC-RAS 6.6 plan after an initial-condition ramp-up is not at L2 against HEC-RAS 6.6";
+pub const HECRAS_66_AFTER_RAMP: &str = "a gated connection of a HEC-RAS 6.6 plan after an initial-condition ramp-up is not at L2 against HEC-RAS 6.6 with every solver";
+
+/// Why a gated connection with an outlet rating curve needs the opt-in: one model is the only
+/// plan of HEC-RAS origin compared with it, and its flow misses L2 there ([`mismatch`];
+/// docs/same-mesh-connections.md, "Outlet rating curve").
+pub const OUTLET_CURVE: &str =
+    "an outlet rating curve beside the gates is compared with HEC-RAS on one model";
 
 /// Why a connection that fits the form still needs the opt-in, if it does. `energy_reference`: its
 /// weir or gate heads are set to the energy grade ([`ENERGY_REFERENCE`]).
@@ -578,6 +648,65 @@ fn opt_in_reason(
         return Some(COURANT_AFTER_RAMP);
     }
     (energy_reference && !(gated && hecras66)).then_some(ENERGY_REFERENCE)
+}
+
+/// Why a connection without gates needs the opt-in, or `None` for the form that runs without it:
+/// mesh overflow over the crest alone, in a plan without `plan_gap`
+/// (`crate::route::plan_fixed_step_gap`) and without a gated same-mesh connection (`gate_beside`).
+fn ungated_reason(
+    row: &ConnectionRow,
+    plan_gap: Option<&'static str>,
+    gate_beside: bool,
+) -> Option<&'static str> {
+    if row.use_2d_for_overflow != Some(1.0) {
+        Some("overflow by the weir equation")
+    } else if !row.is_overflow_only() {
+        Some("with culverts")
+    } else if gate_beside {
+        Some("beside a gated connection in the same mesh")
+    } else {
+        plan_gap
+    }
+}
+
+/// What a comparison with HEC-RAS showed to differ for a form behind the opt-in, or `None`
+/// (docs/same-mesh-connections.md, docs/2d-breach.md). `reason` is its [`opt_in_reason`], and
+/// `pool_beside` says that the plan also joins a storage area to a 2D area. `outlet_curve` counts
+/// whatever the reason is, because another one (the energy grade) can come first.
+fn mismatch(
+    row: &ConnectionRow,
+    swe_elm: bool,
+    pool_beside: bool,
+    outlet_curve: bool,
+    reason: Option<&'static str>,
+) -> Option<&'static str> {
+    let weir_equation = row.use_2d_for_overflow == Some(0.0);
+    if reason == Some(COURANT_AFTER_RAMP) {
+        Some(
+            "a gated connection under Courant stepping after an initial ramp-up is up to \
+             0.017 ft off on two cells",
+        )
+    } else if reason == Some(HECRAS_66_AFTER_RAMP) {
+        Some(
+            "a gated connection of a HEC-RAS 6.6 plan after an initial ramp-up is up to \
+             0.0126 ft off on one cell beside the gate",
+        )
+    } else if outlet_curve {
+        Some(
+            "with an outlet rating curve beside the gates, flow is up to 0.64 % off, against a \
+             limit of 0.1 %",
+        )
+    } else if row.culvert_groups.is_some_and(|groups| groups > 0.0) {
+        Some("with culverts, up to 1.9 ft off in a few cells beside the connection")
+    } else if weir_equation && swe_elm {
+        Some("overflow by the weir equation on SWE-ELM is up to 5.4 ft off")
+    } else if weir_equation {
+        Some("overflow by the weir equation is up to 0.06 ft off in a few cells at the flood front")
+    } else if swe_elm && pool_beside {
+        Some("beside a storage-area connection on SWE-ELM, up to 7.4 ft off")
+    } else {
+        None
+    }
 }
 
 /// Whether some 2D area of the plan starts with an initial-condition ramp-up
@@ -689,6 +818,7 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
     } else {
         None
     };
+    let outlets = CurveRecord::read_all(h);
     let mut sidecar: Option<Result<String, String>> = None;
     let parameters = &bundle.summary.plan_parameters;
     let mut equation_sets = texts(parameters.get("2D Equation Set"));
@@ -701,12 +831,26 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
     };
     let courant = crate::adaptive::NativeCourantControls::read(h)?.is_some();
     let ramp = initial_ramp(parameters);
+    let plan_gap = crate::route::plan_fixed_step_gap(bundle, true)?;
+    let swe_elm = plan.equation_sets.iter().any(|set| set == "SWE-ELM");
+    let is_same_mesh = |item: &[String]| {
+        // A mode-32 bridge has its own refusal and opt-in (`crate::bridge::KEY`).
+        item[0] == "Connection"
+            && item[2] == "2D"
+            && item[4] == "2D"
+            && item[3] == item[5]
+            && item[1] != crate::bridge::MODE
+    };
+    let gate_beside = fields
+        .iter()
+        .enumerate()
+        .any(|(i, item)| is_same_mesh(item) && at(&gates, i).is_some_and(|groups| groups > 0.0));
+    let pool_beside = fields
+        .iter()
+        .any(|item| item[0] == "Connection" && (item[2] == "SA") != (item[4] == "SA"));
     let mut out = Vec::new();
     for (i, item) in fields.iter().enumerate() {
-        let same_mesh =
-            item[0] == "Connection" && item[2] == "2D" && item[4] == "2D" && item[3] == item[5];
-        // A mode-32 bridge has its own refusal and opt-in (`crate::bridge::KEY`).
-        if !same_mesh || item[1] == crate::bridge::MODE {
+        if !is_same_mesh(item) {
             continue;
         }
         let row = ConnectionRow {
@@ -731,6 +875,17 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
         let switches = crate::rule_switches::switches();
         let curve = curve_form(&row, &own, switches);
         let mut reasons = connection_disqualifiers(&row, &own, &plan, switches);
+        let mut outlet_curve = false;
+        match &outlets {
+            Ok(records) => {
+                let curves: Vec<_> = records.iter().filter(|r| r.structure == i).collect();
+                outlet_curve = !curves.is_empty();
+                reasons.extend(outlet_disqualifiers(&row, &own, &plan, &curves));
+            }
+            Err(error) => reasons.push(format!(
+                "the outlet rating curves are not readable: {error}"
+            )),
+        }
         // Culvert groups beside an ungated crest: the barrel forms the 1D culvert implements.
         if row.culvert_groups.is_some_and(|groups| groups > 0.0)
             && row.gate_groups == Some(0.0)
@@ -795,8 +950,17 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
         let energy_reference = !curve
             && row.use_ws_for_weir_reference == Some(0.0)
             && (gated || row.use_2d_for_overflow == Some(0.0));
-        let opt_in_reason = opt_in_reason(plan.ruleset, gated, energy_reference, ramp, courant);
-        let opt_in_only = row.has_empty_rc_family() || curve || opt_in_reason.is_some();
+        let mut opt_in_reason = opt_in_reason(plan.ruleset, gated, energy_reference, ramp, courant);
+        if !gated {
+            opt_in_reason = opt_in_reason.or(ungated_reason(&row, plan_gap, gate_beside));
+        }
+        if outlet_curve {
+            opt_in_reason = opt_in_reason.or(Some(OUTLET_CURVE));
+        }
+        // Every graded BaldEagle levee has the rating-curve flag set with no curve; no graded gate
+        // has.
+        let opt_in_only = (gated && row.has_empty_rc_family()) || curve || opt_in_reason.is_some();
+        let mismatch = mismatch(&row, swe_elm, pool_beside, outlet_curve, opt_in_reason);
         let classified = Classified {
             disqualifiers: reasons,
             name: row.name,
@@ -807,6 +971,7 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
             classified,
             gated,
             opt_in_only,
+            mismatch,
         });
     }
     Ok(out)
@@ -838,6 +1003,101 @@ mod tests {
             equation_sets: vec!["Diffusion Wave".into()],
             two_d_only: true,
             ruleset: RuleSet::Hecras70,
+        }
+    }
+
+    /// An outlet rating curve fits beside one sluice gate group with 2D overflow only.
+    #[test]
+    fn an_outlet_rating_curve_fits_only_beside_one_sluice_group() {
+        let curve = CurveRecord {
+            structure: 0,
+            station: 53.5,
+            by_flow: false,
+            curve: vec![[521.5, 0.0], [522.5, 2600.0]],
+        };
+        let gate = GateRow {
+            method: 0.0,
+            head_reference: 0.0,
+        };
+        let refused = |row: &ConnectionRow, gates: &[GateRow], plan: &PlanContext| {
+            outlet_disqualifiers(row, gates, plan, &[&curve])
+        };
+        let row = qualified_row();
+        assert!(refused(&row, &[gate], &dw_plan()).is_empty());
+        assert!(outlet_disqualifiers(&row, &[gate], &dw_plan(), &[]).is_empty());
+        let hecras66 = PlanContext {
+            ruleset: RuleSet::Hecras66,
+            ..dw_plan()
+        };
+        let ungated = ConnectionRow {
+            gate_groups: Some(0.0),
+            ..qualified_row()
+        };
+        let weir_equation = ConnectionRow {
+            use_2d_for_overflow: Some(0.0),
+            ..qualified_row()
+        };
+        let radial = GateRow {
+            method: 1.0,
+            head_reference: 0.0,
+        };
+        for reasons in [
+            refused(&row, &[gate], &hecras66),
+            refused(&ungated, &[], &dw_plan()),
+            refused(&weir_equation, &[gate], &dw_plan()),
+            refused(&row, &[radial], &dw_plan()),
+        ] {
+            assert_eq!(reasons.len(), 1, "{reasons:?}");
+            assert!(reasons[0].starts_with("an outlet rating curve outside"));
+        }
+        let two = outlet_disqualifiers(&row, &[gate], &dw_plan(), &[&curve, &curve]);
+        assert_eq!(two, ["2 outlet rating curves (one only)"]);
+    }
+
+    /// What was compared and differs is told apart from what matched or was never compared.
+    #[test]
+    fn a_recorded_difference_belongs_to_the_form_it_was_seen_in() {
+        let gated = qualified_row();
+        let levee = ConnectionRow {
+            gate_groups: Some(0.0),
+            ..qualified_row()
+        };
+        let weir = ConnectionRow {
+            use_2d_for_overflow: Some(0.0),
+            ..levee.clone()
+        };
+        let culvert = ConnectionRow {
+            culvert_groups: Some(1.0),
+            ..levee.clone()
+        };
+        let says = |row, swe, reason, text: &str| {
+            let found = mismatch(row, swe, false, false, reason);
+            assert!(found.is_some_and(|f| f.contains(text)), "{found:?}, {text}");
+        };
+        says(&gated, false, Some(COURANT_AFTER_RAMP), "Courant");
+        says(&gated, false, Some(HECRAS_66_AFTER_RAMP), "6.6");
+        says(&culvert, false, None, "culverts");
+        says(&weir, false, None, "0.06 ft");
+        says(&weir, true, None, "SWE-ELM");
+        let beside = mismatch(&levee, true, true, false, None);
+        assert!(beside.is_some_and(|what| what.contains("storage-area")));
+        assert_eq!(mismatch(&levee, false, true, false, None), None);
+        // An outlet rating curve is told whatever reason comes first.
+        for reason in [OUTLET_CURVE, ENERGY_REFERENCE] {
+            let found = mismatch(&gated, false, false, true, Some(reason));
+            assert!(
+                found.is_some_and(|what| what.contains("0.64 %")),
+                "{reason}"
+            );
+        }
+        // The energy reference matches, Courant steps were never compared, and SWE-ELM matches
+        // after time zero.
+        for (row, swe, reason) in [
+            (&gated, false, Some(ENERGY_REFERENCE)),
+            (&levee, false, Some("with Courant stepping")),
+            (&levee, true, None),
+        ] {
+            assert_eq!(mismatch(row, swe, false, false, reason), None);
         }
     }
 
@@ -877,6 +1137,7 @@ mod tests {
             classified: c,
             gated: true,
             opt_in_only: true,
+            mismatch: None,
         };
         assert!(!connection.admitted_by_default());
     }
@@ -945,17 +1206,48 @@ mod tests {
     /// Flipping either constant changes what runs by default: that needs a HEC-RAS comparison, so
     /// the flip must change this test with it.
     #[test]
-    fn only_the_gated_form_is_admitted_by_default() {
+    fn both_forms_can_be_admitted_by_default() {
         let both = [default_admitted(false), default_admitted(true)];
-        assert_eq!(both, [false, true]);
+        assert_eq!(both, [true, true]);
         let connection = |gated, opt_in_only| Connection {
             classified: classified(&qualified_row(), &[SLUICE], &dw_plan()),
             gated,
             opt_in_only,
+            mismatch: None,
         };
         assert!(connection(true, false).admitted_by_default());
         assert!(!connection(true, true).admitted_by_default());
-        assert!(!connection(false, false).admitted_by_default());
+        assert!(connection(false, false).admitted_by_default());
+        assert!(!connection(false, true).admitted_by_default());
+    }
+
+    /// Without gates, only mesh overflow over the crest alone runs by default, in the graded plan
+    /// form and away from a gate.
+    #[test]
+    fn an_ungated_connection_runs_by_default_only_in_the_graded_form() {
+        let levee = ConnectionRow {
+            gate_groups: Some(0.0),
+            use_rc_family: Some(1.0),
+            ..qualified_row()
+        };
+        assert_eq!(ungated_reason(&levee, None, false), None);
+        let gap = Some("with precipitation");
+        assert_eq!(ungated_reason(&levee, gap, false), gap);
+        assert!(ungated_reason(&levee, None, true).is_some());
+        for overflow in [Some(0.0), None] {
+            let weir = ConnectionRow {
+                use_2d_for_overflow: overflow,
+                ..levee.clone()
+            };
+            assert!(ungated_reason(&weir, None, false).is_some());
+        }
+        for culverts in [Some(1.0), None] {
+            let culvert = ConnectionRow {
+                culvert_groups: culverts,
+                ..levee.clone()
+            };
+            assert!(ungated_reason(&culvert, None, false).is_some());
+        }
     }
 
     /// BaldEagle p03 (no breach): ogee crest, 2D overflow, one sluice group.
@@ -970,8 +1262,8 @@ mod tests {
         );
     }
 
-    /// A set rating-curve flag with no curve fits the experimental form, and only that form: it
-    /// is refused without the opt-in even where the form would be admitted by default.
+    /// A set rating-curve flag with no curve fits the experimental form. With a gate it is refused
+    /// without the opt-in even where the form would be admitted by default.
     #[test]
     fn an_empty_rating_curve_family_runs_only_with_the_opt_in() {
         let row = ConnectionRow {
@@ -983,14 +1275,13 @@ mod tests {
         let c = classified(&row, &[SLUICE], &dw_plan());
         assert!(c.is_qualified(), "{:?}", c.disqualifiers);
         assert_eq!(c.key(), UNQUALIFIED_KEY);
-        for gated in [false, true] {
-            let connection = Connection {
-                classified: c.clone(),
-                gated,
-                opt_in_only: row.has_empty_rc_family(),
-            };
-            assert!(!connection.admitted_by_default());
-        }
+        let connection = Connection {
+            classified: c,
+            gated: true,
+            opt_in_only: row.has_empty_rc_family(),
+            mismatch: None,
+        };
+        assert!(!connection.admitted_by_default());
         assert!(!qualified_row().has_empty_rc_family());
         let with_curves = ConnectionRow {
             rc_count: Some(1.0),

@@ -79,7 +79,8 @@ pub struct Record {
     pub lateral: bool,
     pub final_width: f32,
     pub final_invert: f32,
-    pub side_slope: f32,
+    pub left_slope: f32,
+    pub right_slope: f32,
     pub trigger: f32,
     pub formation_seconds: f64,
     pub table: Table,
@@ -95,7 +96,8 @@ impl Record {
             extent: self.final_width.max(crest - self.final_invert),
             final_width: self.final_width,
             final_invert: self.final_invert,
-            side_slope: self.side_slope,
+            left_slope: self.left_slope,
+            right_slope: self.right_slope,
             trigger: self.trigger,
             formation_seconds: self.formation_seconds,
             piping: self.pipe_center.is_some(),
@@ -157,7 +159,8 @@ pub fn read_records(sidecar: &str) -> Result<Vec<Record>, String> {
         {
             return Err("unsupported breach controls or progression".into());
         }
-        let side_slope = number(geometry[3])?;
+        let left_slope = number(geometry[3])?;
+        let right_slope = number(geometry[4])?;
         let record = Record {
             node: identity[0]
                 .parse()
@@ -174,7 +177,8 @@ pub fn read_records(sidecar: &str) -> Result<Vec<Record>, String> {
             lateral: identity[12] == "2",
             final_width: number(geometry[0])?,
             final_invert: number(geometry[1])?,
-            side_slope,
+            left_slope,
+            right_slope,
             trigger: number(timing[0])?,
             formation_seconds: 3600.0 * f64::from(number(timing[2])?),
             table: Table::new(points)?,
@@ -182,8 +186,8 @@ pub fn read_records(sidecar: &str) -> Result<Vec<Record>, String> {
         if record.node == 0
             || record.station < 0.0
             || record.final_width <= 0.0
-            || side_slope < 0.0
-            || side_slope != number(geometry[4])?
+            || left_slope < 0.0
+            || right_slope < 0.0
             || record.weir_coefficient <= 0.0
             || record.formation_seconds <= 0.0
             // A pipe centred on the final invert (BaldEagleDamBrk p01, Upper Levee) grows up from
@@ -224,7 +228,8 @@ fn number(field: &str) -> Result<f32, String> {
 pub struct Opening {
     pub width: f32,
     pub bottom: f32,
-    pub side_slope: f32,
+    pub left_slope: f32,
+    pub right_slope: f32,
     pub top: Option<f32>,
 }
 
@@ -235,7 +240,8 @@ pub struct Growth {
     extent: f32,
     pub final_width: f32,
     pub final_invert: f32,
-    pub side_slope: f32,
+    pub left_slope: f32,
+    pub right_slope: f32,
     pub trigger: f32,
     pub formation_seconds: f64,
     piping: bool,
@@ -268,7 +274,8 @@ impl Progress {
 #[derive(Debug, Clone, Copy)]
 struct OpenGrowth {
     invert_rate: f32,
-    slope_rate: f32,
+    left_slope_rate: f32,
+    right_slope_rate: f32,
 }
 
 impl Growth {
@@ -336,7 +343,8 @@ impl Growth {
             Opening {
                 width: self.final_width,
                 bottom: self.final_invert,
-                side_slope: self.side_slope,
+                left_slope: self.left_slope,
+                right_slope: self.right_slope,
                 top: None,
             }
         } else {
@@ -354,17 +362,22 @@ impl Growth {
                 Opening {
                     width,
                     bottom: (self.start - state.lower_offset).max(self.final_invert),
-                    side_slope: self.side_slope,
+                    left_slope: self.left_slope,
+                    right_slope: self.right_slope,
                     top: None,
                 }
             } else if let Some(growth) = state.open_growth {
                 state.lower_offset += growth.invert_rate * erosion_hours;
-                let previous_slope = state.opening.map_or(0.0, |opening| opening.side_slope);
+                let [previous_left, previous_right] = state.opening.map_or([0.0; 2], |opening| {
+                    [opening.left_slope, opening.right_slope]
+                });
                 Opening {
                     width,
                     bottom: (self.start - state.lower_offset).max(self.final_invert),
-                    side_slope: (previous_slope + growth.slope_rate * erosion_hours)
-                        .min(self.side_slope),
+                    left_slope: (previous_left + growth.left_slope_rate * erosion_hours)
+                        .min(self.left_slope),
+                    right_slope: (previous_right + growth.right_slope_rate * erosion_hours)
+                        .min(self.right_slope),
                     top: None,
                 }
             } else {
@@ -390,7 +403,8 @@ impl Growth {
                     let remaining = hours * (1.0 - reached);
                     state.open_growth = Some(OpenGrowth {
                         invert_rate: (bottom - self.final_invert) / remaining,
-                        slope_rate: self.side_slope / remaining,
+                        left_slope_rate: self.left_slope / remaining,
+                        right_slope_rate: self.right_slope / remaining,
                     });
                     None
                 } else {
@@ -399,7 +413,8 @@ impl Growth {
                 Opening {
                     width,
                     bottom,
-                    side_slope: 0.0,
+                    left_slope: 0.0,
+                    right_slope: 0.0,
                     top,
                 }
             }
@@ -499,6 +514,11 @@ pub(crate) fn cut_crest(
     let half = 0.5 * opening.width;
     // Where the side that leaves the bottom toward `sign` meets the crest.
     let meet = |sign: f32| {
+        let slope = if sign < 0.0 {
+            opening.left_slope
+        } else {
+            opening.right_slope
+        };
         let toe = station + sign * half;
         let rim = |&[[x0, z0], [x1, z1]]: &[[f32; 2]; 2]| {
             if x1 <= x0 {
@@ -506,11 +526,10 @@ pub(crate) fn cut_crest(
             }
             let grade = (z1 - z0) / (x1 - x0);
             let x = if grade == 0.0 {
-                station + sign * (half + opening.side_slope * (z0 - opening.bottom))
+                station + sign * (half + slope * (z0 - opening.bottom))
             } else {
                 let level = z0 + grade * (toe - x0);
-                toe + sign * (opening.side_slope * (level - opening.bottom))
-                    / (1.0 - sign * opening.side_slope * grade)
+                toe + sign * (slope * (level - opening.bottom)) / (1.0 - sign * slope * grade)
             };
             let outside = (x - toe) * sign >= 0.0;
             (outside && x0 <= x && x <= x1).then_some([x, z0 + grade * (x - x0)])
@@ -643,9 +662,10 @@ mod tests {
         assert!(read_records(&good).is_ok());
         for bad in [
             good.replace("Hydrograph Data", "       1       1"),
-            // A time trigger, unequal side slopes, a falling table and a low trigger.
+            // A time trigger, negative side slopes, a falling table and a low trigger.
             good.replace("     620       T       F", "     620       F       T"),
-            good.replace("      .5      .5       T", "      .5      .4       T"),
+            good.replace("      .5      .5       T", "     -.1      .5       T"),
+            good.replace("      .5      .5       T", "      .5     -.1       T"),
             good.replace("     .75    .854", "     .75    .754"),
             good.replace("   676.8", "     600"),
             sidecar(&[lateral().replace("       2              ", "       2     560      ")]),
@@ -653,6 +673,21 @@ mod tests {
             assert_ne!(bad, good);
             assert!(read_records(&bad).is_err(), "{bad}");
         }
+        // Unequal non-negative side slopes are read in [left, right] order.
+        let unequal =
+            read_records(&good.replace("      .5      .5       T", "     .25     .75       T"))
+                .unwrap();
+        assert_eq!(
+            (unequal[0].left_slope, unequal[0].right_slope),
+            (0.25, 0.75)
+        );
+        let zero_left =
+            read_records(&good.replace("      .5      .5       T", "       0      .6       T"))
+                .unwrap();
+        assert_eq!(
+            (zero_left[0].left_slope, zero_left[0].right_slope),
+            (0.0, 0.6)
+        );
     }
 
     /// BaldEagleDamBrk 2D p17, HEC-RAS 7.0.2, one-minute rows from 180,840 s.
@@ -681,7 +716,10 @@ mod tests {
                 .advance(&mut progress, end / 3600.0, 60.0, 573.101)
                 .unwrap();
             assert_eq!([opening.width, opening.bottom], [width, bottom]);
-            assert_eq!((opening.side_slope, opening.top), (0.1, None));
+            assert_eq!(
+                (opening.left_slope, opening.right_slope, opening.top),
+                (0.1, 0.1, None)
+            );
         }
         assert_eq!(progress.started_at, Some(180_780.0));
     }
@@ -720,9 +758,13 @@ mod tests {
             near(rows[step].top.unwrap(), top);
         }
         assert!(rows[32].top.is_some());
-        assert_eq!((rows[33].top, rows[33].side_slope), (None, 0.0));
+        assert_eq!(
+            (rows[33].top, rows[33].left_slope, rows[33].right_slope),
+            (None, 0.0, 0.0)
+        );
         assert_eq!((rows[34].width, rows[34].bottom), (12.0, 618.0));
-        near(rows[34].side_slope, 0.003_401_366);
+        near(rows[34].left_slope, 0.003_401_366);
+        near(rows[34].right_slope, 0.003_401_366);
     }
 
     #[test]
@@ -773,7 +815,10 @@ mod tests {
         }
         assert!(even > 0 && upward > 0);
         let open = progress.opening().unwrap();
-        assert_eq!((open.top, open.side_slope, open.bottom), (None, 0.0, 585.0));
+        assert_eq!(
+            (open.top, open.left_slope, open.right_slope, open.bottom),
+            (None, 0.0, 0.0, 585.0)
+        );
     }
 
     /// The Upper Levee of stock BaldEagleDamBrk p01: a pipe centred on the 565 ft final invert,
@@ -813,7 +858,8 @@ mod tests {
         let opening = Opening {
             width: 20.0,
             bottom: 600.0,
-            side_slope: 0.5,
+            left_slope: 0.5,
+            right_slope: 0.5,
             top: None,
         };
         let cut = cut_crest(&level, 5250.0, opening).unwrap();
@@ -823,8 +869,33 @@ mod tests {
         assert_eq!(cut.spans[4], [[5260.0, 600.0], [5301.5, 683.0]]);
         assert_eq!(cut.spans[5], [[5301.5, 683.0], [6980.0, 683.0]]);
 
+        let asymmetric = Opening {
+            left_slope: 0.25,
+            right_slope: 0.75,
+            ..opening
+        };
+        let cut = cut_crest(&level, 5250.0, asymmetric).unwrap();
+        assert_eq!(cut.breach, 2..5);
+        assert_eq!(cut.spans[2], [[5219.25, 683.0], [5240.0, 600.0]]);
+        assert_eq!(cut.spans[4], [[5260.0, 600.0], [5322.25, 683.0]]);
+
+        let vertical_left = Opening {
+            left_slope: 0.0,
+            right_slope: 0.6,
+            ..opening
+        };
+        let cut = cut_crest(&level, 5250.0, vertical_left).unwrap();
+        assert_eq!(
+            &cut.spans[cut.breach],
+            &[
+                [[5240.0, 600.0], [5260.0, 600.0]],
+                [[5260.0, 600.0], [5309.8, 683.0]],
+            ]
+        );
+
         let vertical = Opening {
-            side_slope: 0.0,
+            left_slope: 0.0,
+            right_slope: 0.0,
             ..opening
         };
         let cut = cut_crest(&level, 5250.0, vertical).unwrap();
@@ -835,11 +906,47 @@ mod tests {
 
         // A crest that falls one foot in ten: each side ends on both lines.
         let sloping = [[[0.0, 700.0], [1000.0, 600.0]]];
-        let cut = cut_crest(&sloping, 500.0, opening).unwrap();
-        for [x, z] in [cut.spans[1][0], cut.spans[3][1]] {
-            assert!((z - (700.0 - 0.1 * x)).abs() < 1e-3);
-            assert!((z - (600.0 + ((x - 500.0).abs() - 10.0) / 0.5)).abs() < 1e-3);
+        let cut = cut_crest(&sloping, 500.0, asymmetric).unwrap();
+        let ([xl, zl], [xr, zr]) = (cut.spans[1][0], cut.spans[3][1]);
+        assert!((zl - (700.0 - 0.1 * xl)).abs() < 1e-3);
+        assert!((zl - (600.0 + ((500.0 - xl) - 10.0) / 0.25)).abs() < 1e-3);
+        assert!((zr - (700.0 - 0.1 * xr)).abs() < 1e-3);
+        assert!((zr - (600.0 + ((xr - 500.0) - 10.0) / 0.75)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn unequal_side_slopes_grow_independently_for_piping_and_overtopping() {
+        let over = lateral().replace("      .1      .1       F", "     .25     .75       F");
+        let growth = read_records(&sidecar(&[over])).unwrap()[0].growth(573.7345);
+        let mut progress = Progress::default();
+        let opening = growth
+            .advance(&mut progress, 180_840.0 / 3600.0, 60.0, 573.101)
+            .unwrap();
+        assert_eq!((opening.left_slope, opening.right_slope), (0.25, 0.75));
+
+        let pipe = inline().replace("      .5      .5       T", "     .25     .75       T");
+        let growth = read_records(&sidecar(&[pipe])).unwrap()[0].growth(683.0);
+        let mut progress = Progress::default();
+        let mut collapsed = false;
+        let mut grew = false;
+        for step in 1..400 {
+            let end = 1000.0 + 20.0 * step as f32;
+            let opening = growth
+                .advance(&mut progress, end / 3600.0, 20.0, 677.0)
+                .unwrap();
+            if opening.top.is_some() {
+                assert_eq!((opening.left_slope, opening.right_slope), (0.0, 0.0));
+            } else if !collapsed {
+                collapsed = true;
+                assert_eq!((opening.left_slope, opening.right_slope), (0.0, 0.0));
+            } else if opening.left_slope < 0.25 {
+                grew = true;
+                assert!((opening.right_slope - 3.0 * opening.left_slope).abs() < 1e-6);
+            }
         }
+        assert!(collapsed && grew);
+        let done = progress.opening().unwrap();
+        assert_eq!((done.left_slope, done.right_slope), (0.25, 0.75));
     }
 
     #[test]
@@ -847,7 +954,8 @@ mod tests {
         let opening = Opening {
             width: 20.0,
             bottom: 600.0,
-            side_slope: 0.5,
+            left_slope: 0.5,
+            right_slope: 0.5,
             top: None,
         };
         let gap = [

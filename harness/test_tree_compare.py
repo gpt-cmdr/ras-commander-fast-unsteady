@@ -43,6 +43,13 @@ class NormaliseMessages(unittest.TestCase):
         b = tc.normalise_messages(text("95.2", extra=" (sequential)"))
         self.assertNotEqual(a, b)
 
+    def test_provenance_banner_is_stripped(self):
+        banner = (b"[ras-commander-fast-unsteady 0.7.0 | solver=faer | target=host | "
+                  b"physics=hecras-702 | tier=unqualified (EXPERIMENTAL)]\r\n"
+                  b"*** EXPERIMENTAL / UNQUALIFIED RUN *** (unqualified=[x], corrections=[])\r\n")
+        self.assertEqual(tc.normalise_messages(banner + text("95.2")),
+                         tc.normalise_messages(text("95.2")))
+
     def test_a_line_that_only_starts_like_wall_time_is_not_masked_elsewhere(self):
         a = tc.normalise_messages(b"Note: Engine wall time (s): 1\r\n")
         b = tc.normalise_messages(b"Note: Engine wall time (s): 2\r\n")
@@ -199,6 +206,26 @@ class ClassifyPairs(unittest.TestCase):
         row = tc.classify(a, b)
         self.assertEqual(row["status"], tc.DIFFERS, row)
         self.assertEqual(row["diffs"], [f"data {MESSAGES}"])
+
+    def test_fast_unsteady_attrs_are_ignored(self):
+        a = self.write("a.hdf", text("95.2"))
+        b = self.write("b.hdf", text("95.2"))
+        with h5py.File(b, "a") as f:
+            f["Results"].attrs["Fast Unsteady Solver"] = b"faer"
+            f["Results"].attrs["Fast Unsteady Provenance"] = b"{}"
+        row = tc.classify(a, b)
+        self.assertEqual(row["status"], tc.WALL_ONLY, row)
+
+    def test_rtf_and_compute_processes_are_ignored(self):
+        a = self.write("a.hdf", text("95.2"))
+        b = self.write("b.hdf", text("95.2"))
+        with h5py.File(b, "a") as f:
+            f.create_dataset("Results/Summary/Compute Messages (rtf)",
+                             data=np.array(b"{\\rtf1 x}", dtype="S8"))
+            f.create_dataset("Results/Summary/Compute Processes",
+                             data=np.zeros(1, dtype=[("Process", "S4")]))
+        row = tc.classify(a, b)
+        self.assertEqual(row["status"], tc.WALL_ONLY, row)
 
     def test_other_dataset_still_differs(self):
         a = self.write("a.hdf", text("95.2"))

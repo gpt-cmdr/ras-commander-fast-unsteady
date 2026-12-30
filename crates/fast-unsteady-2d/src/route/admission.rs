@@ -15,7 +15,7 @@
 
 use super::{Backend, Engine, ExecutionTarget, Refusal, STRUCTURES, refusal, rows};
 use fast_unsteady_bundle::Bundle;
-use fast_unsteady_results::time::{parse_datetime, parse_interval};
+use fast_unsteady_results::time::{StepInterval, parse_datetime};
 
 /// An opt-in that waives one refusal tagged with it (see [`Refusal::gate`]).
 ///
@@ -254,8 +254,9 @@ impl FeatureCombo {
 /// A combined cell may be `true` only when each component cell is (tested). Combined cells belong
 /// to the integration owner, who flips them with the whole-plan comparison.
 pub mod structures {
-    /// Same-mesh weir-only connection with gridded rain.
-    pub const SAME_MESH_WEIR_RAIN: bool = false;
+    /// Same-mesh weir-only connection with gridded rain (eight derived Chippewa_2D plans and a
+    /// 138,005-cell rain model, docs/same-mesh-connections.md, "Rain").
+    pub const SAME_MESH_WEIR_RAIN: bool = true;
     /// Same-mesh weir-only connection with Courant stepping.
     pub const SAME_MESH_WEIR_COURANT: bool = false;
     /// Same-mesh weir-only connection with rain and Courant stepping (integration owner).
@@ -493,11 +494,12 @@ pub fn straddling_step(
     let (Ok(start), Ok(end), Ok(step)) = (
         parse_datetime(&plan.simulation_start),
         parse_datetime(&plan.simulation_end),
-        parse_interval(&plan.computation_interval),
+        StepInterval::parse(&plan.computation_interval),
     ) else {
         return Ok(None);
     };
-    let found = crate::precipitation::fixed_step_straddle(&bundle.h5, start, step, end - start)?;
+    let found =
+        crate::precipitation::fixed_step_straddle(&bundle.h5, start, step.seconds(), end - start)?;
     Ok(found.map(|(begin, end, record)| {
         super::refusal_gated(
             STRADDLING_STEP,
@@ -645,15 +647,16 @@ mod admission_tests {
     }
 
     /// Nothing is admitted until a slot flips its own cell with a passing native comparison: only
-    /// the gated same-mesh cells have one. The pooled forms and every other structure have no
-    /// cell at all.
+    /// the gated same-mesh cells and rain on a weir-only one have it. The pooled forms and every
+    /// other structure have no cell at all.
     #[test]
-    fn only_the_gated_same_mesh_cells_are_on() {
+    fn only_the_compared_same_mesh_cells_are_on() {
         for form in StructureForm::ALL {
             for combo in COMBOS {
                 assert_eq!(
                     cell(form, combo),
-                    form == StructureForm::SameMeshGated,
+                    form == StructureForm::SameMeshGated
+                        || (form, combo) == (StructureForm::SameMeshWeirOnly, FeatureCombo::Rain),
                     "{form:?} {combo:?}"
                 );
             }

@@ -443,6 +443,11 @@ impl Pool {
 }
 
 impl PoolState {
+    /// The stage after `change`, before the floor at the pool's bottom, which hides a NaN.
+    fn stage_after(&self, change: f32) -> f32 {
+        (self.precise_stage + f64::from(change)) as f32
+    }
+
     /// Book a flow into the pool; a negative one leaves it.
     fn add_flow(&mut self, flow: f32) {
         if flow >= 0.0 {
@@ -760,6 +765,26 @@ impl<'a> PoolRun<'a> {
         for &(i, _) in &self.coupled_rows {
             self.states[i].dz *= 0.5;
         }
+    }
+
+    /// Whether the stages stay finite when [`Self::update_deltas`] applies `x`.
+    pub(crate) fn update_is_finite(&self, x: &[f32], first: bool) -> bool {
+        self.coupled_rows.iter().all(|&(i, row)| {
+            let state = &self.states[i];
+            let dz = x[row - 1];
+            let change = if first {
+                dz
+            } else {
+                state.dz + crate::engine::RELAX * dz
+            };
+            dz.is_finite() && state.stage_after(change).is_finite()
+        })
+    }
+
+    /// Whether [`Self::commit_coupled_stages`] would accept finite stages.
+    pub(crate) fn changes_are_finite(&self) -> bool {
+        let mut states = self.coupled_rows.iter().map(|&(i, _)| &self.states[i]);
+        states.all(|state| state.stage_after(state.dz).is_finite())
     }
 
     pub(crate) fn save(&mut self) {

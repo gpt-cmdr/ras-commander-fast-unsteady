@@ -15,8 +15,8 @@
 //!   model start, the only one the warm-up reads;
 //! * `Meteorology`, which the warm-up does not read (`preconditions` refuses rain in it).
 //!
-//! The mesh and its tables are not in the record: the pool compares the `Geometry` groups
-//! themselves. The starting state the run built is, so anything else that shapes it counts too.
+//! The exact geometry identity guards the ensemble-wide GPU prefix as well as the CPU
+//! snapshot. A common mesh alone does not imply the same roughness or loss tables.
 //!
 //! Every form whose warm-up carries more state than the snapshot, or whose solver may answer
 //! from its own history, takes its own warm-up ([`Warmup::Own`] names the reason).
@@ -29,7 +29,7 @@ use fast_unsteady_bundle::Bundle;
 use fast_unsteady_results::twod::AreaIteration;
 
 /// Changes when the record or the snapshot changes meaning.
-const SCHEMA: &[u8] = b"fast-unsteady-warmup-fork/v1";
+const SCHEMA: &[u8] = b"fast-unsteady-warmup-fork/v2";
 
 /// Attributes of `Plan Data/Plan Information` that name the plan and set nothing in the solve.
 const LABELS: [&str; 8] = [
@@ -60,7 +60,7 @@ pub(crate) struct Transition {
     /// Warm-up steps taken before the first event step: the fork stands after the last one.
     pub steps: usize,
     pub step_seconds: f64,
-    pub ramp_hours: f32,
+    pub ramp_hours: f64,
     pub stage_tolerance: f64,
     pub volume_tolerance: f64,
     pub maximum_sweeps: usize,
@@ -88,6 +88,7 @@ impl Manifest {
         }
         let mut out = Writer::default();
         out.bytes(SCHEMA);
+        out.u64(bundle.geometry_id());
         transition.write(&mut out);
         // Process-wide settings and the parsed controls. `Debug` prints a float's shortest exact
         // form, so equal text is equal bits.
@@ -131,7 +132,7 @@ impl Transition {
         } = self;
         out.u64(steps as u64);
         out.f64(step_seconds);
-        out.u64(u64::from(ramp_hours.to_bits()));
+        out.f64(ramp_hours);
         out.f64(stage_tolerance);
         out.f64(volume_tolerance);
         out.u64(maximum_sweeps as u64);

@@ -63,6 +63,11 @@ fn every_evidence_row_has_one_entry_in_order() {
     for (index, (evidence_row, native_row)) in evidence.iter().zip(&native).enumerate() {
         let number = index as u64 + 1;
         assert_eq!(
+            evidence_row["row"].as_u64(),
+            Some(number),
+            "evidence row {number}"
+        );
+        assert_eq!(
             native_row["row"].as_u64(),
             Some(number),
             "entries run 1..n in evidence.json order"

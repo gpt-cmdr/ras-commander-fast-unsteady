@@ -18,6 +18,7 @@ mod lateral_weir;
 mod storage;
 pub use lateral_pool::LateralPoolValues;
 pub use lateral_weir::{LateralWeirSeries, LateralWeirValues};
+pub mod dss_records;
 pub mod si;
 pub mod time;
 pub mod twod;
@@ -29,6 +30,7 @@ pub use storage::{
 };
 
 use fast_unsteady_bundle::BundleSummary;
+use fast_unsteady_h5::H5Type;
 use fast_unsteady_h5::build::*;
 use fast_unsteady_h5::{Attr, Dataset, File};
 
@@ -38,6 +40,8 @@ pub const PLACEHOLDER_ATTR: &str = "Fast Unsteady Placeholder";
 pub const PRODUCER_ATTR: &str = "Fast Unsteady Producer";
 /// Attribute on `Results/Unsteady` listing the applied native-defect corrections.
 pub const CORRECTIONS_ATTR: &str = "Fast Unsteady Corrections";
+/// The steps that did not converge and were taken in smaller pieces.
+pub const REDONE_STEPS_ATTR: &str = "Fast Unsteady Redone Steps";
 /// Attribute on `Results/Unsteady/Summary` listing experimental features used under opt-in.
 pub const UNQUALIFIED_FEATURES_ATTR: &str = "Fast Unsteady Unqualified Features Used";
 /// Attribute on `Results/Unsteady/Summary` listing the assumption switches the run read, which are
@@ -47,6 +51,24 @@ pub const ASSUMPTION_SWITCHES_ATTR: &str = "Fast Unsteady Assumption Switches";
 pub const RAIN_SCALE_ATTR: &str = "Fast Unsteady Rain Scale";
 /// Attribute on `Results/Unsteady/Summary` naming the physics, when it was not HEC-RAS 7.0.2.
 pub const PHYSICS_ATTR: &str = "Fast Unsteady Physics";
+/// Permanent attribute on `Results/Unsteady`: the solver that ran (every computed run).
+pub const SOLVER_ATTR: &str = "Fast Unsteady Solver";
+/// Permanent attribute on `Results/Unsteady`: where the run stepped (`host`/`cuda-resident`).
+pub const EXECUTION_TARGET_ATTR: &str = "Fast Unsteady Execution Target";
+/// Permanent attribute on `Results/Unsteady`: the accuracy tier (`L1`/`L2`/`unqualified`).
+pub const ACCURACY_TIER_ATTR: &str = "Fast Unsteady Accuracy Tier";
+/// Permanent attribute on `Results/Unsteady`: compact key-sorted JSON provenance of the run.
+pub const PROVENANCE_ATTR: &str = "Fast Unsteady Provenance";
+/// Path of the compute-messages text dataset.
+pub const COMPUTE_MESSAGES: &str = "Results/Summary/Compute Messages (text)";
+/// Path of the RTF twin the HEC-RAS GUI runtime-messages viewer reads.
+pub const COMPUTE_MESSAGES_RTF: &str = "Results/Summary/Compute Messages (rtf)";
+/// Path of the compound compute-process table RAS Commander reads for runtime data.
+pub const COMPUTE_PROCESSES: &str = "Results/Summary/Compute Processes";
+/// Opening of the standard one-line tag that heads the compute messages of a computed
+/// run: `[ras-commander-fast-unsteady <version> | solver=.. | target=.. | physics=.. |
+/// tier=..]`, the same tag RAS Commander writes into a plan description.
+pub const BANNER_PREFIX: &str = "[ras-commander-fast-unsteady ";
 pub const PRODUCER: &str = concat!("ras-commander-fast-unsteady ", env!("CARGO_PKG_VERSION"));
 pub const PLACEHOLDER_SOLUTION: &str =
     "PLACEHOLDER - fast-unsteady P0 skeleton, no hydraulics computed";
@@ -80,6 +102,18 @@ pub struct RunMarks<'a> {
     pub rain_scale: Option<f64>,
     /// The physics, when it was not HEC-RAS 7.0.2.
     pub physics: Option<&'a str>,
+    /// The solver that ran, for the permanent `Results/Unsteady` attributes and banner.
+    pub solver: &'a str,
+    /// Where the run stepped: `host` or `cuda-resident`.
+    pub execution_target: &'a str,
+    /// `L1`, `L2` or `unqualified`.
+    pub accuracy_tier: &'a str,
+    /// Compact, deterministic, key-sorted JSON provenance.
+    pub provenance_json: &'a str,
+    /// The native-defect corrections the run applied (for the banner).
+    pub corrections: &'a [String],
+    /// The physics name, always (for the one-line tag); `physics` above stays conditional.
+    pub physics_name: &'a str,
 }
 
 impl ResultsTree {
@@ -99,10 +133,19 @@ impl ResultsTree {
         if applied.is_empty() {
             return;
         }
-        let attr = attr_str(CORRECTIONS_ATTR, &applied.join("; "));
+        self.set_unsteady_attr(attr_str(CORRECTIONS_ATTR, &applied.join("; ")));
+    }
+
+    /// Record on `Results/Unsteady` that steps that did not converge were taken in smaller
+    /// pieces (`Fast Unsteady Redone Steps`).
+    pub fn record_redone_steps(&mut self, summary: &str) {
+        self.set_unsteady_attr(attr_str(REDONE_STEPS_ATTR, summary));
+    }
+
+    fn set_unsteady_attr(&mut self, attr: Attr) {
         match self.groups.iter_mut().find(|(path, _)| path == UNSTEADY) {
             Some((_, attrs)) => {
-                attrs.retain(|a| a.name != CORRECTIONS_ATTR);
+                attrs.retain(|a| a.name != attr.name);
                 attrs.push(attr);
             }
             None => self.group(UNSTEADY, vec![attr]),
@@ -112,6 +155,8 @@ impl ResultsTree {
     /// Mark in the unsteady summary what of this run no HEC-RAS result qualifies. A run without
     /// any mark gets no attribute.
     pub fn record_run_marks(&mut self, marks: &RunMarks) {
+        self.record_solver_provenance(marks);
+        self.prepend_compute_banner(marks);
         let join = |list: &[String]| (!list.is_empty()).then(|| list.join("; "));
         let attrs: Vec<Attr> = [
             (UNQUALIFIED_FEATURES_ATTR, join(marks.unqualified_features)),
@@ -133,6 +178,137 @@ impl ResultsTree {
                 present.extend(attrs);
             }
             None => self.group(&summary, attrs),
+        }
+    }
+
+    /// The four permanent provenance attributes on `Results/Unsteady`, written for every
+    /// computed run. Values are deterministic: no times, durations or generated ids.
+    fn record_solver_provenance(&mut self, marks: &RunMarks) {
+        let permanent = [
+            attr_str(SOLVER_ATTR, marks.solver),
+            attr_str(EXECUTION_TARGET_ATTR, marks.execution_target),
+            attr_str(ACCURACY_TIER_ATTR, marks.accuracy_tier),
+            attr_str(PROVENANCE_ATTR, marks.provenance_json),
+        ];
+        match self.groups.iter_mut().find(|(path, _)| path == UNSTEADY) {
+            Some((_, present)) => {
+                present.retain(|a| permanent.iter().all(|new| new.name != a.name));
+                present.extend(permanent);
+            }
+            None => self.group(UNSTEADY, permanent.to_vec()),
+        }
+    }
+
+    /// Prepend the deterministic banner to the compute messages, creating the dataset when a
+    /// tree has none. Idempotent: a text already opening with the banner is left alone.
+    fn prepend_compute_banner(&mut self, marks: &RunMarks) {
+        let version = PRODUCER
+            .strip_prefix("ras-commander-fast-unsteady ")
+            .unwrap_or(PRODUCER);
+        let experimental = marks.accuracy_tier == "unqualified"
+            || !marks.unqualified_features.is_empty()
+            || !marks.corrections.is_empty();
+        let mut banner = format!(
+            "{BANNER_PREFIX}{version} | solver={} | target={} | physics={} | tier={}{}]\r\n",
+            marks.solver,
+            marks.execution_target,
+            marks.physics_name,
+            marks.accuracy_tier,
+            if experimental { " (EXPERIMENTAL)" } else { "" }
+        );
+        if experimental {
+            banner.push_str(&format!(
+                "*** EXPERIMENTAL / UNQUALIFIED RUN *** (unqualified=[{}], corrections=[{}])\r\n",
+                marks.unqualified_features.join(", "),
+                marks.corrections.join(", ")
+            ));
+        }
+        let existing = self
+            .datasets
+            .iter()
+            .position(|d| d.name == COMPUTE_MESSAGES)
+            .map(|idx| {
+                let ds = self.datasets.remove(idx);
+                let end = ds
+                    .data
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(ds.data.len());
+                String::from_utf8_lossy(&ds.data[..end]).into_owned()
+            });
+        let text = match existing {
+            Some(text) if text.starts_with(BANNER_PREFIX) => text,
+            Some(text) => format!("{banner}{text}"),
+            None => banner,
+        };
+        if !self
+            .groups
+            .iter()
+            .any(|(path, _)| path == "Results/Summary")
+        {
+            self.group("Results/Summary", Vec::new());
+        }
+        self.datasets.push(string_dataset(
+            COMPUTE_MESSAGES,
+            text.len().max(1) as u32,
+            std::slice::from_ref(&text),
+            true,
+        ));
+        // The GUI reads only the RTF twin; RAS Commander reads the process table. Both are
+        // pure functions of the same deterministic text and record, so repeats stay identical.
+        let rtf = rtf_of(&text);
+        self.datasets
+            .retain(|d| d.name != COMPUTE_MESSAGES_RTF && d.name != COMPUTE_PROCESSES);
+        self.datasets.push(string_dataset(
+            COMPUTE_MESSAGES_RTF,
+            rtf.len().max(1) as u32,
+            std::slice::from_ref(&rtf),
+            true,
+        ));
+        self.datasets.push(compute_processes_dataset());
+    }
+
+    /// The standard identity attributes of `Results/Unsteady`, as the 1D writer records
+    /// them, added where a tree (a standalone 2D tree) lacks them; existing values stand.
+    /// The stale prototype `Fast Unsteady Not Computed` mark is removed: a tree that
+    /// reaches a written result has its summaries, BC lines and volume accounting.
+    pub fn record_plan_identity(&mut self, b: &BundleSummary) {
+        for (_, attrs) in self.groups.iter_mut().filter(|(path, _)| path == UNSTEADY) {
+            attrs.retain(|a| a.name != NOT_COMPUTED_ATTR);
+        }
+        let p = &b.plan;
+        let mut identity = vec![
+            attr_str("Plan Title", &p.plan_title),
+            attr_str("Program Name", "ras-commander-fast-unsteady"),
+            attr_str("Program Version", PRODUCER),
+            attr_str("Project File Name", &p.project_filename),
+            attr_str("Project Title", &p.project_title),
+            attr_str("Short ID", &p.plan_short_id),
+        ];
+        if let (Ok(start), Ok(end)) = (
+            time::parse_datetime(&p.simulation_start),
+            time::parse_datetime(&p.simulation_end),
+        ) {
+            identity.push(attr_str(
+                "Simulation Time Window",
+                &format!(
+                    "{} to {}",
+                    time::hec_window_time(start),
+                    time::hec_window_time(end)
+                ),
+            ));
+        }
+        identity.push(attr_str("Type of Run", "Unsteady Flow Analysis"));
+        identity.push(attr_str(PRODUCER_ATTR, PRODUCER));
+        match self.groups.iter_mut().find(|(path, _)| path == UNSTEADY) {
+            Some((_, present)) => {
+                for attr in identity {
+                    if present.iter().all(|a| a.name != attr.name) {
+                        present.push(attr);
+                    }
+                }
+            }
+            None => self.group(UNSTEADY, identity),
         }
     }
 
@@ -191,6 +367,81 @@ fn xs_attrs(xs: &[[String; 4]]) -> Vec<Vec<String>> {
 fn variable_unit(rows: &[(&str, &str)]) -> Attr {
     let flat: Vec<&str> = rows.iter().flat_map(|(a, b)| [*a, *b]).collect();
     attr_str_array("Variable_Unit", 32, &[rows.len() as u64, 2], &flat)
+}
+
+/// Minimal valid RTF wrapping `text` line by line, in the native layout (Tahoma heading
+/// font aside, a monospace body): every line escaped and closed with `\par`. A pure
+/// function of the text, so a repeated run writes the same bytes.
+pub fn rtf_of(text: &str) -> String {
+    fn escaped(line: &str, out: &mut String) {
+        for c in line.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '{' => out.push_str("\\{"),
+                '}' => out.push_str("\\}"),
+                '\t' => out.push_str("\\tab "),
+                c if (c as u32) < 0x80 => out.push(c),
+                c if (c as u32) <= 0x7fff => out.push_str(&format!("\\u{}?", c as u32)),
+                _ => out.push('?'),
+            }
+        }
+    }
+    let mut rtf = String::from(
+        "{\\rtf1\\ansi\\ansicpg1252\\deff0\\deflang1033{\\fonttbl{\\f0\\fnil\\fcharset0 Courier New;}}\r\n\\viewkind4\\uc1\\pard\\f0\\fs18 ",
+    );
+    for line in text.split("\r\n").flat_map(|l| l.split('\n')) {
+        escaped(line, &mut rtf);
+        rtf.push_str("\\par\r\n");
+    }
+    rtf.push('}');
+    rtf
+}
+
+fn fixed_bytes(s: &str, width: usize) -> Vec<u8> {
+    let mut b = s.as_bytes().to_vec();
+    b.truncate(width);
+    b.resize(width, 0);
+    b
+}
+
+/// The one-row `Compute Processes` table in the native compound schema
+/// (`Process` S34, `Filename` S64, `File Date` S21, `File Size` i4, `File Version` S7,
+/// `Arguments` S213, `Compute Time` S12, `Compute Time (ms)` i4). Times are zero: a real
+/// duration would differ between repeated runs, and only the presence and shape of the
+/// table are read back (RAS Commander `get_runtime_data`).
+fn compute_processes_dataset() -> Dataset {
+    let version = PRODUCER
+        .strip_prefix("ras-commander-fast-unsteady ")
+        .unwrap_or(PRODUCER);
+    let mut fields: Vec<(&str, H5Type)> = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    // Native member order interleaves the two integers among the strings.
+    let order: [(&str, H5Type, Option<&str>); 8] = [
+        (
+            "Process",
+            H5Type::Str { len: 34 },
+            Some("ras-commander-fast-unsteady"),
+        ),
+        ("Filename", H5Type::Str { len: 64 }, Some("fast-unsteady")),
+        ("File Date", H5Type::Str { len: 21 }, Some("")),
+        ("File Size", I32, None),
+        ("File Version", H5Type::Str { len: 7 }, Some(version)),
+        ("Arguments", H5Type::Str { len: 213 }, Some("")),
+        (
+            "Compute Time",
+            H5Type::Str { len: 12 },
+            Some("00:00:00.000"),
+        ),
+        ("Compute Time (ms)", I32, None),
+    ];
+    for (name, ty, value) in &order {
+        fields.push((name, ty.clone()));
+        match value {
+            Some(s) => data.extend(fixed_bytes(s, ty.size() as usize)),
+            None => data.extend(0i32.to_le_bytes()),
+        }
+    }
+    contiguous(COMPUTE_PROCESSES, compound_type(&fields), &[1], data)
 }
 
 /// Present on `Results/Unsteady` of computed (non-placeholder) results: the datasets that are
@@ -421,7 +672,7 @@ fn build_1d(
     } else {
         0.0
     };
-    let comp_days = time::fixed_step_days(comp_axis.len(), comp_step, initial_clock);
+    let comp_days = time::fixed_step_days(comp_axis.len(), comp_step as f64, initial_clock);
     // Each computation row carries its own clock; base steps sample the row that ends them.
     type Clock = (Vec<f64>, Vec<f64>, Vec<String>, Vec<f32>);
     let (base_days, row_days, row_stamps, base_step_s): Clock = match sliced {

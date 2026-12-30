@@ -21,15 +21,11 @@
 //! solver refactors above a limit, refines the solution on the residual of `A` itself, and
 //! refactors when the componentwise backward error stays above its tolerance.
 
+use crate::faer_0fma;
+use faer::Par;
 use faer::sparse::linalg::cholesky::supernodal::SymbolicSupernodalCholesky;
-use faer::{Accum, Conj, MatMut, MatRef, Par, linalg};
 
 const NONE: u32 = u32::MAX;
-
-/// Supernode blocks at least this wide (and with this many right-hand sides) use the threaded
-/// dense kernels.
-const PAR_MIN_COLS: usize = 256;
-const PAR_MIN_RHS: usize = 4;
 
 /// `t ← A⁻¹ t` with the row-major partial-pivoting factors `P A = L U`.
 fn lu_solve(lu: &[f64], piv: &[usize], t: &mut [f64]) {
@@ -279,31 +275,28 @@ impl PathWoodbury {
         // blocks of its ancestors (later in `sups`).
         pos.clear();
         pos.resize(k, NONE);
+        let _ = par;
         for i in 0..m {
             let s = sups[i] as usize;
             let c = width(s);
             let a = act_ptr[i + 1] - act_ptr[i];
             let pat = sym.supernode(s).pattern();
             let pl = pat.len();
-            let ls = MatRef::from_column_major_slice(
-                &l[val_ptr[s] as usize..val_ptr[s + 1] as usize],
-                c + pl,
-                c,
-            );
-            let (ls_top, ls_bot) = ls.split_at_row(c);
-            let p = if c >= PAR_MIN_COLS && a >= PAR_MIN_RHS {
-                par
-            } else {
-                Par::Seq
-            };
+            let ls_nrows = c + pl;
+            let ls_slice = &l[val_ptr[s] as usize..val_ptr[s + 1] as usize];
             let (head, tail) = w.split_at_mut(blk_ptr[i + 1]);
             let xs = &mut head[blk_ptr[i]..];
-            linalg::triangular_solve::solve_lower_triangular_in_place_with_conj(
-                ls_top,
-                Conj::No,
-                MatMut::from_column_major_slice_mut(&mut *xs, c, a),
-                p,
-            );
+            // SAFETY: `ls_slice` holds column-major `(c + pl) x c`; `xs` holds `c x a`.
+            unsafe {
+                faer_0fma::trsm_left_lower_in_place(
+                    ls_slice.as_ptr(),
+                    ls_nrows,
+                    c,
+                    xs.as_mut_ptr(),
+                    c,
+                    a,
+                );
+            }
             if pl == 0 {
                 continue;
             }
@@ -311,16 +304,21 @@ impl PathWoodbury {
                 scratch.resize(pl * a, 0.0);
             }
             let u = &mut scratch[..pl * a];
-            linalg::matmul::matmul_with_conj(
-                MatMut::from_column_major_slice_mut(&mut *u, pl, a),
-                Accum::Replace,
-                ls_bot,
-                Conj::No,
-                MatRef::from_column_major_slice(xs, c, a),
-                Conj::No,
-                1.0,
-                p,
-            );
+            // SAFETY: `ls_bot` starts at `ls_slice + c` (`pl x c`, stride `ls_nrows`), `xs` is `c x a`,
+            // `u` is `pl x a`.
+            unsafe {
+                faer_0fma::matmul_nn_replace(
+                    pl,
+                    a,
+                    c,
+                    u.as_mut_ptr(),
+                    pl,
+                    ls_slice.as_ptr().add(c),
+                    ls_nrows,
+                    xs.as_ptr(),
+                    c,
+                );
+            }
             let act_i = &act[act_ptr[i]..act_ptr[i + 1]];
             let mut owner = NONE;
             let (mut t_off, mut t_c, mut t_begin) = (0usize, 0usize, 0usize);
@@ -357,26 +355,25 @@ impl PathWoodbury {
         for (i, &s) in sups.iter().enumerate() {
             let c = width(s as usize);
             let a = act_ptr[i + 1] - act_ptr[i];
-            let x = MatRef::from_column_major_slice(&w[blk_ptr[i]..blk_ptr[i + 1]], c, a);
+            let x = &w[blk_ptr[i]..blk_ptr[i + 1]];
             if scratch.len() < a * a {
                 scratch.resize(a * a, 0.0);
             }
             let g = &mut scratch[..a * a];
-            let p = if c >= PAR_MIN_COLS && a >= PAR_MIN_RHS {
-                par
-            } else {
-                Par::Seq
-            };
-            linalg::matmul::matmul_with_conj(
-                MatMut::from_column_major_slice_mut(&mut *g, a, a),
-                Accum::Replace,
-                x.transpose(),
-                Conj::No,
-                x,
-                Conj::No,
-                1.0,
-                p,
-            );
+            // SAFETY: `x` is column-major `c x a`, `g` is column-major `a x a`.
+            unsafe {
+                faer_0fma::matmul_tn_replace(
+                    a,
+                    a,
+                    c,
+                    g.as_mut_ptr(),
+                    a,
+                    x.as_ptr(),
+                    c,
+                    x.as_ptr(),
+                    c,
+                );
+            }
             let act_i = &act[act_ptr[i]..act_ptr[i + 1]];
             for (qb, &vb) in act_i.iter().enumerate() {
                 for (qa, &va) in act_i.iter().enumerate() {

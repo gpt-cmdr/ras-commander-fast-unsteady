@@ -101,7 +101,7 @@ def main() -> int:
             "datasets_bitwise": f"{rep['counts']['bitwise']}/{rep['counts']['baseline_datasets']}",
             "extra_in_candidate": rep["counts"]["extra_in_candidate"],
             "wse_max_abs_ft": m["wse"]["max_abs"], "wse_worst": m["wse"].get("worst_dataset"),
-            "flow_max_rel": m["flow"].get("max_rel"), "flow_worst": m["flow"].get("worst_dataset"),
+            "flow_max_rel": m["flow"].get("max_rel"), "flow_worst": m["flow"].get("worst_rel_dataset") or m["flow"].get("worst_dataset"),
             "volume_error_native_acre_ft": m["volume"].get("baseline_error_acre_ft"),
             "volume_error_candidate_acre_ft": m["volume"].get("candidate_error_acre_ft"),
             "volume_gap_pct_of_inflow": m["volume"].get("gap_pct_of_basis"),

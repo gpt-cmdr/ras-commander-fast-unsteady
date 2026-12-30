@@ -10,6 +10,8 @@
 //! below zero) and face-normal velocities with real two-dimensional, momentum-conserving upwind
 //! advection.
 //!
+//! [`ras2025`] holds Mode 2b, which is graded against HEC-RAS 2025 and against nothing else.
+//!
 //! Mode 2 is quarantined from Mode 1 (`hecras-702`), the regulatory engine: this crate does not
 //! depend on the Mode 1 solver crates, an engine cannot be built without an explicit opt-in
 //! ([`UnqualifiedMode2Token`]), and every result says it is not parity qualified
@@ -47,6 +49,7 @@ pub mod output;
 pub mod problems;
 pub mod proved;
 pub mod quarantine;
+pub mod ras2025;
 pub mod real;
 pub mod structures;
 
@@ -59,7 +62,7 @@ pub use lts::{LtsConfig, LtsDriver, Stepping};
 pub use lts_cpu::LtsCpu;
 pub use mesh::{Mesh, MeshInput, TiltInput, WALL};
 pub use quarantine::{
-    FEATURE_KEY, FORMAL_PROOF_PACKS, HDF_GROUP, Mode2Error, Mode2Provenance,
-    NATIVE_702_PARITY_TIER, PercolationGuard, PhysicsMode, REFUSAL_EXIT_CODE,
+    FEATURE_KEY, HDF_GROUP, HLL_PROOF_PACKS, LTS_PROOF_PACKS, Mode2Error, Mode2Provenance,
+    NATIVE_702_PARITY_TIER, PercolationGuard, PhysicsMode, REFUSAL_EXIT_CODE, SX_PROOF_PACKS,
     UnqualifiedMode2Token,
 };

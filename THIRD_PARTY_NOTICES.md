@@ -146,7 +146,6 @@ applies where available.
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
 | `block-buffer` | 0.10.4 | MIT OR Apache-2.0 |
 | `bytemuck` | 1.25.2 | Zlib OR Apache-2.0 OR MIT |
-| `bytemuck_derive` | 1.12.1 | Zlib OR Apache-2.0 OR MIT |
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |
 | `cpufeatures` | 0.2.17 | MIT OR Apache-2.0 |
 | `crc32fast` | 1.5.6 | MIT OR Apache-2.0 |
@@ -176,12 +175,10 @@ applies where available.
 | `gemm-c32` | 0.19.0 | MIT |
 | `gemm-c64` | 0.19.0 | MIT |
 | `gemm-common` | 0.19.0 | MIT |
-| `gemm-f16` | 0.19.0 | MIT |
 | `gemm-f32` | 0.19.0 | MIT |
 | `gemm-f64` | 0.19.0 | MIT |
 | `generativity` | 1.2.1 | MIT OR Apache-2.0 |
 | `generic-array` | 0.14.7 | MIT |
-| `half` | 2.7.1 | MIT OR Apache-2.0 |
 | `hashbrown` | 0.17.2 | MIT OR Apache-2.0 |
 | `hdf5-core` | 0.13.1 | MIT OR Apache-2.0 |
 | `hdf5-reader` | 0.13.1 | MIT OR Apache-2.0 |
@@ -196,6 +193,7 @@ applies where available.
 | `matrixmultiply` | 0.3.11 | MIT/Apache-2.0 |
 | `memchr` | 2.8.3 | Unlicense OR MIT |
 | `memmap2` | 0.9.12 | MIT OR Apache-2.0 |
+| `miniz_oxide` | 0.8.9 | MIT OR Zlib OR Apache-2.0 |
 | `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
 | `nano-gemm` | 0.2.2 | MIT |
 | `nano-gemm-c32` | 0.2.1 | MIT |
@@ -204,20 +202,20 @@ applies where available.
 | `nano-gemm-f32` | 0.2.1 | MIT |
 | `nano-gemm-f64` | 0.2.1 | MIT |
 | `ndarray` | 0.17.2 | MIT OR Apache-2.0 |
+| `nix` | 0.31.4 | MIT |
 | `num-complex` | 0.4.6 | MIT OR Apache-2.0 |
 | `num-integer` | 0.1.47 | MIT OR Apache-2.0 |
 | `num-traits` | 0.2.19 | MIT OR Apache-2.0 |
-| `num_cpus` | 1.17.0 | MIT OR Apache-2.0 |
 | `once_cell` | 1.21.4 | MIT OR Apache-2.0 |
 | `parking_lot` | 0.12.5 | MIT OR Apache-2.0 |
 | `parking_lot_core` | 0.9.12 | MIT OR Apache-2.0 |
 | `paste` | 1.0.15 | MIT OR Apache-2.0 |
-| `private-gemm-x86` | 0.1.22 | MIT |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 |
 | `pulp` | 0.22.3 | MIT |
 | `pulp-wasm-simd-flag` | 0.1.1 | MIT |
 | `qd` | 0.8.0 | MIT |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 |
+| `ras-commander-fast-dss-core` | 0.3.0 | MIT |
 | `raw-cpuid` | 11.6.0 | MIT |
 | `rawpointer` | 0.2.1 | MIT/Apache-2.0 |
 | `rayon` | 1.12.0 | MIT OR Apache-2.0 |
@@ -248,7 +246,5 @@ applies where available.
 | `windows-sys` | 0.42.0 | MIT OR Apache-2.0 |
 | `windows_x86_64_msvc` | 0.42.2 | MIT OR Apache-2.0 |
 | `winnow` | 1.0.5 | MIT |
-| `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
-| `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | `zlib-rs` | 0.6.9 | Zlib |
 | `zmij` | 1.0.23 | MIT |

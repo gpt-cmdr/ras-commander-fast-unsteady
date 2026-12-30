@@ -19,10 +19,11 @@
 //! cells, two inflow lines of 74.98 and 116.77 cfs, rain on grid) on both its diffusion-wave and
 //! SWE-ELM runs, with +0.0 on the dry faces.
 //!
-//! No retained result covers two cases: an area without a connection in a plan with warmup
-//! steps, and a plan that starts from a restart file. By default the first keeps 0 on the first
-//! row, with -0.0 in its `Time`; `--experimental-first-row-rule` applies the rule to it as an
-//! assumption. A restart start is refused before the run. The routine that sets the first-row
+//! An area without a connection takes the warmup steps and follows the rule like the others
+//! (Chippewa_2D derivatives and a rain-on-grid plan, HEC-RAS 7.0.2). No retained result covers two
+//! cases: warmup steps beside a 1D reach, which the area does not take here, and a plan that starts
+//! from a restart file. By default the first keeps 0 on the first row, with -0.0 in its `Time`;
+//! `--experimental-first-row-rule` applies the rule to it as an assumption. A restart start is refused before the run. The routine that sets the first-row
 //! values is not identified.
 
 /// What an imposed-flow line reports as its flow on the first output row.
@@ -66,9 +67,9 @@ impl StartRow {
         }
     }
 
-    /// The rule as a run applies it. `connected` says whether the area has a connection (the
-    /// joint warmup runs there). Without one, no retained result covers warmup steps: the first
-    /// row then reports 0 (+0.0) unless `unverified` asks for the rule there too.
+    /// The rule as a run applies it. `connected` says whether the joint warmup runs in the area.
+    /// Where a plan has warmup steps the area does not take, no retained result covers the first
+    /// row: it then reports 0 (+0.0) unless `unverified` asks for the rule there too.
     pub(crate) fn of_run(
         count: usize,
         ramp_seconds: i64,

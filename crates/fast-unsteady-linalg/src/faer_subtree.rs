@@ -14,12 +14,11 @@
 //! ancestors. The forward solve of a subtree records its updates to ancestor rows and they are
 //! applied in supernode order, so every entry sees the serial sequence of subtractions.
 
-use faer::prelude::{Reborrow, ReborrowMut};
-use faer::{Accum, Conj, MatMut, MatRef, Par, linalg};
+use faer::MatRef;
 
 /// Supernodes this narrow scatter each column's update directly.
 const DIRECT_SCATTER_MAX: usize = 8;
-/// Supernodes this wide (and with this many rows below) use faer's dense kernels.
+/// Supernodes this wide (and with this many rows below) run parallel tiled top solves.
 const DENSE_THRESH: usize = 128;
 
 #[inline]
@@ -79,6 +78,14 @@ mod simd_width {
         WIDTH.store(width, Ordering::Relaxed);
         width
     }
+}
+
+/// Expose the runtime-detected (and `FAST_UNSTEADY_SUPERNODE_SIMD`-capped) SIMD tier (`1` = SSE2,
+/// `2` = AVX2, `3` = AVX-512F; zero FMA in all tiers) to `faer_0fma`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn simd_tier() -> u8 {
+    simd_width::get()
 }
 
 /// Supernodes with less work than this skip the width dispatch (no loop is long enough).
@@ -184,31 +191,6 @@ unsafe fn forward_supernode_body(
             unsafe { std::ptr::copy_nonoverlapping(t[inside..].as_ptr(), out, outside) };
         }
     };
-
-    if dense(size, pat_len) {
-        let (ls_top, ls_bot) = ls.split_at_row(size);
-        let mut top = MatMut::from_column_major_slice_mut(x_top, size, 1);
-        linalg::triangular_solve::solve_lower_triangular_in_place_with_conj(
-            ls_top,
-            Conj::No,
-            top.rb_mut(),
-            Par::Seq,
-        );
-        let t = &mut tmp[..pat_len];
-        let mut tmat = MatMut::from_column_major_slice_mut(&mut *t, pat_len, 1);
-        linalg::matmul::matmul_with_conj(
-            tmat.rb_mut(),
-            Accum::Replace,
-            ls_bot,
-            Conj::No,
-            top.rb(),
-            Conj::No,
-            1.0,
-            Par::Seq,
-        );
-        apply(t);
-        return;
-    }
 
     if per_column(size, pat_len) {
         for j in 0..size {
@@ -427,32 +409,6 @@ unsafe fn backward_impl<const PAIRED: bool>(
     // SAFETY: pattern rows are solved already and nobody writes them.
     let at = |row: u32| unsafe { *x.add(row as usize) };
 
-    if dense(size, pat_len) {
-        let (ls_top, ls_bot) = ls.split_at_row(size);
-        for (ti, &row) in tmp[..pat_len].iter_mut().zip(pat) {
-            *ti = at(row);
-        }
-        let tmat = MatRef::from_column_major_slice(&tmp[..pat_len], pat_len, 1);
-        let mut top = MatMut::from_column_major_slice_mut(x_top, size, 1);
-        linalg::matmul::matmul_with_conj(
-            top.rb_mut(),
-            Accum::Add,
-            ls_bot.transpose(),
-            Conj::No,
-            tmat,
-            Conj::No,
-            -1.0,
-            Par::Seq,
-        );
-        linalg::triangular_solve::solve_upper_triangular_in_place_with_conj(
-            ls_top.transpose(),
-            Conj::No,
-            top.rb_mut(),
-            Par::Seq,
-        );
-        return;
-    }
-
     if per_column(size, pat_len) {
         for j in (0..size).rev() {
             let col = ls.col(j).try_as_col_major().unwrap().as_slice();
@@ -640,12 +596,10 @@ mod plan {
     use super::{
         FactorConfig, backward_supernode, deferred_len, dense, forward_replay, forward_supernode,
     };
+    use crate::faer_0fma;
     use crate::spd_reuse;
-    use faer::dyn_stack::{MemBuffer, MemStack};
-    use faer::prelude::{Reborrow, ReborrowMut};
+    use faer::MatRef;
     use faer::sparse::linalg::cholesky::supernodal::SymbolicSupernodalCholesky;
-    use faer::{Conj, MatMut, MatRef, Par, linalg};
-    use private_gemm_x86::{Accum, DType, DstKind, IType, InstrSet};
     use rayon::prelude::*;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -976,7 +930,6 @@ mod plan {
         w_col: Vec<f64>,
         w_col_max: Vec<f64>,
         s_col_drop: Vec<f64>,
-        mem: MemBuffer,
     }
 
     /// The task split and scatter map of one supernodal analysis.
@@ -1029,22 +982,10 @@ mod plan {
         own: Vec<f64>,
     }
 
-    fn instr_set() -> Option<InstrSet> {
-        if std::arch::is_x86_feature_detected!("avx512f") {
-            Some(InstrSet::Avx512)
-        } else if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
-            Some(InstrSet::Avx256)
-        } else {
-            None
-        }
-    }
-
     impl SubtreePlan {
         /// Build the plan of `symbolic` for the upper CSR pattern (`row_ptr`, `col_idx`) that
-        /// was analysed with the permutation whose inverse is `perm_inv`. `None` when the host
-        /// has no AVX2/FMA (faer's serial factorization is used instead).
+        /// was analysed with the permutation whose inverse is `perm_inv`. Runs on every x86-64
+        /// host (SSE2, AVX2, or AVX-512F) with pure-Rust 0-FMA kernels (`faer_0fma`).
         #[allow(clippy::needless_range_loop)]
         pub(crate) fn new(
             symbolic: &SymbolicSupernodalCholesky<u32>,
@@ -1053,7 +994,6 @@ mod plan {
             col_idx: &[usize],
             threads: usize,
         ) -> Option<Self> {
-            instr_set()?;
             let n = symbolic.nrows();
             let n_sup = symbolic.n_supernodes();
             let begin = symbolic.supernode_begin();
@@ -1357,11 +1297,6 @@ mod plan {
                 w_col: vec![0.0; self.max_ncols],
                 w_col_max: vec![0.0; self.max_ncols],
                 s_col_drop: vec![0.0; self.max_ncols],
-                mem: MemBuffer::new(linalg::cholesky::llt::factor::cholesky_in_place_scratch::<
-                    f64,
-                >(
-                    self.max_ncols, Par::Seq, Default::default()
-                )),
             }
         }
 
@@ -1836,14 +1771,10 @@ mod plan {
             l: Shared,
             g2l: &[u32],
             w: &mut Worker,
-            par: Par,
+            par_threads: usize,
             (prune, min_scan_work, tile_ic, small_update, tile_schur): UpdControls,
             rec: *mut StageTimes,
         ) -> (bool, bool, bool) {
-            let feat = match instr_set().expect("checked when the plan was built") {
-                InstrSet::Avx512 => InstrSet::Avx512,
-                _ => InstrSet::Avx256,
-            };
             let val_ptr = symbolic.col_ptr_for_val();
             let d_pattern = symbolic.supernode(d).pattern();
             let d_ncols = (symbolic.supernode_end()[d] - symbolic.supernode_begin()[d]) as usize;
@@ -1861,7 +1792,6 @@ mod plan {
                 }
             };
             let inside = rows.partition_point(|&row| (row as usize) < s_end);
-            let alpha = -1.0f64;
 
             // O(tiles) zero-B skip (bitwise exact) and column-tile block-sparse Schur GEMMs
             // (`C -= sum_ct A[:,ct] B[:,ct]^T`) over the 32x32 tile mask recorded when `d` was
@@ -2013,40 +1943,24 @@ mod plan {
                         w.col_idx[..mid_ct].copy_from_slice(&w.row_idx[..mid_ct]);
                         let ct_work = nrows_ct.saturating_mul(mid_ct).saturating_mul(k_ct);
                         let gpar = if ct_work > 32 * 32 * 32 {
-                            par
+                            par_threads
                         } else {
-                            Par::Seq
+                            1
                         };
                         // SAFETY: `pack_a` holds column-major `nrows_ct x k_ct` with
                         // `B = pack_a[0..mid_ct, :]^T`.
                         unsafe {
-                            let a = w.pack_a.as_ptr();
-                            private_gemm_x86::gemm(
-                                DType::F64,
-                                IType::U32,
-                                feat,
+                            faer_0fma::syrk_lower_indexed(
                                 nrows_ct,
                                 mid_ct,
                                 k_ct,
-                                c_ptr as _,
-                                1,
-                                s_nrows as isize,
-                                w.row_idx.as_ptr() as _,
-                                w.col_idx.as_ptr() as _,
-                                DstKind::Lower,
-                                Accum::Add,
-                                a as _,
-                                1,
-                                nrows_ct as isize,
-                                false,
-                                core::ptr::null(),
-                                0,
-                                a as _,
-                                nrows_ct as isize,
-                                1,
-                                false,
-                                &raw const alpha as _,
-                                gpar.degree(),
+                                c_ptr,
+                                s_nrows,
+                                w.row_idx.as_ptr(),
+                                w.col_idx.as_ptr(),
+                                w.pack_a.as_ptr(),
+                                nrows_ct,
+                                gpar,
                             );
                         }
                         flags.0 |= inside_ct > 1;
@@ -2140,40 +2054,24 @@ mod plan {
                         }
                         w.col_idx[..mid_nz].copy_from_slice(&w.row_idx[..mid_nz]);
                         let gpar = if packed_work > 32 * 32 * 32 {
-                            par
+                            par_threads
                         } else {
-                            Par::Seq
+                            1
                         };
                         // SAFETY: `pack_a` holds column-major `nrows_nz x k_nz` with
                         // `B = pack_a[0..mid_nz, :]^T`.
                         unsafe {
-                            let a = w.pack_a.as_ptr();
-                            private_gemm_x86::gemm(
-                                DType::F64,
-                                IType::U32,
-                                feat,
+                            faer_0fma::syrk_lower_indexed(
                                 nrows_nz,
                                 mid_nz,
                                 k_nz,
-                                c_ptr as _,
-                                1,
-                                s_nrows as isize,
-                                w.row_idx.as_ptr() as _,
-                                w.col_idx.as_ptr() as _,
-                                DstKind::Lower,
-                                Accum::Add,
-                                a as _,
-                                1,
-                                nrows_nz as isize,
-                                false,
-                                core::ptr::null(),
-                                0,
-                                a as _,
-                                nrows_nz as isize,
-                                1,
-                                false,
-                                &raw const alpha as _,
-                                gpar.degree(),
+                                c_ptr,
+                                s_nrows,
+                                w.row_idx.as_ptr(),
+                                w.col_idx.as_ptr(),
+                                w.pack_a.as_ptr(),
+                                nrows_nz,
+                                gpar,
                             );
                         }
                         return (inside_nz > 1, nrows_nz > inside_nz, false);
@@ -2187,11 +2085,11 @@ mod plan {
             }
             w.col_idx[..mid].copy_from_slice(&w.row_idx[..mid]);
             let gpar = if raw_work > 32 * 32 * 32 {
-                par
+                par_threads
             } else {
-                Par::Seq
+                1
             };
-            if gpar.degree() == 1 && raw_work <= small_update {
+            if gpar == 1 && raw_work <= small_update {
                 // SAFETY: as the GEMM below: rows `0..nrows` of the first `d_ncols` columns
                 // of `d` from `d_base`, and target entries of the lower part of `s`.
                 unsafe {
@@ -2213,32 +2111,17 @@ mod plan {
             // SAFETY: `d` is a finished descendant.
             unsafe {
                 let a = l.get().add(d_base);
-                private_gemm_x86::gemm(
-                    DType::F64,
-                    IType::U32,
-                    feat,
+                faer_0fma::syrk_lower_indexed(
                     nrows,
                     mid,
                     d_ncols,
-                    c_ptr as _,
-                    1,
-                    s_nrows as isize,
-                    w.row_idx.as_ptr() as _,
-                    w.col_idx.as_ptr() as _,
-                    DstKind::Lower,
-                    Accum::Add,
-                    a as _,
-                    1,
-                    d_nrows as isize,
-                    false,
-                    core::ptr::null(),
-                    0,
-                    a as _,
-                    d_nrows as isize,
-                    1,
-                    false,
-                    &raw const alpha as _,
-                    gpar.degree(),
+                    c_ptr,
+                    s_nrows,
+                    w.row_idx.as_ptr(),
+                    w.col_idx.as_ptr(),
+                    a,
+                    d_nrows,
+                    gpar,
                 );
             }
             (inside > 1, nrows > inside, nrows > inside)
@@ -2261,7 +2144,7 @@ mod plan {
             c_ptr: *mut f64,
             l: Shared,
             w: &mut Worker,
-            par: Par,
+            par_threads: usize,
             pr: UpdControls,
             chunks: usize,
             rec: *mut StageTimes,
@@ -2298,7 +2181,7 @@ mod plan {
                             l,
                             &g2l,
                             w,
-                            par,
+                            par_threads,
                             pr,
                             rec,
                         )
@@ -2359,7 +2242,7 @@ mod plan {
                                 l,
                                 g2l_ref,
                                 &mut cw,
-                                Par::Seq,
+                                1,
                                 pr,
                                 std::ptr::null_mut(),
                             )
@@ -2404,7 +2287,7 @@ mod plan {
             values: &[f64],
             l: Shared,
             w: &mut Worker,
-            par: Par,
+            par_threads: usize,
             cfg: FactorConfig<'_>,
             prev_valid: bool,
             rec: *mut StageTimes,
@@ -2425,8 +2308,8 @@ mod plan {
             let scatter_slice = &self.scatter[self.scatter_ptr[s]..self.scatter_ptr[s + 1]];
             let desc_slice = &self.desc[self.desc_ptr[s]..self.desc_ptr[s + 1]];
             let prune = cfg.zero_prune || cfg.tile_ic_delta > 0.0;
-            let chunks = if cfg.top_chunked && par.degree() > 1 && s_ncols >= 64 {
-                par.degree()
+            let chunks = if cfg.top_chunked && par_threads > 1 && s_ncols >= 64 {
+                par_threads
             } else {
                 1
             };
@@ -2450,32 +2333,35 @@ mod plan {
                         c_ptr,
                         l,
                         w,
-                        par,
+                        par_threads,
                         (false, usize::MAX, false, cfg.small_update, false),
                         chunks,
                         rec,
                     );
                 }
                 lap.mark(Stage::Upd);
-                let ls = MatMut::from_column_major_slice_mut(block, s_nrows, s_ncols);
-                let (mut top, mut bot) = ls.split_at_row_mut(s_ncols);
-                if let Err(linalg::cholesky::llt::factor::LltError::NonPositivePivot { index }) =
-                    linalg::cholesky::llt::factor::cholesky_in_place(
-                        top.rb_mut(),
-                        Default::default(),
-                        par,
-                        MemStack::new(&mut w.mem),
-                        Default::default(),
-                    )
-                {
-                    return Err(index + s_start);
+                // SAFETY: `block` holds column-major `s_nrows x s_ncols`; top `s_ncols x s_ncols`
+                // and bottom `s_pat_len x s_ncols` are disjoint regions within `block`.
+                unsafe {
+                    faer_0fma::potrf_lower(c_ptr, s_nrows, s_ncols, par_threads)
+                        .map_err(|index| index + s_start)?;
                 }
                 lap.mark(Stage::Potrf);
-                linalg::triangular_solve::solve_lower_triangular_in_place(
-                    top.rb(),
-                    bot.rb_mut().transpose_mut(),
-                    par,
-                );
+                if s_pat_len > 0 {
+                    // SAFETY: `c_ptr.add(s_ncols)` is `bot` (`s_pat_len x s_ncols`, stride `s_nrows`),
+                    // disjoint from `top` (`s_ncols x s_ncols`, stride `s_nrows`).
+                    unsafe {
+                        faer_0fma::trsm_right_lower_trans(
+                            c_ptr.add(s_ncols),
+                            s_nrows,
+                            s_pat_len,
+                            s_ncols,
+                            c_ptr,
+                            s_nrows,
+                            par_threads,
+                        );
+                    }
+                }
                 lap.mark(Stage::Trsm);
                 return Ok(0);
             }
@@ -2556,7 +2442,7 @@ mod plan {
                         c_ptr,
                         l,
                         w,
-                        par,
+                        par_threads,
                         (
                             true,
                             min_scan_work,
@@ -2587,18 +2473,11 @@ mod plan {
             }
 
             {
-                let ls = MatMut::from_column_major_slice_mut(block, s_nrows, s_ncols);
-                let (mut top, mut bot) = ls.split_at_row_mut(s_ncols);
-                if let Err(linalg::cholesky::llt::factor::LltError::NonPositivePivot { index }) =
-                    linalg::cholesky::llt::factor::cholesky_in_place(
-                        top.rb_mut(),
-                        Default::default(),
-                        par,
-                        MemStack::new(&mut w.mem),
-                        Default::default(),
-                    )
-                {
-                    return Err(index + s_start);
+                let c_ptr = block.as_mut_ptr();
+                // SAFETY: `block` holds column-major `s_nrows x s_ncols`.
+                unsafe {
+                    faer_0fma::potrf_lower(c_ptr, s_nrows, s_ncols, par_threads)
+                        .map_err(|index| index + s_start)?;
                 }
                 lap.mark(Stage::Potrf);
                 if !has_bot_nz {
@@ -2614,7 +2493,7 @@ mod plan {
                 {
                     w.row_nz[..s_pat_len].fill(0);
                     for j in 0..s_ncols {
-                        let col = bot.rb().col(j).try_as_col_major().unwrap().as_slice();
+                        let col = &block[j * s_nrows + s_ncols..j * s_nrows + s_nrows];
                         for r in 0..s_pat_len {
                             if col[r] != 0.0 {
                                 w.row_nz[r] = 1;
@@ -2638,29 +2517,26 @@ mod plan {
                             w.pack_a.resize(need, 0.0);
                         }
                         for j in 0..s_ncols {
-                            let col = bot.rb().col(j).try_as_col_major().unwrap().as_slice();
+                            let col = &block[j * s_nrows + s_ncols..j * s_nrows + s_nrows];
                             let dst = &mut w.pack_a[j * act..(j + 1) * act];
                             for (pr, &r) in w.active_rows.iter().enumerate() {
                                 dst[pr] = col[r as usize];
                             }
                         }
-                        let mut packed = MatMut::from_column_major_slice_mut(
-                            &mut w.pack_a[..need],
-                            act,
-                            s_ncols,
-                        );
-                        linalg::triangular_solve::solve_lower_triangular_in_place(
-                            top.rb(),
-                            packed.rb_mut().transpose_mut(),
-                            par,
-                        );
+                        // SAFETY: `pack_a` holds column-major `act x s_ncols`, disjoint from `top`.
+                        unsafe {
+                            faer_0fma::trsm_right_lower_trans(
+                                w.pack_a.as_mut_ptr(),
+                                act,
+                                act,
+                                s_ncols,
+                                c_ptr,
+                                s_nrows,
+                                par_threads,
+                            );
+                        }
                         for j in 0..s_ncols {
-                            let col = bot
-                                .rb_mut()
-                                .col_mut(j)
-                                .try_as_col_major_mut()
-                                .unwrap()
-                                .as_slice_mut();
+                            let col = &mut block[j * s_nrows + s_ncols..j * s_nrows + s_nrows];
                             let src = &w.pack_a[j * act..(j + 1) * act];
                             for (pr, &r) in w.active_rows.iter().enumerate() {
                                 col[r as usize] = src[pr];
@@ -2669,12 +2545,20 @@ mod plan {
                         trsm_done = true;
                     }
                 }
-                if !trsm_done {
-                    linalg::triangular_solve::solve_lower_triangular_in_place(
-                        top.rb(),
-                        bot.rb_mut().transpose_mut(),
-                        par,
-                    );
+                if !trsm_done && s_pat_len > 0 {
+                    // SAFETY: `c_ptr.add(s_ncols)` is `bot` (`s_pat_len x s_ncols`, stride `s_nrows`),
+                    // disjoint from `top`.
+                    unsafe {
+                        faer_0fma::trsm_right_lower_trans(
+                            c_ptr.add(s_ncols),
+                            s_nrows,
+                            s_pat_len,
+                            s_ncols,
+                            c_ptr,
+                            s_nrows,
+                            par_threads,
+                        );
+                    }
                 }
             }
             lap.mark(Stage::Trsm);
@@ -2817,15 +2701,7 @@ mod plan {
                     // SAFETY: the task owns its subtree and runs its children first.
                     let r = unsafe {
                         self.factor_supernode(
-                            symbolic,
-                            s as usize,
-                            values,
-                            l,
-                            &mut w,
-                            Par::Seq,
-                            cfg,
-                            prev_valid,
-                            rec,
+                            symbolic, s as usize, values, l, &mut w, 1, cfg, prev_valid, rec,
                         )
                     };
                     match r {
@@ -2884,13 +2760,13 @@ mod plan {
             let mut top_failure = leaf_failure;
             let mut top_dropped = 0usize;
             let mut level = Vec::new();
-            for full_level in &self.top_levels {
+            let mut levels = self.top_levels.iter().peekable();
+            while let Some(full_level) = levels.next() {
                 level.clear();
                 level.extend(full_level.iter().copied().filter(|&s| !keep(s)));
                 if level.is_empty() {
                     continue;
                 }
-                let level = &level;
                 if cfg.top_threads > 1 && level.len() >= cfg.top_threads {
                     let level_dropped = AtomicUsize::new(0);
                     let level_fail = level
@@ -2910,7 +2786,7 @@ mod plan {
                                     values,
                                     l,
                                     &mut w,
-                                    Par::Seq,
+                                    1,
                                     cfg,
                                     prev_valid,
                                     rec_of(s as u32),
@@ -2933,44 +2809,51 @@ mod plan {
                     top_failure = top_failure.min(level_fail);
                 } else {
                     let mut w = self.worker();
-                    let par = if cfg.top_threads > 1 {
-                        Par::rayon(cfg.top_threads)
-                    } else {
-                        Par::Seq
-                    };
-                    let mut run = || -> Result<usize, usize> {
-                        let mut local_dropped = 0usize;
-                        for &s in level {
+                    let par_threads = cfg.top_threads.max(1);
+                    // Reuse the dense worker team across consecutive narrow levels.
+                    // Joining it at each parent is expensive on long separator chains.
+                    // Each level still finishes before the next reads its factors.
+                    let mut run = || loop {
+                        let mut local_dropped = 0;
+                        for &s in &level {
                             if begin[s as usize] as usize > top_failure {
                                 continue;
                             }
-                            // SAFETY: every descendant is a finished task or an earlier level.
-                            local_dropped += unsafe {
+                            // SAFETY: all descendants finished in earlier levels or tasks.
+                            let result = unsafe {
                                 self.factor_supernode(
                                     symbolic,
                                     s as usize,
                                     values,
                                     l,
                                     &mut w,
-                                    par,
+                                    par_threads,
                                     cfg,
                                     prev_valid,
                                     rec_of(s),
                                 )
-                            }?;
+                            };
+                            match result {
+                                Ok(d) => local_dropped += d,
+                                Err(column) => {
+                                    top_failure = top_failure.min(column);
+                                    break;
+                                }
+                            }
                         }
-                        Ok(local_dropped)
+                        top_dropped += local_dropped;
+                        let Some(next) = levels.next_if(|next| next.len() < par_threads) else {
+                            break;
+                        };
+                        level.clear();
+                        level.extend(next.iter().copied().filter(|&s| !keep(s)));
                     };
-                    let res = if cfg.top_threads > 1 {
-                        spindle::with_lock(cfg.top_threads, run)
+                    if par_threads > 1 {
+                        spindle::with_lock(par_threads, run);
                     } else {
-                        run()
-                    };
-                    self.release(w);
-                    match res {
-                        Ok(d) => top_dropped += d,
-                        Err(column) => top_failure = top_failure.min(column),
+                        run();
                     }
+                    self.release(w);
                 }
             }
             if prof_on {
@@ -3382,23 +3265,12 @@ mod plan {
         let size = ls.ncols();
         // SAFETY: caller owns these columns.
         let x_top = unsafe { std::slice::from_raw_parts_mut(x.add(start), size) };
-        if size >= 64 {
-            let (ls_top, _) = ls.split_at_row(size);
-            let mut top = MatMut::from_column_major_slice_mut(x_top, size, 1);
-            linalg::triangular_solve::solve_lower_triangular_in_place_with_conj(
-                ls_top,
-                Conj::No,
-                top.rb_mut(),
-                Par::Seq,
-            );
-        } else {
-            for j in 0..size {
-                let col = ls.col(j).try_as_col_major().unwrap().as_slice();
-                let xj = x_top[j] / col[j];
-                x_top[j] = xj;
-                for (xi, &lij) in x_top[j + 1..].iter_mut().zip(&col[j + 1..size]) {
-                    *xi -= lij * xj;
-                }
+        for j in 0..size {
+            let col = ls.col(j).try_as_col_major().unwrap().as_slice();
+            let xj = x_top[j] / col[j];
+            x_top[j] = xj;
+            for (xi, &lij) in x_top[j + 1..].iter_mut().zip(&col[j + 1..size]) {
+                *xi -= lij * xj;
             }
         }
     }
@@ -3412,24 +3284,13 @@ mod plan {
         let size = ls.ncols();
         // SAFETY: caller owns these columns.
         let x_top = unsafe { std::slice::from_raw_parts_mut(x.add(start), size) };
-        if size >= 64 {
-            let (ls_top, _) = ls.split_at_row(size);
-            let mut top = MatMut::from_column_major_slice_mut(x_top, size, 1);
-            linalg::triangular_solve::solve_upper_triangular_in_place_with_conj(
-                ls_top.transpose(),
-                Conj::No,
-                top.rb_mut(),
-                Par::Seq,
-            );
-        } else {
-            for j in (0..size).rev() {
-                let col = ls.col(j).try_as_col_major().unwrap().as_slice();
-                let mut acc = x_top[j];
-                for (&xi, &lij) in x_top[j + 1..].iter().zip(&col[j + 1..size]) {
-                    acc -= lij * xi;
-                }
-                x_top[j] = acc / col[j];
+        for j in (0..size).rev() {
+            let col = ls.col(j).try_as_col_major().unwrap().as_slice();
+            let mut acc = x_top[j];
+            for (&xi, &lij) in x_top[j + 1..].iter().zip(&col[j + 1..size]) {
+                acc -= lij * xi;
             }
+            x_top[j] = acc / col[j];
         }
     }
 
@@ -3875,9 +3736,6 @@ mod plan {
             let mut hist_total = vec![[0u64; 8]; nd];
             let mut tiles_total = 0u64;
             let mut audited = 0usize;
-            let threads = rayon::current_num_threads();
-            let old_par = faer::get_global_parallelism();
-            faer::set_global_parallelism(Par::Seq);
             for (i, &s) in self.top.iter().enumerate() {
                 let level = self.top_level[i];
                 if level > max_level {
@@ -3895,20 +3753,21 @@ mod plan {
                     lp[j * nrows + j..(j + 1) * nrows]
                         .copy_from_slice(&blk[j * nrows + j..(j + 1) * nrows]);
                 }
-                let lpm = MatRef::from_column_major_slice(&lp, nrows, ncols);
                 let mut g = vec![0.0f64; nrows * ncols];
-                linalg::matmul::matmul(
-                    MatMut::from_column_major_slice_mut(&mut g, nrows, ncols),
-                    faer::Accum::Replace,
-                    lpm,
-                    lpm.subrows(0, ncols).transpose(),
-                    1.0,
-                    if threads > 1 {
-                        Par::rayon(threads)
-                    } else {
-                        Par::Seq
-                    },
-                );
+                // SAFETY: `lp` is column-major `nrows x ncols` and `g` is column-major `nrows x ncols`.
+                unsafe {
+                    faer_0fma::matmul_nt_replace(
+                        nrows,
+                        ncols,
+                        ncols,
+                        g.as_mut_ptr(),
+                        nrows,
+                        lp.as_ptr(),
+                        nrows,
+                        lp.as_ptr(),
+                        nrows,
+                    );
+                }
                 drop(lp);
                 // Row tiles: separator rows, then ancestor (pattern) rows. Column tiles are the
                 // first `n_ct` row tiles.
@@ -4105,7 +3964,6 @@ mod plan {
                     );
                 }
             }
-            faer::set_global_parallelism(old_par);
             for (di, &delta) in deltas.iter().enumerate() {
                 let n = tiles_total.max(1) as f64;
                 let h = &hist_total[di];

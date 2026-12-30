@@ -7,7 +7,7 @@
 //!
 //! | Variable | Default | Effect |
 //! |---|---|---|
-//! | `FAST_UNSTEADY_GPU_AMG_TOL` | `1e-9` | Relative residual stopping tolerance `||r||_2 / ||b||_2 <= tol`. |
+//! | `FAST_UNSTEADY_GPU_AMG_TOL` | `1e-9` | Relative residual stopping tolerance `||r||_2 / ||b||_2 <= tol`. Unset, the resident SWE engine uses `1e-12` with multigrid. |
 //! | `FAST_UNSTEADY_GPU_AMG_MAX_ITERS` | `1000` | Maximum outer Krylov iterations per solve: a cap only. The `adaptive` V-PCG probe budget is `min(max_iters, 160)` (`FAST_UNSTEADY_GPU_AMG_SWITCH_ITERS`) and the K-cycle latches after two consecutive missed probes (re-probed every `FAST_UNSTEADY_GPU_AMG_K_REPROBE` = 20 K-solves), so a solve that ends below both caps takes the same path, bit for bit, at any `max_iters`. |
 //! | `FAST_UNSTEADY_GPU_AMG_K_REPROBE` | `20` | K-cycle solves after which a latched adaptive solver re-probes the V-cycle (`0` = never; a K-solve of 12 or fewer iterations also re-probes). Read by the plugin. |
 //! | `FAST_UNSTEADY_GPU_AMG_REBUILD_WET_FRAC` | `0.02` | Rebuild the frozen hierarchy when more than this fraction of level-0 off-diagonals that were zero at build time became nonzero (wet-front drift; `0` = off). Read by the plugin. |
@@ -16,7 +16,7 @@
 //! | `FAST_UNSTEADY_GPU_REBUILD_BACKOFF` | `0` | Opt-in rules against host rebuilds that cannot help: `rows` (rows the build itself left outside the aggregates do not ask for a rebuild), `slow` (a slow-solve rebuild that did not help is not repeated at once), `1` (both). Results are not bitwise those of the default; see `docs/gpu-dw-vram.md`. Read by the plugin. |
 //! | `FAST_UNSTEADY_GPU_PG_PCG_CAP` | `32` | Jacobi-PCG iterations a diffusion-wave local grid above 4096 cells may take before it builds an AMG hierarchy (`32`..`4096`). `256` saves nearly every such hierarchy on some plans and slows others; see `docs/gpu-dw-vram.md`. Read by the plugin. |
 //! | `FAST_UNSTEADY_GPU_AMG_W_REGIME` | `0` | `n` in `1..=1000`: under `adaptive`, a converged V-PCG solve of `n` or more iterations moves the later solves to the relaxed W-cycle until a rebuild or the K re-probe (`0` = never). Slower on the cards tested so far. Read by the plugin. |
-//! | `FAST_UNSTEADY_GPU_SWE_CERT_STOP` | `1` | `0` restores the fixed `1e-9` residual stop of the resident SWE pressure solves (no stage-error stop, no inexact Newton). `_CERT_TOL` (ft), `_CERT_VTOL` (ft/s), `_CERT_MODE` and `FAST_UNSTEADY_GPU_SWE_INEXACT` tune it; see `docs/gpu-swe-vram.md`. Read by the plugin. |
+//! | `FAST_UNSTEADY_GPU_SWE_CERT_STOP` | `0`; `1` with Jacobi | `1` lets an estimate of the stage error also end a resident SWE pressure solve, and loosens the residual tolerance far from the solution (inexact Newton). Faster with multigrid, but not the results of HEC-RAS in cells that don't settle. `_CERT_TOL` (ft), `_CERT_VTOL` (ft/s), `_CERT_MODE` and `FAST_UNSTEADY_GPU_SWE_INEXACT` tune it; see `docs/gpu-swe-vram.md`. Read by the plugin. |
 //! | `FAST_UNSTEADY_GPU_AMG_CERT_STRICT` | `0` | `1` forms the Q0.16 smoother weights with a round-down division instead of the stored reciprocal, and gives a VRAM-resident session the Schur-Collatz certified stop. Slower. `FAST_UNSTEADY_GPU_DW_CERT_MODE=enclosure` also checks each solution; see `docs/gpu-dw-vram.md`. Read by the plugin. |
 //! | `FAST_UNSTEADY_GPU_AMG_MIN_N` | `4096` | Problems with `n < min_n` delegate to CPU `AmgSpdSolver`. |
 //! | `FAST_UNSTEADY_GPU_AMG_DEVICE` | `0` | CUDA device ordinal. |

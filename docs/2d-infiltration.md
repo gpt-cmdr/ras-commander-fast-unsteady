@@ -44,7 +44,8 @@ in binary64, with the step's gross rain rate r (ft/s), step dt (s) and depth P =
   SCS excess, times 1/dt, floored at the minimum rate and capped at P x (1/dt). The infiltrated
   depth grows by rate x dt; the stored excess becomes the cumulative rainfall less the infiltrated
   depth.
-- **Reciprocal.** The engine multiplies by the reciprocal of the step instead of dividing. The two
+- **Reciprocal.** The engine multiplies by the reciprocal of the step instead of dividing, as the Windows
+  build of HEC-RAS 7.0.2 does ([its Linux build divides](#windows-and-linux-builds-of-hec-ras-702)). The two
   differ in the last bit, which is visible in the excess series against the native results (575 of
   42,834 values differ in the 24 h fixture with a division, 14 with the reciprocal).
 - **Surface excess.** The excess rate routed to the cell is max(r - infiltration rate, +0). With
@@ -87,6 +88,35 @@ switch also lets the two gates of [Courant stepping](#courant-stepping) act.
 
 On the native references held, the switch forms of S and the SCS denominator move last bits of the
 hydraulics. The other three give the same bits as the default forms in every case.
+
+### Windows and Linux builds of HEC-RAS 7.0.2
+
+The two builds round the loss rate below the initial abstraction differently: Windows takes `P x (1 / dt)` and
+Linux takes `P / dt`. The hydraulic effect of one rounding is nil, but it decides which dry cells keep a
+rounding of the rain rate as surface excess. Those cells seed the step's active grid, and above 30 percent of the
+mesh HEC-RAS drops that grid for the whole mesh. The two builds can then take a different local re-solve grid.
+
+| Native result, one core | Differing `Cell Cumulative Excess Depth` values, `P x (1 / dt)` | `P / dt` |
+|---|---:|---:|
+| `cn_reset24_m2`, Windows | **0** | 575 |
+| `cn_reset24_m2`, Linux (same input) | 575 | **0** |
+| 293k-cell rain plan, Linux, at 90 minutes (of 292,677 cells) | 291,646 | 4,568 |
+
+The two natives of `cn_reset24_m2` differ from each other in the same 575 values and in no water surface.
+
+`--cn-loss-mode linux` (or its environment fallback `FAST_UNSTEADY_CN_LOSS_DIVIDES=1`) takes the
+Linux form, for a comparison with a Linux result. `--cn-loss-mode windows` (the default when both
+the flag and environment variable are omitted) keeps the Windows form on every platform; an invalid
+flag or environment value is refused (exit 2). A run with the Linux form prints a note, and every
+solve receipt records `cn_loss_mode` (`"windows"` or `"linux"`), `cn_loss_divides`, and
+`engine_report.accuracy_tier_inputs.cn_loss_mode`. On the 293k-cell rain plan (diffusion wave, 3 h)
+against the Linux native, the default form leaves two cells above 0.01 ft (0.0121 ft); with
+`--cn-loss-mode linux` every reported water surface equals the native's (`0.0000 ft` L2).
+
+Not established: which form each build takes above the initial abstraction (the results held give the same bits
+either way), and whether the builds differ for the deficit-and-constant and Green-Ampt methods. The switch
+changes neither. The device loss step of `gpu-amg-vram` has only the default form, so with the switch on the
+loss runs on the host.
 
 ## Fixture
 
@@ -628,8 +658,8 @@ with the switches on they have no refusal left to waive.
 `Geometry/Infiltration` or `Geometry/Percent Impervious` group when any 2D area carries
 infiltration or impervious parameters. The report uses the corresponding infiltration or
 percent-impervious refusal key, even when the per-area layers qualify. One `Geometry/Infiltration`
-form is admitted under each rule set: [base overrides](#base-overrides) alone under HEC-RAS 6.6, and
-the complete [override-region layer](#override-regions-hec-ras-70) under 7.0. The rainfall opt-in
+form is admitted under HEC-RAS 6.6 and 7.0, [base overrides](#base-overrides) alone, and a second one
+under 7.0, the complete [override-region layer](#override-regions-hec-ras-70). The rainfall opt-in
 leaves these refusals in place. The reference plan HDFs use per-area datasets. When no area
 carries infiltration or impervious parameters, the capability report lists the group as
 `geometry.infiltration_layer_unused` without refusing the plan.
@@ -638,8 +668,8 @@ carries infiltration or impervious parameters, the capability report lists the g
 
 Regional models often carry a `Geometry/Infiltration/Base Overrides` table: one row per land-cover
 and soil class, with the curve number, abstraction ratio and minimum rate edited in the geometry.
-HEC-RAS compiles it into the per-cell datasets of each 2D area, and the solver reads those. Under
-the HEC-RAS 6.6 rule set the engine does the same:
+HEC-RAS compiles it into the per-cell datasets of each 2D area, and the solver reads those. The
+engine does the same:
 
 - A top-level group whose only member is `Base Overrides` is reported as
   `geometry.infiltration_base_overrides` and changes nothing. Any other member still refuses.
@@ -647,7 +677,10 @@ the HEC-RAS 6.6 rule set the engine does the same:
   exactly -9999: HEC-RAS 7.0.2 gives bitwise the same results for BaldEagle p06 (246 of 246 datasets)
   with -9999 in every cell as with 0. Any other negative rate is refused under 7.0.
 
-Under the HEC-RAS 7.0 rule set the table alone keeps its refusal.
+Under the HEC-RAS 7.0 rule set the table alone is admitted when every 2D area holds the three per-cell
+curve-number datasets (`Abstraction Ratio`, `Curve Number`, `Minimum Infiltration Rate`). HEC-RAS 7.0.2
+does not read the table then: BaldEagle p06 gives bitwise the same results with it and without it
+([Override regions](#override-regions-hec-ras-70)). Without those datasets the refusal stays.
 
 Two Texas eBFE models were graded against one-core HEC-RAS 6.6: MIDG02 (507,853 cells, with the
 table) and UPGU3 (292,677 cells, without it), both with -9999 as the minimum rate in every cell.
@@ -684,7 +717,8 @@ when all of these hold:
 - `Variables` holds exactly `Abstraction Ratio`, `Curve Number` and `Minimum Infiltration Rate`;
 - every 2D area holds those three per-cell datasets.
 
-Anything else keeps the `geometry.2d_infiltration` refusal. So does a `Geometry/Percent Impervious`
+Apart from [base overrides](#base-overrides) alone, anything else keeps the
+`geometry.2d_infiltration` refusal. So does a `Geometry/Percent Impervious`
 group (`geometry.2d_percent_impervious`): the layer tested was synthetic, and no layer written by
 HEC-RAS was available to confirm its members.
 

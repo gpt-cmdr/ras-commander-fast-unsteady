@@ -76,7 +76,7 @@ fn usage_errors_exit_2() {
         ),
         (
             &["solve", "in.hdf", "--physics", "swe"],
-            "--physics accepts auto, hecras-702, swe-hll-tsg, swe-sx, not swe",
+            "--physics accepts auto, hecras-702, swe-hll-tsg, swe-sx, ras2025-explicit, not swe",
         ),
         (
             &["solve", "in.hdf", "--threads", "1", "--threads", "2"],
@@ -210,7 +210,7 @@ fn physics_refusal(command: &[&str], flags: &[&str]) -> Option<String> {
     Some(refused.to_owned())
 }
 
-/// Research modes require their own grant. Only a standalone swe-sx solve can run one.
+/// Research modes require their own grant. Only a standalone solve can run one.
 #[test]
 fn research_physics_requires_a_grant_and_a_supported_command() {
     let dir = std::env::temp_dir().join(format!("fu-physics-{}", std::process::id()));
@@ -235,18 +235,25 @@ fn research_physics_requires_a_grant_and_a_supported_command() {
         "physics.swe_hll_tsg",
         "--allow-unqualified-feature",
         "physics.swe_sx",
+        "--allow-unqualified-feature",
+        "physics.ras2025_explicit",
     ];
     for command in commands {
         for (mode, key, other) in [
             ("swe-hll-tsg", "physics.swe_hll_tsg", "physics.swe_sx"),
             ("swe-sx", "physics.swe_sx", "physics.swe_hll_tsg"),
+            (
+                "ras2025-explicit",
+                "physics.ras2025_explicit",
+                "physics.swe_sx",
+            ),
         ] {
             let ask = ["--physics", mode];
             let refused = |extra: &[&str]| physics_refusal(command, &[&ask, extra].concat());
             assert_eq!(refused(&[]).as_deref(), Some(key), "{command:?}");
             let wrong = refused(&["--allow-unqualified-feature", other]);
             assert_eq!(wrong.as_deref(), Some(key), "{command:?}");
-            if command[0] == "solve" && mode == "swe-sx" {
+            if command[0] == "solve" && mode != "swe-hll-tsg" {
                 let result =
                     run(&[&command[..], &ask, &["--allow-unqualified-feature", key]].concat());
                 let v: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();

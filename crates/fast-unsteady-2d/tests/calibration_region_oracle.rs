@@ -31,7 +31,7 @@ fn calibration_regions_match_native() {
         assert!(hours > 0);
         model.end = model.end.min(model.start + 3600 * hours);
     }
-    let dss = DssIntervals::read(&bundle, model.base_step_seconds).unwrap();
+    let dss = DssIntervals::read(&bundle, model.base_step_seconds()).unwrap();
     let output = model
         .run_fixed_step_outputs(dw::mkl_solver, dss.hydrograph_seconds)
         .unwrap();

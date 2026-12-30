@@ -35,7 +35,7 @@ fn bald_eagle_p18_two_mesh_run() {
         other => panic!("unsupported p18 backend {other:?}"),
     };
     let start = Instant::now();
-    let dss = DssIntervals::read(&bundle, model.base_step_seconds).unwrap();
+    let dss = DssIntervals::read(&bundle, model.base_step_seconds()).unwrap();
     let out = model
         .run_fixed_step_outputs(solver, dss.hydrograph_seconds)
         .unwrap();

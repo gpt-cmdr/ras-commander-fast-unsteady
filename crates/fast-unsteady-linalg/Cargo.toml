@@ -29,7 +29,9 @@ mkl-link = ["mkl"]
 # Pure-Rust sparse LU/Cholesky backend (faer).
 faer = ["dep:faer"]
 # Opt-in multi-threaded faer supernodal Cholesky and nested dissection (Par::Seq remains the default).
-faer-parallel = ["faer", "faer/rayon", "dep:rayon", "dep:spindle", "dep:private-gemm-x86", "amg-parallel"]
+# Parallelism uses `rayon` + `spindle` directly with pure-Rust 0-FMA AVX2/AVX-512F dense kernels
+# (`faer_0fma`), avoiding `faer/std`, `faer/rayon`, and `private-gemm-x86` FMA codegen.
+faer-parallel = ["faer", "dep:rayon", "dep:spindle", "amg-parallel"]
 # Persistent rayon worker pool for the CPU AMG kernels (`FAST_UNSTEADY_AMG_THREADS > 1`) in place of
 # per-kernel OS thread spawns, and a lower default parallel row threshold (8,192 instead of 65,536).
 amg-parallel = ["dep:rayon"]
@@ -39,14 +41,12 @@ solver-stats = []
 [dependencies]
 # `rayon` is only pulled in by the opt-in `faer-parallel` feature; default 1-thread runs use Par::Seq,
 # so results do not depend on thread count. No rand, no npy.
-# faer-fast: faer 0.24.4 with a pre-permuted numeric plan (bitwise the faer 0.24.4 factors).
-faer = { package = "faer-fast", version = "=0.24.401", optional = true, default-features = false, features = ["std", "sparse-linalg"] }
+# faer-fast: faer 0.24.4 with a pre-permuted numeric plan. Built without `std`/`rayon` so neither
+# `pulp`, `gemm`, `nano-gemm`, nor `private-gemm-x86` emits FMA instructions; dense supernodal
+# kernels run through our 0-FMA SSE2/AVX2/AVX-512F kernels in `faer_0fma`.
+faer = { package = "faer-fast", version = "=0.24.401", optional = true, default-features = false, features = ["sparse-linalg"] }
 rayon = { version = "1.12", optional = true }
 spindle = { version = "0.2.6", optional = true }
-
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-# The dense kernel faer itself calls on x86-64 (`faer_subtree` issues the same calls).
-private-gemm-x86 = { version = "0.1.22", optional = true, default-features = false }
 
 [[example]]
 name = "spd_scaling"

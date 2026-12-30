@@ -78,7 +78,7 @@ fn peak_streaming(rows: usize) -> usize {
                     Row::new(format!("Results/Area/{name}"), r, &row).unwrap()
                 })
                 .collect();
-            sink.send(batch);
+            sink.send(batch).unwrap();
         }
         sink.generation()
     });

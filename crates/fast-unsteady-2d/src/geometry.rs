@@ -3,7 +3,12 @@
 use crate::dw_gradient::FaceGradients;
 use crate::htab::{HydraulicTables, Tables, repair_repeats};
 use crate::mesh::{Cell, Face, Mesh, OrientedFace};
-use fast_unsteady_bundle::{Bundle, hdf::H5};
+use crate::par::{Cost, DisjointSlice, GRAIN, ordered_scan, pool_for};
+use fast_unsteady_bundle::{
+    Bundle,
+    hdf::{H5, Values},
+};
+use rayon::{ThreadPool, prelude::*};
 use std::sync::{Arc, OnceLock};
 use std::{ops::Range, path::Path};
 
@@ -24,20 +29,37 @@ pub struct FlowArea {
 /// every user of the area.
 #[derive(Default)]
 pub(crate) struct Derived {
-    gradients: OnceLock<Result<FaceGradients, String>>,
+    // Only this stencil depends on the mesh alone. Both GPU uploads contain Manning's n.
+    gradients: Arc<OnceLock<Result<FaceGradients, String>>>,
     /// The arrays a VRAM-resident session uploads, kept only while a session is being created.
     #[cfg(feature = "gpu-amg")]
     pub(crate) upload: std::sync::Mutex<std::sync::Weak<crate::model::vram_dw::StaticUpload>>,
     /// Likewise for the SWE engine.
     #[cfg(feature = "gpu-amg")]
-    pub(crate) swe_upload:
-        std::sync::Mutex<std::sync::Weak<fast_unsteady_gpu_dw_cuda::SweVramMesh>>,
+    pub(crate) swe_upload: std::sync::Mutex<SweUpload>,
+}
+
+/// Weak keys also invalidate the cached upload if a caller replaces a public table.
+#[cfg(feature = "gpu-amg")]
+#[derive(Default)]
+pub(crate) struct SweUpload {
+    pub mesh: std::sync::Weak<Mesh>,
+    pub faces: std::sync::Weak<Tables<4>>,
+    pub upload: std::sync::Weak<fast_unsteady_gpu_dw_cuda::SweVramMesh>,
 }
 
 impl std::fmt::Debug for Derived {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Derived").finish_non_exhaustive()
     }
+}
+
+/// The parts of one area invariant under a storm's loss and roughness overrides.
+struct Topology {
+    name: String,
+    mesh: Arc<Mesh>,
+    cell_volume: Arc<Tables<2>>,
+    gradients: Arc<OnceLock<Result<FaceGradients, String>>>,
 }
 
 #[derive(Debug)]
@@ -60,6 +82,7 @@ impl Geometry {
     /// is read from that group alone. When `--mesh-cache` / `FAST_UNSTEADY_MESH_CACHE` is active,
     /// loads from (or populates) a SHA-256-keyed `.fumesh` mmap snapshot.
     pub fn from_bundle(bundle: &Bundle) -> Result<Self, String> {
+        let _phase = crate::phases::enter(crate::phases::Phase::Geometry);
         let read_with_cache = || {
             if let Some(cache_dir) = crate::mesh_cache::cache_dir() {
                 let (mut geom, _) = crate::mesh_cache::load_snapshot(&cache_dir, &bundle.h5)?;
@@ -79,8 +102,56 @@ impl Geometry {
         if !bundle.is_shared() {
             return read_with_cache();
         }
-        let read =
-            bundle.shared_geometry("2d.geometry", || read_with_cache().map(Self::without_memos))?;
+        let read = bundle.shared_geometry("2d.geometry", || {
+            // The first plan reads the whole geometry once, including any mmap snapshot.
+            // Publish only immutable topology here. A different geometry must build its own
+            // Derived (both SWE and DW upload caches), even when its mesh is identical.
+            let mut first = None;
+            let topology = bundle.shared_topology("2d.topology", || {
+                let geometry = read_with_cache()?.without_memos();
+                let areas: Vec<_> = geometry
+                    .areas
+                    .iter()
+                    .map(|a| Topology {
+                        name: a.name.clone(),
+                        mesh: a.mesh.clone(),
+                        cell_volume: a.tables.cell_volume.clone(),
+                        gradients: a.derived.gradients.clone(),
+                    })
+                    .collect();
+                first = Some(geometry);
+                Ok::<_, String>(areas)
+            })?;
+            if let Some(geometry) = first {
+                return Ok::<_, String>(geometry);
+            }
+            let pool = fast_unsteady_h5::reader_pool();
+            let mut areas = Vec::with_capacity(topology.len());
+            for t in topology.iter() {
+                let face_area =
+                    read_faces(&bundle.h5, pool.as_deref(), &t.name, t.mesh.faces.len())?;
+                let area = FlowArea {
+                    name: t.name.clone(),
+                    mesh: t.mesh.clone(),
+                    tables: HydraulicTables {
+                        cell_volume: t.cell_volume.clone(),
+                        face_area: Arc::new(face_area),
+                        face_memo: Default::default(),
+                    },
+                    derived: Arc::new(Derived {
+                        gradients: t.gradients.clone(),
+                        #[cfg(feature = "gpu-amg")]
+                        upload: Default::default(),
+                        #[cfg(feature = "gpu-amg")]
+                        swe_upload: Default::default(),
+                    }),
+                };
+                crate::htab::certify::audit_or_enforce_from_env(&area)?;
+                areas.push(area);
+            }
+            bundle.h5.verify_source()?;
+            Ok(Self { areas })
+        })?;
         Ok(read.share())
     }
 
@@ -174,10 +245,16 @@ impl FlowArea {
         &self.derived
     }
 
+    /// The large arrays are decoded, checked and built on the pool that inflates their chunks.
+    /// Every element is computed on its own, and an invalid plan gives the error of its first
+    /// invalid element, so neither depends on the thread count.
     fn read(h5: &H5, name: &str, physical_cell_count: usize) -> Result<Self, String> {
+        let pool = fast_unsteady_h5::reader_pool();
+        let pool = pool.as_deref();
         let path = |dataset: &str| format!("{AREAS}/{name}/{dataset}");
-        let centers = rows::<2, _>(
-            h5.f64_array(&path("Cells Center Coordinate"))?,
+        let centers = f64_rows(
+            pool,
+            h5.f64_values(&path("Cells Center Coordinate"))?,
             "cell centers",
         )?;
         let cell_count = centers.len();
@@ -194,20 +271,18 @@ impl FlowArea {
             cell_count,
             "cell surface area",
         )?;
-        let face_points = rows::<2, _>(
-            h5.f64_array(&path("FacePoints Coordinate"))?,
+        let face_points = f64_rows(
+            pool,
+            h5.f64_values(&path("FacePoints Coordinate"))?,
             "face point coordinates",
         )?;
-        let face_cells = rows::<2, _>(h5.i32_array(&path("Faces Cell Indexes"))?, "face cells")?;
+        let face_cells = h5.i32_array(&path("Faces Cell Indexes"))?;
+        let face_cells = row_slices::<2, _>(&face_cells, "face cells")?;
         let face_count = face_cells.len();
-        let face_nodes = rows::<2, _>(
-            h5.i32_array(&path("Faces FacePoint Indexes"))?,
-            "face endpoints",
-        )?;
-        let normals = rows::<3, _>(
-            h5.f32_array(&path("Faces NormalUnitVector and Length"))?,
-            "face normals and lengths",
-        )?;
+        let face_nodes = h5.i32_array(&path("Faces FacePoint Indexes"))?;
+        let face_nodes = row_slices::<2, _>(&face_nodes, "face endpoints")?;
+        let normals = h5.f32_array(&path("Faces NormalUnitVector and Length"))?;
+        let normals = row_slices::<3, _>(&normals, "face normals and lengths")?;
         let face_z = column(
             h5.f32_array(&path("Faces Minimum Elevation"))?,
             face_count,
@@ -217,16 +292,11 @@ impl FlowArea {
             return Err("inconsistent face counts".into());
         }
 
-        let mut faces = Vec::with_capacity(face_count);
-        for (index, ((cells, nodes), normal)) in face_cells
-            .into_iter()
-            .zip(face_nodes)
-            .zip(normals)
-            .enumerate()
-        {
-            let cells = indices(cells, cell_count, "cell", index)?;
-            let points = indices(nodes, face_points.len(), "point", index)?;
-            let [nx, ny, length] = normal;
+        let point_count = face_points.len();
+        let faces = build(pool, face_count, |index| {
+            let cells = indices(face_cells[index], cell_count, "cell", index)?;
+            let points = indices(face_nodes[index], point_count, "point", index)?;
+            let [nx, ny, length] = normals[index];
             if cells[0] == cells[1]
                 || cells.iter().all(|&cell| cell >= physical_cell_count)
                 || points[0] == points[1]
@@ -238,29 +308,25 @@ impl FlowArea {
             {
                 return Err(format!("invalid face {index}"));
             }
-            faces.push(Face {
+            Ok(Face {
                 cells,
                 points,
                 unit_normal: [nx, ny],
                 length,
                 minimum_elevation: face_z[index],
-            });
-        }
+            })
+        })?;
 
-        let cell_face_rows = rows::<2, _>(
-            h5.i32_array(&path("Cells Face and Orientation Values"))?,
-            "oriented cell faces",
-        )?;
+        let cell_face_rows = h5.i32_array(&path("Cells Face and Orientation Values"))?;
+        let cell_face_rows = row_slices::<2, _>(&cell_face_rows, "oriented cell faces")?;
         let cell_face_ranges = ranges(
             h5.i32_array(&path("Cells Face and Orientation Info"))?,
             cell_count,
             cell_face_rows.len(),
             "oriented cell faces",
         )?;
-        let mut cells = Vec::with_capacity(cell_count);
-        let mut cell_faces = Vec::with_capacity(cell_face_rows.len());
-        let mut face_sides = vec![[false; 2]; face_count];
-        for (cell, range) in cell_face_ranges.into_iter().enumerate() {
+        let cells = build(pool, cell_count, |cell| {
+            let range = cell_face_ranges[cell].clone();
             if range.is_empty()
                 || !centers[cell].iter().all(|x| x.is_finite())
                 || (cell < physical_cell_count
@@ -270,7 +336,8 @@ impl FlowArea {
             {
                 return Err(format!("invalid cell {cell}"));
             }
-            for &[id, orientation] in &cell_face_rows[range.clone()] {
+            let entries = &cell_face_rows[range.clone()];
+            for (at, &[id, orientation]) in entries.iter().enumerate() {
                 let face =
                     usize::try_from(id).map_err(|_| format!("cell {cell}: negative face {id}"))?;
                 let side = match orientation {
@@ -282,44 +349,54 @@ impl FlowArea {
                         ));
                     }
                 };
-                if faces.get(face).map(|f| f.cells[side]) != Some(cell) || face_sides[face][side] {
+                // A side of a face names one cell, so only that cell can hold the side twice.
+                if faces.get(face).map(|f| f.cells[side]) != Some(cell)
+                    || entries[..at].contains(&[id, orientation])
+                {
                     return Err(format!("cell {cell}: inconsistent adjacency for face {id}"));
                 }
-                face_sides[face][side] = true;
-                cell_faces.push(OrientedFace { face, orientation });
             }
-            cells.push(Cell {
+            Ok(Cell {
                 center: centers[cell],
                 minimum_elevation: cell_z[cell],
                 surface_area: cell_area[cell],
                 faces: range,
-            });
-        }
-        if face_sides.contains(&[false, true])
-            || face_sides.contains(&[true, false])
-            || face_sides.contains(&[false, false])
-        {
+            })
+        })?;
+        // The entries are distinct sides of faces, so they are all of them when there are as many.
+        if cell_face_rows.len() != 2 * face_count {
             return Err("a face is missing from its adjacent cells".into());
         }
+        let cell_faces = build(pool, cell_face_rows.len(), |entry| {
+            let [id, orientation] = cell_face_rows[entry];
+            Ok(OrientedFace {
+                face: id as usize,
+                orientation,
+            })
+        })?;
 
         let cell_volume = table(
             h5,
+            pool,
             &path("Cells Volume Elevation"),
             cell_count,
             |cell, curve| repair_repeats(curve, f64::from(cells[cell].surface_area)),
         )?;
-        let face_area = table(h5, &path("Faces Area Elevation"), face_count, |_, _| ())?;
+        let face_area = read_faces(h5, pool, name, face_count)?;
         for cell in 0..cell_count {
             if cell_volume.curve(cell).is_empty() == (cell < physical_cell_count) {
                 return Err(format!("cell {cell}: unexpected volume curve length"));
             }
         }
-        if face_area.ranges.iter().any(|r| r.len() < 2) {
-            return Err("face area curve has fewer than two rows".into());
-        }
 
-        let mut mesh =
-            Mesh::with_edge_vectors(cells, faces, face_points, physical_cell_count, cell_faces);
+        let mut mesh = Mesh::with_edge_vectors_on(
+            pool,
+            cells,
+            faces,
+            face_points,
+            physical_cell_count,
+            cell_faces,
+        );
         mesh.legacy_swe = legacy_swe(h5)?;
         let tables = HydraulicTables {
             cell_volume: Arc::new(cell_volume),
@@ -332,6 +409,20 @@ impl FlowArea {
     }
 }
 
+fn read_faces(
+    h5: &H5,
+    pool: Option<&ThreadPool>,
+    name: &str,
+    count: usize,
+) -> Result<Tables<4>, String> {
+    let path = format!("{AREAS}/{name}/Faces Area Elevation");
+    let faces = table(h5, pool, &path, count, |_, _| ())?;
+    if faces.ranges.iter().any(|r| r.len() < 2) {
+        return Err("face area curve has fewer than two rows".into());
+    }
+    Ok(faces)
+}
+
 fn indices(pair: [i32; 2], bound: usize, kind: &str, face: usize) -> Result<[usize; 2], String> {
     let [a, b] = pair.map(|i| i as usize);
     if a >= bound || b >= bound {
@@ -342,13 +433,65 @@ fn indices(pair: [i32; 2], bound: usize, kind: &str, face: usize) -> Result<[usi
     Ok([a, b])
 }
 
+/// `make(i)` of every `i` in `0..len`, or the error of the lowest `i` that has one.
+fn build<T: Send>(
+    pool: Option<&ThreadPool>,
+    len: usize,
+    make: impl Fn(usize) -> Result<T, String> + Sync + Send,
+) -> Result<Vec<T>, String> {
+    if let Some(pool) = pool_for(pool, len, Cost::Light) {
+        let all = || (0..len).into_par_iter().with_min_len(GRAIN);
+        let built = pool.install(|| all().map(&make).collect::<Result<Vec<T>, String>>());
+        if built.is_ok() {
+            return built;
+        }
+    }
+    (0..len).map(make).collect()
+}
+
+/// The rows of a dataset of `N` columns, as stored.
+fn row_slices<'a, const N: usize, T>(
+    (shape, values): &'a (Vec<u64>, Vec<T>),
+    label: &str,
+) -> Result<&'a [[T; N]], String> {
+    columns_are::<N>(shape, label)?;
+    Ok(values.as_chunks::<N>().0)
+}
+
+fn columns_are<const N: usize>(shape: &[u64], label: &str) -> Result<(), String> {
+    if shape.len() != 2 || shape[1] != N as u64 {
+        return Err(format!("{label}: expected {N} columns, got {shape:?}"));
+    }
+    Ok(())
+}
+
+fn f64_rows<const N: usize>(
+    pool: Option<&ThreadPool>,
+    (shape, values): (Vec<u64>, Values<8>),
+    label: &str,
+) -> Result<Vec<[f64; N]>, String> {
+    columns_are::<N>(&shape, label)?;
+    build(pool, values.count() / N, |row| {
+        Ok(std::array::from_fn(|k| values.get(row * N + k)))
+    })
+}
+
+fn f32_rows<const N: usize>(
+    pool: Option<&ThreadPool>,
+    (shape, values): (Vec<u64>, Values<4>),
+    label: &str,
+) -> Result<Vec<[f32; N]>, String> {
+    columns_are::<N>(&shape, label)?;
+    build(pool, values.count() / N, |row| {
+        Ok(std::array::from_fn(|k| values.get(row * N + k)))
+    })
+}
+
 pub(crate) fn rows<const N: usize, T: Copy>(
     (shape, values): (Vec<u64>, Vec<T>),
     label: &str,
 ) -> Result<Vec<[T; N]>, String> {
-    if shape.len() != 2 || shape[1] != N as u64 {
-        return Err(format!("{label}: expected {N} columns, got {shape:?}"));
-    }
+    columns_are::<N>(&shape, label)?;
     Ok(values.as_chunks::<N>().0.to_vec())
 }
 
@@ -397,25 +540,45 @@ pub(crate) fn ranges(
 /// The tables at `path`, each passed through `repair` before it is checked.
 fn table<const N: usize>(
     h5: &H5,
+    pool: Option<&ThreadPool>,
     path: &str,
     count: usize,
-    repair: impl Fn(usize, &mut [[f32; N]]),
+    repair: impl Fn(usize, &mut [[f32; N]]) + Sync + Send,
 ) -> Result<Tables<N>, String> {
-    let mut values = rows::<N, _>(h5.f32_array(&format!("{path} Values"))?, path)?;
+    let dataset = format!("{path} Values");
+    let mut values = f32_rows::<N>(pool, h5.f32_values(&dataset)?, path)?;
+    h5.release(&dataset);
     let ranges = ranges(
         h5.i32_array(&format!("{path} Info"))?,
         count,
         values.len(),
         path,
     )?;
-    for (index, range) in ranges.iter().enumerate() {
-        let curve = &mut values[range.clone()];
-        repair(index, curve);
-        if curve.iter().flatten().any(|x| !x.is_finite())
-            || curve.windows(2).any(|w| w[0][0] >= w[1][0])
-        {
-            return Err(format!("{path}: invalid curve in row {index}"));
-        }
+    let curves = DisjointSlice::new(&mut values);
+    let first_invalid = ordered_scan(
+        pool,
+        Cost::Light,
+        count,
+        |indices| {
+            let mut invalid = None;
+            for index in indices {
+                // SAFETY: `ranges` gives the curves consecutive ranges that do not overlap
+                // (checked there), and the scan visits every index once.
+                let curve = unsafe { curves.range_mut(ranges[index].clone()) };
+                repair(index, curve);
+                if invalid.is_none()
+                    && (curve.iter().flatten().any(|x| !x.is_finite())
+                        || curve.windows(2).any(|w| w[0][0] >= w[1][0]))
+                {
+                    invalid = Some(index);
+                }
+            }
+            invalid
+        },
+        Option::or,
+    );
+    match first_invalid {
+        Some(index) => Err(format!("{path}: invalid curve in row {index}")),
+        None => Ok(Tables::from_owned(ranges, values)),
     }
-    Ok(Tables::from_owned(ranges, values))
 }

@@ -36,8 +36,9 @@ its volume solve on the GPU. The host-managed route excludes same-mesh links,
 legacy rules, strict volume checks, local structure
 seeds and rain applied after boundary terms. Mode-32 bridges use the host controller and a sparse list of
 interior conveyance multipliers before gradient weighting. The dedicated single-area route
-retains its own fixed-step same-mesh support described below, with breaches, gates, culverts and
-weir equations. The
+steps same-mesh connections itself, on a fixed step and on the Courant clock, with breaches, gates,
+culverts and weir equations ([below](#same-mesh-connections)). It then also writes every additional
+2D output variable, which other plans take through the host-managed route. The
 hybrid solver's `min_n` cutoff does not apply: the backend was explicitly selected, so
 every qualifying mesh steps on the device.
 
@@ -86,10 +87,10 @@ output row rebuilds the last step's host forcing from those stages and the flow-
 snapshot taken before that step, so boundary-line hydrographs report the step's own
 forcing rather than a forcing refreshed at the read-back stage.
 
-## Same-mesh connections (fixed step)
+## Same-mesh connections
 
-A fixed-step plan whose only connections are same-mesh connections in its one area runs on
-the device. An overflow that crosses its own mesh faces does so through the crest tables the
+A plan whose only connections are same-mesh connections in its one area runs on
+the device, on a fixed step or on the Courant clock. An overflow that crosses its own mesh faces does so through the crest tables the
 reader installed, and needs no host coupling: every cell stays resident. A breach and the
 structure flows are described [below](#breaches-gates-culverts-and-weir-equations). For what
 it reports the host keeps:
@@ -103,17 +104,24 @@ it reports the host keeps:
   iteration cap on by default for these plans; the device step then follows the host cap
   rules (solves count toward `max_iterations + 1`, the state at the limit is kept, and a
   local re-solve grid counts its solves toward the same limit).
-- **Active grid** (`fu_gpu_dw_set_active_seeds`): each step of the fixed-step driver for one area
-  first chooses the host's step-start active grid: the wet cells, the cells beside gates, culverts
+- **Active grid** (`fu_gpu_dw_set_active_seeds`): each step of the fixed-step driver for one area,
+  and of the Courant driver on a plan with a same-mesh connection, first chooses the host's step-start active grid: the wet cells, the cells beside gates, culverts
   and weir equations, and all cells within five hops of them, with the boundary-condition cells one
   hop out. A connection whose overflow is left to the mesh faces adds no cells, as in HEC-RAS (see
   [same-mesh connections](same-mesh-connections.md#method)). A grid above 30 percent of the mesh is
   dropped for the whole mesh. Only cells of this grid seed a local re-solve grid, which may hold 30
   percent of it, and `Percent Active Cells` reports the grid that solved the step. The Courant
-  driver and the driver for several areas do not choose it yet: they take 30 percent of the whole
-  mesh and report 100 percent.
-- **Local grid solve**: up to 256 rows the local system is factored densely on the device;
-  above that it is solved by Jacobi-PCG and then by the AMG solver to the 1e-9 relative
+  driver on a plan without a same-mesh connection and the driver for several areas do not choose it
+  yet: they take 30 percent of the whole mesh and report 100 percent.
+- **HEC-RAS 6.6 step ending** (`fu_gpu_dw_set_empty_grid_rule`): under the 6.6 rule set a step beside
+  a gate, culvert or weir equation ends where no cell seeds the next local grid, from the third outer
+  iteration on, although a structure flow still moves ([rule sets](rulesets.md)). The step reports
+  status 7, no cell and 0 percent active. A plugin without this entry point refuses such a 6.6 plan.
+- **Local grid solve**: up to 256 rows the local system is factored on the host by the sparse
+  Cholesky named below, which takes some tens of microseconds where one block of the device takes
+  milliseconds (Muncie, 60 min on a Quadro P2200: 12.0 s before, 5.7 s after, with the same output
+  file). A matrix that is not positive definite there is factored densely on the device, with
+  clamped pivots; above that it is solved by Jacobi-PCG and then by the AMG solver to the 1e-9 relative
   tolerance. When the AMG solve misses that tolerance, the grid is factored exactly on the
   host (sparse Cholesky in reverse Cuthill-McKee order, at most 32 Mi stored entries;
   `cuda/pg_host_cholesky.h`, tested by `cuda/test_pg_host_cholesky.cpp`) and that
@@ -127,7 +135,8 @@ it reports the host keeps:
   would be larger or a pivot is not positive, the step fails with the AMG error as before.
 - **Combined warm-up**: the area warm-up is followed by the plan's combined warm-up steps,
   the ramp weight continuing by step index and an area-wide rain record falling at its
-  first period's rate when there is no loss layer, as on the host start. The first output
+  first period's rate through the loss layer, as on the host start. An area without
+  connections takes these steps too, on fixed and Courant steps. The first output
   row reports the boundary flows the warm-up left on the faces.
 - The unmasked outer-2 skip is switched off once connections are registered, as the host
   step never applies it with interior structures.
@@ -148,9 +157,58 @@ plan's results are bitwise identical to the run without them (207 of 207 dataset
 
 Before this, the driver refused any assumed-rule switch with a generic reason.
 
-Still refused: an area warm-up followed by a combined warm-up (that start records its
-starting state mid-warm-up), and same-mesh connections on the Courant clock. A plugin without
-the connection entry points refuses such a plan.
+**On the Courant clock** the connections run inside each accepted step at that step's own length, and
+their rows are taken at time zero and after every accepted step, as in the CPU loop
+([same-mesh connections](same-mesh-connections.md#courant-stepping)). The same acceptance rules
+(`FAST_UNSTEADY_COURANT_ACCEPT_NATIVE`) and the same opt-ins apply: a gated connection needs none
+beyond `solver.gpu_dw_vram`.
+
+**Still refused, by name, in `capabilities` and in `solve`:** a same-mesh connection beside anything
+only the host-managed route does (a bridge, a storage pool, a two-mesh link, an internal flow line,
+evapotranspiration, ordered rain sums), the face Courant record correction, local-grid structure
+seeds, and an assumed rule that changes the device arithmetic. An active breach together with Courant
+stepping and gridded rain is refused by the route for every solver. A plugin without the connection
+entry points refuses the plan when it starts to run.
+
+### Checked without a GPU: BaldEagle p06
+
+Stock BaldEagle p06 (18,066 cells, a gate inside the mesh, Courant stepping, gridded rain, curve
+number with percent impervious, all additional outputs) now runs on this path. **No GPU was available
+for this change.** What was measured is a CPU emulation of the engine: `dw_vram_engine.cu` compiled as
+C++ with its kernels run as loops on the host. It runs the real engine and driver code. It says nothing
+about speed, and a real card can differ in the last digits, because `nvcc` may fuse multiply-add
+in this file and the emulation does not.
+
+| Run (emulated engine) | Against | Water surface | Face flow | Identical datasets |
+|---|---|---|---|---|
+| 7.0.2 plan, first hour | CPU (`faer`) | identical | 2.9e-11 cfs | 218 of 246 |
+| 7.0.2 plan, first hour | HEC-RAS 7.0.2 | identical | 2.9e-11 cfs | 202 of 246 |
+| 6.6 plan, first four hours | CPU (`faer`) | identical | 6.1e-5 cfs of 3,800 | 214 of 246 |
+| 6.6 plan, first four hours | HEC-RAS 6.6 | identical | 6.1e-5 cfs of 3,800 | 184 of 246 |
+
+"Water surface" and "Face flow" are the Base Output series. The steps, the connection rows and
+`Percent Active Cells` equal the CPU's, and the 6.6 step ending falls on the same 44 adaptive rows. What
+differs from the CPU is solver residuals and corrections and their cells, `Cell Last Iteration` (up to 6)
+and two summary records: `Maximum Face Courant` (up to 0.06) and `Cell Maximum Water Surface Error`, which
+this path writes as zeros where the CPU has up to 0.01 ft. No L2 metric reads either.
+A window is shorter than the native run, so these are dataset comparisons over the shared rows (whole-run
+summary records differ for that reason) and not a `harness/compare.py` grade.
+The CPU solver is at L2 on the whole plan under both versions (0.00067 ft and 0.00012 ft).
+
+**Flood stage.** The hybrid GPU solver stops on this plan at hour 46. The emulated engine was run through
+that hour on the same mesh, started from the CPU water surface of hour 45.5 with the inflow shifted to
+match and without rain (a local test build; the CPU solver ran the same start). All 180 steps finished: water
+surface within 6.1e-5 ft of the CPU, face flow within 0.021 cfs of 15,300. A pressure solve took 56
+iterations at the median and **737 at the most, against the default limit of 1,000**. A run that
+stops at the limit needs a larger `FAST_UNSTEADY_GPU_AMG_MAX_ITERS`; it sets a cap only.
+
+The whole 120 h on a card, against HEC-RAS 7.0.2, is still to be run:
+
+```
+fast-unsteady solve BaldEagleDamBrk.p06.tmp.hdf --out p06.hdf \
+  --solver gpu-amg-vram --allow-unqualified-feature solver.gpu_dw_vram
+python harness/compare.py --baseline <native>.p06.hdf --candidate p06.hdf --out-dir grade --label p06-vram
+```
 
 ### Breaches, gates, culverts and weir equations
 
@@ -192,7 +250,8 @@ driver. The host keeps what couples the areas, as it does on the CPU solvers:
 - each area's face forcing (flow, stage and normal-depth lines, mapped stage and flow, the
   connection inflows and the withdrawal limit) is built on the host with the host
   formulas, then uploaded as stage and flux faces with the face stage and flow area of each
-  imposed flow;
+  imposed flow. The conveyance and pressure terms of interior faces, which the device computes
+  itself, are left out of it;
 - each area keeps one device session for the run, and its stage and discharge are read
   back after every step for the connection stepper, the outputs and the summary.
 
@@ -231,7 +290,11 @@ local grid around them, as the host step does. The engine carries two local rule
   - The grid settles when its outer correction falls below the water-surface tolerance.
   - A grid that does not settle picks a smaller nested grid from the cells that moved, capped
     at 0.3 of its own size, which grows only through the faces the current grid keeps. A cut
-    face carries the discharge it held in the outer grid.
+    face carries the discharge it held in the outer grid. The host rule has changed since: its
+    next grid may grow past the current one, and the ghosts that joined with a local grid seed
+    the next choice once ([when the grid changes](2d-breach.md#steps-that-reach-the-iteration-limit)).
+    The device does not have this yet, so the two can differ from the second local outer
+    iteration on.
   - At any `2D Theta` the grid takes the step-start share of the flows of its faces, cut faces
     included. HEC-RAS 7.0.2 makes the local re-solve at theta 0.6 too.
   - Solves and outer iterations are counted the way the host counts them, with the same cap
@@ -485,6 +548,12 @@ norm meets the AGMG tolerance or, with `FAST_UNSTEADY_GPU_DW_CERT_TOL` (ft, defa
 `e = A^{-1} r`, is at most `min(CERT_TOL, 1e-3 x the step's volume tolerance)`. The outer
 volume-balance test is not changed by any of this.
 
+The stop is read after a batch of iterations, not after each one. The first solve checks after 8.
+Each later solve first checks at the iteration where the one before it stopped, or 2 iterations
+earlier when that one was accepted on the estimate without a failed check just before, and then
+every 2 iterations (`cuda/krylov_check.h`). Solves that need 3 to 5 iterations so no longer run 8.
+The tests of the stop are the same.
+
 `FAST_UNSTEADY_GPU_AMG_CERT_STRICT` (default `0`) chooses between speed and a proven bound:
 
 - `0`: the stop uses the `legacy-floor` estimate below, and the smoother weights use the stored
@@ -553,6 +622,20 @@ The embedded AGMG solver's policy no longer depends on the iteration cap
   solve (`FAST_UNSTEADY_GPU_AMG_LEGACY_DEGRADE=1` restores `max(60, 2 x base)` /
   `max(80, 3 x base)`). The operator itself is always the current one; staleness only
   weakens the preconditioner. `rebuilds.{wet, dt, iters}` in the receipt count the reasons.
+- **Selective Galerkin refresh (experimental).** Set
+  `FAST_UNSTEADY_GPU_AMG_SELECTIVE_REFRESH=1` for the resident DW solver. This
+  defaults off and requires a positive certified tolerance. It selects Schur-Collatz
+  unless enclosure is requested. With a reusable hierarchy the solver compares every
+  upper-triangle entry to its value at the last complete coarse update. A new coupling
+  or a maximum relative change of at least 0.1% requires a full refresh. Otherwise
+  the current fine operator, smoother and tile masks are updated in place. A trial
+  needs a true-residual certificate and, when requested, a successful enclosure.
+  If verification fails or the iteration count grows by more than the larger of four
+  iterations and half the previous full-update count, the solver refreshes the entire
+  Galerkin product and retries before applying a correction. The receipt records
+  `coarse_refresh.full`, `skipped` and `retries`. The comparison requires one
+  FP64 upper triangle per session. Use the same certificate mode for control runs
+  and recheck full hydraulic outputs before adopting this option.
 - **Rebuilds that cannot help (opt-in).** `FAST_UNSTEADY_GPU_REBUILD_BACKOFF` turns on two rules that
   keep the host rebuilds down: `rows`, `slow`, or `1` for both. The default `0` keeps the rules above.
   - `rows`: the hierarchy is also rebuilt when more than 2 % of the rows (at least 512) are coupled but

@@ -4,10 +4,176 @@ use fast_unsteady_swe_mode2::{
     LtsConfig, Mode2Error, Mode2Provenance, PhysicsMode, UnqualifiedMode2Token, hecras,
     lts_gpu::{LtsLibrary, LtsOnCuda},
     lts_real::{LtsOnCpu, LtsSpec, driven_run},
-    native_drive, output,
+    native_drive, output, ras2025,
 };
 
-pub(super) fn solve(args: &Args, flags: &[String]) -> ExitCode {
+/// Runs a research physics that the caller named and opted in to; `None` for anything else.
+pub(super) fn admitted(args: &Args, flags: &[String]) -> Option<ExitCode> {
+    use fast_unsteady_2d::route::PhysicsMode as Asked;
+    let run: fn(&Args, &[String]) -> ExitCode = match args.physics {
+        Asked::SweSx => solve,
+        Asked::Ras2025Explicit => solve_ras2025,
+        Asked::HecRas702 | Asked::SweHllTsg => return None,
+    };
+    args.allows(args.physics.opt_in_key()?)
+        .then(|| run(args, flags))
+}
+
+/// Runs a prepared HEC-RAS 2025 file with the explicit scheme of that release.
+fn solve_ras2025(args: &Args, flags: &[String]) -> ExitCode {
+    const NAME: &str = "ras2025-explicit";
+    let [input] = args.positional.as_slice() else {
+        return fail(2, format!("{NAME} needs one prepared .r2r.h5 file"));
+    };
+    let Some(out) = args.out.as_deref() else {
+        return fail(2, format!("{NAME} requires --out pointing to a new file"));
+    };
+    let mut it = flags.iter();
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--physics" | "--allow-unqualified-feature" | "--out" | "--threads" | "--solver" => {
+                it.next();
+            }
+            s if s == input => {}
+            _ => return fail(2, format!("{NAME} does not support {flag}")),
+        }
+    }
+    let gpu = match args.backend.as_deref().or(args.vram_flag.as_deref()) {
+        None => false,
+        Some("gpu") => true,
+        Some(other) => {
+            return fail(
+                2,
+                format!(
+                    "{NAME} does not use {other}. Omit --solver for the CPU or use --solver gpu for its CUDA engine."
+                ),
+            );
+        }
+    };
+    if gpu && flags.iter().any(|flag| flag == "--threads") {
+        return fail(
+            2,
+            format!("{NAME}: --threads is for the CPU engine, not for --solver gpu"),
+        );
+    }
+    match drive_ras2025(args, Path::new(input), out, gpu) {
+        Ok(receipt) => {
+            print(&receipt);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            print(
+                &json!({"verdict":"refused","physics":NAME,"output_written":false,
+                          "regulatory_parity_qualified":false,"detail":e.to_string()}),
+            );
+            fail(e.exit_code() as u8, e)
+        }
+    }
+}
+
+fn drive_ras2025(
+    args: &Args,
+    input: &Path,
+    out: &Path,
+    gpu: bool,
+) -> Result<serde_json::Value, Mode2Error> {
+    let token = UnqualifiedMode2Token::from_allowed_features(
+        PhysicsMode::Ras2025Explicit,
+        args.allow_unqualified.iter().map(String::as_str),
+    )?;
+    let taken = out
+        .try_exists()
+        .map_err(|e| Mode2Error::Input(e.to_string()))?;
+    if taken {
+        return Err(Mode2Error::Input(format!(
+            "refusing to overwrite {}",
+            out.display()
+        )));
+    }
+    let problem = ras2025::multi_area::load(input)?;
+    let engine = if gpu { "gpu" } else { "cpu" };
+    let report = if gpu {
+        ras2025::multi_area::run_on_device(&token, &problem, 0)?
+    } else {
+        ras2025::multi_area::run_on(&token, &problem, args.threads)?
+    };
+    let provenance = Mode2Provenance::new(&token, engine);
+    ras2025::multi_area::write(out, &problem, &report, &provenance)?;
+    let area_summary = |p: &ras2025::Problem, r: &ras2025::Report| {
+        json!({
+            "cells": p.mesh.nc,
+            "faces": p.mesh.nf,
+            "rows": r.rows.time.len(),
+            "steps": r.steps,
+            "warm_up_steps": r.warm_up_steps,
+            "refused_steps": r.retries,
+            "refined_steps": r.refined,
+            "start_volume_ft3": r.start_volume,
+            "end_volume_ft3": r.end_volume,
+            "boundary_inflow_ft3": r.ledger.inflow,
+            "boundary_outflow_ft3": r.ledger.outflow,
+            "internal_sources_ft3": r.ledger.sources,
+            "inflow_not_entered_ft3": r.ledger.not_entered,
+            "rain_ft3": r.ledger.rain,
+            "rain_not_taken_ft3": r.ledger.rain_missed,
+            "volume_error": r.volume_error(),
+            "wall_s": r.wall_s,
+        })
+    };
+    let run_summary = if problem.is_single() {
+        area_summary(&problem.areas[0], &report.areas[0])
+    } else {
+        let total_ledger = report.total_ledger();
+        let rows = report.areas.first().map_or(0, |r| r.rows.time.len());
+        json!({
+            "areas": problem.areas.len(),
+            "cells": problem.total_cells(),
+            "faces": problem.total_faces(),
+            "rows": rows,
+            "steps": report.total_steps(),
+            "warm_up_steps": report.total_warm_up_steps(),
+            "refused_steps": report.total_retries(),
+            "refined_steps": report.total_refined(),
+            "start_volume_ft3": report.total_start_volume(),
+            "end_volume_ft3": report.total_end_volume(),
+            "boundary_inflow_ft3": total_ledger.inflow,
+            "boundary_outflow_ft3": total_ledger.outflow,
+            "internal_sources_ft3": total_ledger.sources,
+            "inflow_not_entered_ft3": total_ledger.not_entered,
+            "rain_ft3": total_ledger.rain,
+            "rain_not_taken_ft3": total_ledger.rain_missed,
+            "volume_error": report.total_volume_error(),
+            "wall_s": report.wall_s,
+        })
+    };
+    let mut receipt = json!({
+        "physics": "ras2025-explicit",
+        "execution_target": engine,
+        "threads": (!gpu).then_some(args.threads),
+        "output_written": true,
+        "out": out,
+        "provenance": provenance.receipt(),
+        "regulatory_parity_qualified": false,
+        "reference_solver_version": ras2025::load::REFERENCE_VERSION,
+        "run": run_summary,
+    });
+    if !problem.is_single() {
+        let per_area: Vec<_> = problem
+            .areas
+            .iter()
+            .zip(&report.areas)
+            .map(|(p, r)| {
+                let mut summary = area_summary(p, r);
+                summary["area"] = json!(p.area);
+                summary
+            })
+            .collect();
+        receipt["areas"] = json!(per_area);
+    }
+    Ok(receipt)
+}
+
+fn solve(args: &Args, flags: &[String]) -> ExitCode {
     let [input] = args.positional.as_slice() else {
         return fail(
             2,
@@ -96,8 +262,7 @@ fn drive(
     let mut cfg = LtsConfig::new(loaded.mesh.gravity);
     cfg.threads = args.threads;
     cfg.eddy = native_drive::plan_eddy(input)?;
-    cfg.l_max = 5;
-    cfg.f_cfl = 0.7;
+    let (l_max, f_cfl) = (cfg.l_max, cfg.f_cfl);
     let spec = LtsSpec {
         row0: 0,
         row1: rows.times.len() - 1,
@@ -137,6 +302,6 @@ fn drive(
     Ok(
         json!({"physics":"swe-sx", "execution_target":engine, "output_written":true, "out":out,
               "provenance":provenance.receipt(),"regulatory_parity_qualified":false,
-              "l_max":5,"f_cfl":0.7,"run":run.report}),
+              "l_max":l_max,"f_cfl":f_cfl,"rain_forcing":rows.forcing.name(),"run":run.report}),
     )
 }

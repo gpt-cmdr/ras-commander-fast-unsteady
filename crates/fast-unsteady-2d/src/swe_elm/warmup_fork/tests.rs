@@ -57,7 +57,7 @@ fn step(engine: &mut SweElm<'_>, seconds: f64, ramp: Option<f32>) -> Result<Area
 
 fn warm_step(engine: &mut SweElm<'_>, k: usize) -> Result<AreaIteration, String> {
     let t = transition();
-    let weight = k as f32 * (t.step_seconds / 3600.0) as f32 / t.ramp_hours;
+    let weight = crate::model::ramp_weight(k, t.step_seconds, t.ramp_hours);
     step(engine, 0.0, Some(weight.min(1.0)))
 }
 

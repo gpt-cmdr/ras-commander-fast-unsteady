@@ -33,8 +33,9 @@ pub const PIECE_VALUES: usize = 4;
 /// Values of one structure: weir coefficient, design head (not positive: broad crest), submergence
 /// decay exponent, breach station, breach pipe and weir coefficients, crest level at the breach.
 pub const LINK_VALUES: usize = 7;
-/// Values of one opening: 0 none, 1 a pipe, 2 open; width, bottom, side slope, top.
-pub const BREACH_VALUES: usize = 5;
+/// Values of one opening: 0 none, 1 a pipe, 2 open; width, bottom, left side slope, right side
+/// slope, top.
+pub const BREACH_VALUES: usize = 6;
 
 /// Least head difference that moves water through a gate, and least head.
 const GATE_HEAD: f64 = 0.001;
@@ -240,7 +241,7 @@ pub fn gate_flow(g: f64, gate: &[f64; GATE_VALUES], open: f64, pool: f64, tail: 
     sign * (weir + (up - open) / (full - open) * (under - weir))
 }
 
-/// Flow through a pipe between `o[2]` and `o[4]`.
+/// Flow through a pipe between `o[2]` and `o[5]`.
 #[inline(always)]
 pub fn pipe_flow(g: f64, link: &[f64; LINK_VALUES], o: &Opening, pool: f64, tail: f64) -> f64 {
     let (up, down, sign) = if pool >= tail {
@@ -248,7 +249,7 @@ pub fn pipe_flow(g: f64, link: &[f64; LINK_VALUES], o: &Opening, pool: f64, tail
     } else {
         (tail, pool, -1.0)
     };
-    let (width, bottom, top) = (o[1], o[2], o[4]);
+    let (width, bottom, top) = (o[1], o[2], o[5]);
     let depth = up - bottom;
     let height = top - bottom;
     if !(depth > 0.0) || !(up > down) || !(height > 0.0) {
@@ -287,12 +288,13 @@ pub fn open_flow(
 ) -> Drawn {
     let (width, bottom, rim) = (o[1], o[2], high(link[6], o[2]));
     let half = 0.5 * width;
-    let wing = o[3] * (rim - bottom);
+    let wing_left = o[3] * (rim - bottom);
+    let wing_right = o[4] * (rim - bottom);
     let xs = [
-        link[3] - (half + wing),
+        link[3] - (half + wing_left),
         link[3] - half,
         link[3] + half,
-        link[3] + (half + wing),
+        link[3] + (half + wing_right),
     ];
     let zs = [rim, bottom, bottom, rim];
     let mut sum = Drawn::default();
@@ -411,9 +413,11 @@ pub fn link_flow(
     // The stretch an open breach has taken out of the crest.
     let (mut cut0, mut cut1) = (0.0, 0.0);
     if o[0] > 1.5 {
-        let reach = 0.5 * o[1] + o[3] * (high(link[6], o[2]) - o[2]);
-        cut0 = link[3] - reach;
-        cut1 = link[3] + reach;
+        let depth = high(link[6], o[2]) - o[2];
+        let reach_left = 0.5 * o[1] + o[3] * depth;
+        let reach_right = 0.5 * o[1] + o[4] * depth;
+        cut0 = link[3] - reach_left;
+        cut1 = link[3] + reach_right;
     }
     for j in s.piece_ptr[k] as usize..s.piece_ptr[k + 1] as usize {
         let p = &s.pieces[j];
@@ -511,7 +515,10 @@ mod tests {
         for z in [580.0, 591.0, 600.0, 640.0, 690.0] {
             assert_eq!(gate_flow(32.174, &gate, 4.0, z, z), 0.0);
             assert_eq!(crest_flow(&DAM, 657.0, 50.0, z, z), 0.0);
-            for o in [[2.0, 50.0, 600.0, 0.5, 0.0], [1.0, 50.0, 600.0, 0.0, 640.0]] {
+            for o in [
+                [2.0, 50.0, 600.0, 0.5, 0.5, 0.0],
+                [1.0, 50.0, 600.0, 0.0, 0.0, 640.0],
+            ] {
                 assert_eq!(
                     open_flow(&DAM, &o, z, [0.0, z], [200.0, z]),
                     Drawn::default()
@@ -549,9 +556,9 @@ mod tests {
         let laws: [&dyn Fn(f64, f64) -> f64; 4] = [
             &|a, b| gate_flow(32.174, &gate, 4.0, a, b),
             &|a, b| crest_flow(&DAM, 600.0, 50.0, a, b),
-            &|a, b| pipe_flow(32.174, &DAM, &[1.0, 50.0, 595.0, 0.0, 605.0], a, b),
+            &|a, b| pipe_flow(32.174, &DAM, &[1.0, 50.0, 595.0, 0.0, 0.0, 605.0], a, b),
             &|a, b| {
-                let o = [2.0, 50.0, 595.0, 0.5, 0.0];
+                let o = [2.0, 50.0, 595.0, 0.5, 0.5, 0.0];
                 open_flow(&DAM, &o, a, [0.0, b], [200.0, b]).q
             },
         ];
@@ -582,7 +589,7 @@ mod tests {
     fn a_breach_cut_at_the_water_is_the_wetted_trapezoid() {
         // Free flow, no ogee correction: the bottom as a level weir and two triangles.
         let link = [3.0, 0.0, 1.0, 100.0, 0.5, 2.6, 610.0];
-        let o = [2.0, 20.0, 600.0, 1.0, 0.0];
+        let o = [2.0, 20.0, 600.0, 1.0, 1.0, 0.0];
         let h: f64 = 4.0;
         let want = 2.6 * 20.0 * h.powf(1.5) + 2.0 * 0.4 * 2.6 * h.powf(2.5);
         let mut got = 0.0;
@@ -591,5 +598,13 @@ mod tests {
             got += open_flow(&link, &o, 604.0, [x, 500.0], [x + 20.0, 500.0]).q;
         }
         assert!((got - want).abs() < 1.0e-9 * want, "{got} {want}");
+        // Unequal slopes: left 0.25, right 0.75 sum to the same total area and free discharge.
+        let asym = [2.0, 20.0, 600.0, 0.25, 0.75, 0.0];
+        let left_q = open_flow(&link, &asym, 604.0, [0.0, 500.0], [100.0, 500.0]).q;
+        let right_q = open_flow(&link, &asym, 604.0, [100.0, 500.0], [200.0, 500.0]).q;
+        let want_left = 2.6 * 10.0 * h.powf(1.5) + 0.25 * 0.4 * 2.6 * h.powf(2.5);
+        let want_right = 2.6 * 10.0 * h.powf(1.5) + 0.75 * 0.4 * 2.6 * h.powf(2.5);
+        assert!((left_q - want_left).abs() < 1.0e-9 * want_left);
+        assert!((right_q - want_right).abs() < 1.0e-9 * want_right);
     }
 }

@@ -502,6 +502,8 @@ fn run_io_suite(
                     rain_scale: 0.5 + 0.1 * s as f64,
                     exit_code: 0,
                     wall_seconds: 1.0,
+                    corrections: Vec::new(),
+                    unqualified_features: Vec::new(),
                 },
                 vec![AreaPeakRow {
                     area: res.mesh_name.clone(),

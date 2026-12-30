@@ -285,12 +285,13 @@ impl Input {
         // other float32 corner stations: HEC-RAS 7.0.2 BaldEagle p19 Breach Flow Area matches the
         // crest cut on 644 of its 646 fully formed rows, and the water cut on 197.
         let rim = top.max(opening.bottom);
-        let wing = opening.side_slope * (rim - opening.bottom);
+        let wing_left = opening.left_slope * (rim - opening.bottom);
+        let wing_right = opening.right_slope * (rim - opening.bottom);
         let points = [
-            (self.station - (half + wing), rim),
+            (self.station - (half + wing_left), rim),
             (self.station - half, opening.bottom),
             (self.station + half, opening.bottom),
-            (self.station + (half + wing), rim),
+            (self.station + (half + wing_right), rim),
         ];
         let mut transfer = OpenTransfer::default();
         let coefficient = self.weir_coefficient;
@@ -612,12 +613,20 @@ pub(crate) mod tests {
             [
                 reassembled.width,
                 reassembled.bottom,
-                reassembled.side_slope
+                reassembled.left_slope,
+                reassembled.right_slope,
             ],
-            [opening.width, opening.bottom, opening.side_slope]
+            [
+                opening.width,
+                opening.bottom,
+                opening.left_slope,
+                opening.right_slope,
+            ]
         );
         let (_, growing) = input.trial(collapsed, 2460.0, 2440.0, 661.0);
-        assert!((growing.unwrap().side_slope - 0.5 * 20.0 / 4880.0).abs() < 1e-7);
+        let growing = growing.unwrap();
+        assert!((growing.left_slope - 0.5 * 20.0 / 4880.0).abs() < 1e-7);
+        assert!((growing.right_slope - 0.5 * 20.0 / 4880.0).abs() < 1e-7);
         assert!(
             input
                 .trial(piping, 2440.0, 2420.0, 666.0)
@@ -634,8 +643,13 @@ pub(crate) mod tests {
         let (_, complete) = input.trial(forming, 7320.0, 7300.0, 660.0);
         let complete = complete.unwrap();
         assert_eq!(
-            [complete.width, complete.bottom, complete.side_slope],
-            [200.0, 595.0, 0.5]
+            [
+                complete.width,
+                complete.bottom,
+                complete.left_slope,
+                complete.right_slope,
+            ],
+            [200.0, 595.0, 0.5, 0.5]
         );
         assert!(complete.top.is_none());
     }
@@ -646,7 +660,8 @@ pub(crate) mod tests {
         let opening = Opening {
             width: 10.0,
             bottom: 595.0,
-            side_slope: 0.0,
+            left_slope: 0.0,
+            right_slope: 0.0,
             top: None,
         };
         let mut running = [0.0; 2];
@@ -697,7 +712,8 @@ pub(crate) mod tests {
         let opening = Opening {
             width: 10.0,
             bottom: 600.0,
-            side_slope: 1.0,
+            left_slope: 1.0,
+            right_slope: 1.0,
             top: None,
         };
         // Station 500: the cut runs from 412 to 588 at the 683 ft crest; water at 610
@@ -717,6 +733,39 @@ pub(crate) mod tests {
             input.open_piece(opening, 610.0, 610.0, 20.0, face, [590.0; 2], &mut flat);
         }
         assert_eq!(flat[1], 200.0);
+
+        // Unequal slopes: left vertical (0.0), right 0.6. Water at 610 (10 ft deep) wets
+        // 495..505 bottom (100 ft2) plus right triangle 505..511 (0.5 * 6 * 10 = 30 ft2).
+        let asym = Opening {
+            width: 10.0,
+            bottom: 600.0,
+            left_slope: 0.0,
+            right_slope: 0.6,
+            top: None,
+        };
+        let mut left_run = [0.0; 2];
+        let left_half = input.open_piece(
+            asym,
+            610.0,
+            683.0,
+            20.0,
+            [440.0, 500.0],
+            [590.0; 2],
+            &mut left_run,
+        );
+        let mut right_run = [0.0; 2];
+        let right_half = input.open_piece(
+            asym,
+            610.0,
+            683.0,
+            20.0,
+            [500.0, 560.0],
+            [590.0; 2],
+            &mut right_run,
+        );
+        assert!((left_half.area - 50.0).abs() < 1e-4);
+        assert!((right_half.area - 80.0).abs() < 1e-4);
+        assert!(right_half.discharge > left_half.discharge);
     }
 
     #[test]
@@ -725,7 +774,8 @@ pub(crate) mod tests {
         let opening = Opening {
             width: 10.0,
             bottom: 600.0,
-            side_slope: 1.0,
+            left_slope: 1.0,
+            right_slope: 1.0,
             top: None,
         };
         // The left side runs from station 412 (683 ft) to 495 (600 ft); water at 610 wets
@@ -757,7 +807,8 @@ pub(crate) mod tests {
         let opening = Opening {
             width: 12.0,
             bottom: 100.0,
-            side_slope: 0.0,
+            left_slope: 0.0,
+            right_slope: 0.0,
             top: Some(112.0),
         };
         let area = |stage| small_breach().wetted_pipe(opening, 112.0, stage);

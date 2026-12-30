@@ -52,7 +52,7 @@ pub(super) fn write_dry_regions(
         .mesh
         .computation_times
         .len()
-        .div_ceil((model.hydrograph_seconds / model.mesh.base_step_seconds) as usize);
+        .div_ceil((model.hydrograph_seconds / model.mesh.base_step_seconds()) as usize);
     let mut output = RegionOutput {
         count,
         blocks: Default::default(),

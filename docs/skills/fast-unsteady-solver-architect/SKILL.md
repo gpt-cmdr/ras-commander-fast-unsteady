@@ -5,7 +5,7 @@ description: Select and pilot fast-unsteady solvers, CPU packing, GPU batches, o
 
 # Choose a solver for a storm ensemble
 
-First establish the plan, equation set, build and plugin, machine limits, storm distribution, required outputs, acceptable water-level and volume differences, and objective (cost, throughput or capacity). Preserve explicit choices. Keep oneMKL as the default and parity backend. Run `fast-unsteady capabilities PLAN.tmp.hdf --solver SOLVER` for the intended path. Honor refusals. A predictor row alone cannot establish support.
+First establish the plan, equation set, build and plugin, machine limits, storm distribution, required outputs, acceptable water-level and volume differences, and objective (cost, throughput or capacity). Preserve explicit choices. Keep oneMKL as the parity backend; faer is the default of the standalone 2D diffusion wave. Run `fast-unsteady capabilities PLAN.tmp.hdf --solver SOLVER` for the intended path. Honor refusals. A predictor row alone cannot establish support.
 
 ## Choose the pilot
 

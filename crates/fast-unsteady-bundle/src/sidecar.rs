@@ -37,8 +37,35 @@ pub struct SidecarInfo {
     pub short_id: Option<String>,
     /// Lines that start a named section (`Section - ...` in `.x##`; titled blocks in `.b##`).
     pub sections: Vec<String>,
+    /// `.b##` only: `Computation Interval` of the job control block, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub computation_interval: Option<String>,
+    /// `.b##` only: the mapping interval, the last field of the record under
+    /// `Computation Level Output`. `None` without the record; empty when the field is blank.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mapping_interval: Option<String>,
     /// FNV-1a 64-bit digest of the bytes, for change detection in reports (not a security hash).
     pub fnv1a64: String,
+}
+
+/// The value of `key` in the `name = value` lines of a boundary sidecar.
+fn control(lines: &[&str], key: &str) -> Option<String> {
+    lines
+        .iter()
+        .filter_map(|line| line.split_once('='))
+        .find_map(|(name, value)| (name.trim() == key).then(|| value.trim().to_owned()))
+        .filter(|value| !value.is_empty())
+}
+
+/// The mapping interval of a boundary sidecar. Its record is a flag, two limits and nine more
+/// flags, then the interval in the last field: `F-3.4E+38 3.4E+38  F  F ... F    4MIN`.
+fn mapping_interval(lines: &[&str]) -> Option<String> {
+    let title = lines
+        .iter()
+        .position(|line| line.trim() == "Computation Level Output")?;
+    let last = lines.get(title + 1)?.split_whitespace().next_back()?;
+    // A record that ends in a flag has a blank interval.
+    Some(if matches!(last, "T" | "F") { "" } else { last }.to_owned())
 }
 
 fn fnv1a64(b: &[u8]) -> String {
@@ -83,6 +110,13 @@ pub fn identify(path: &Path, kind: SidecarKind) -> Result<SidecarInfo, String> {
     }
     let mut sections = Vec::new();
     let mut short_id = None;
+    let (computation_interval, mapping_interval) = match kind {
+        SidecarKind::Boundary => (
+            control(&lines, "Computation Interval"),
+            mapping_interval(&lines),
+        ),
+        SidecarKind::Execution => (None, None),
+    };
     match kind {
         SidecarKind::Execution => {
             for (i, l) in lines.iter().enumerate() {
@@ -127,6 +161,8 @@ pub fn identify(path: &Path, kind: SidecarKind) -> Result<SidecarInfo, String> {
         release_header,
         short_id,
         sections,
+        computation_interval,
+        mapping_interval,
         fnv1a64: fnv1a64(&bytes),
     })
 }
@@ -165,6 +201,32 @@ mod tests {
         assert_eq!(s.short_id.as_deref(), Some("SHORT"));
         assert_eq!(s.line_endings, LineEndings::Lf);
         std::fs::remove_file(p).unwrap();
+    }
+
+    /// The record as HEC-RAS 7.0.2 writes it, with and without its last field.
+    #[test]
+    fn reads_the_intervals_of_a_boundary_sidecar() {
+        let read = |record: &str| {
+            let p = tmp(
+                &format!("b{}", record.len()),
+                &format!(
+                    "HEC-RAS 7.0.2 October 2026\r\nInitial Conditions Flow Information\r\n 3\r\n\
+                     Job Control Information\r\n  Computation Interval  = 1MIN\r\n{record}"
+                ),
+            );
+            let s = identify(&p, SidecarKind::Boundary).unwrap();
+            std::fs::remove_file(p).unwrap();
+            assert_eq!(s.computation_interval.as_deref(), Some("1MIN"));
+            s.mapping_interval
+        };
+        let flags = "Computation Level Output\r\n       F-3.4E+38 3.4E+38\
+                     \x20      F       F       F       F       F       F       F       F       F";
+        assert_eq!(
+            read(&format!("{flags}    4MIN\r\n")).as_deref(),
+            Some("4MIN")
+        );
+        assert_eq!(read(&format!("{flags}        \r\n")).as_deref(), Some(""));
+        assert_eq!(read(""), None);
     }
 
     #[test]

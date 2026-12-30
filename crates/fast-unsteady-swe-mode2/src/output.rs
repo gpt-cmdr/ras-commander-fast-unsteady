@@ -13,11 +13,23 @@ use fast_unsteady_h5::{Attr, File, H5Type};
 
 use crate::config::State;
 use crate::mesh::Mesh;
-use crate::quarantine::{HDF_GROUP, Mode2Error, Mode2Provenance};
+use crate::quarantine::{HDF_GROUP, Mode2Error, Mode2Provenance, PhysicsMode};
 
 /// The root attribute that names the file for what it is.
 pub const FILE_TYPE: &str =
     "RAS Commander fast-unsteady Mode 2 result (not a HEC-RAS result, not regulatory)";
+
+/// The physics whose state a [`State`] is. `ras2025-explicit` has its own writer.
+const PHYSICS: [PhysicsMode; 2] = [PhysicsMode::SweHllTsg, PhysicsMode::SweSx];
+/// The names their engines give themselves.
+const ENGINES: [&str; 6] = [
+    "cpu",
+    "cpu-lts",
+    "cuda",
+    "cuda-lts",
+    "cuda-host-reference",
+    "cuda-lts-host-reference",
+];
 
 fn doubles(name: &str, values: &[f64]) -> fast_unsteady_h5::Dataset {
     let mut data = Vec::with_capacity(values.len() * 8);
@@ -49,7 +61,9 @@ fn indexes(name: &str, values: &[u32]) -> fast_unsteady_h5::Dataset {
     )
 }
 
-/// Writes the state of a run with its provenance. The file must not exist.
+/// Writes the state of a run with its provenance. Refused before anything is written when the file
+/// exists, or when the provenance is that of `ras2025-explicit` or names an engine Mode 2 does not
+/// have.
 pub fn write_results(
     path: &Path,
     mesh: &Mesh,
@@ -68,6 +82,7 @@ pub fn write_results_with_root_attrs(
     provenance: &Mode2Provenance,
     root_attrs: &[Attr],
 ) -> Result<(), Mode2Error> {
+    provenance.admit(path, &PHYSICS, &ENGINES)?;
     if st.vol.len() != mesh.nc || st.u.len() != mesh.nf {
         return Err(Mode2Error::Input("the state does not fit the mesh".into()));
     }

@@ -103,6 +103,11 @@ impl<B: Backend> Engine<B> {
         mut be: B,
     ) -> Result<Self, Mode2Error> {
         cfg.check()?;
+        if token.mode() == crate::quarantine::PhysicsMode::Ras2025Explicit {
+            return Err(Mode2Error::Input(
+                "ras2025-explicit has its own engine".into(),
+            ));
+        }
         if token.mode() != cfg.mode {
             return Err(Mode2Error::NotOptedIn { mode: cfg.mode });
         }

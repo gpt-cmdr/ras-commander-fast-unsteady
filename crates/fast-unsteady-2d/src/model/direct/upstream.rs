@@ -51,8 +51,12 @@ pub struct DirectUpstreamModel {
 /// section's conveyance between each face's fractions along the section, at the reach water
 /// surface. `0` restores the split by face conveyance (the earlier rule). On derived BaldEagle
 /// p15e0x against HEC-RAS 7.0.2 the largest 2D water-surface difference falls from 0.921 ft to
-/// 0.089 ft and the largest relative cross-section flow difference from 2.4e-4 to 2.7e-5.
+/// 0.0017 ft and the largest relative cross-section flow difference from 2.4e-4 to 1.9e-5.
 pub const DIRECT_XS_SPLIT_ENV: &str = "FAST_UNSTEADY_DIRECT_XS_SPLIT";
+
+/// Most warm-ups [`DirectUpstreamModel::settle_downstream_start`] makes; on p15 the fourth no longer
+/// moves the stage.
+const START_REPEATS: usize = 20;
 
 #[derive(Debug)]
 pub struct DirectUpstreamOutput {
@@ -223,8 +227,8 @@ impl DirectUpstreamModel {
         } else {
             None
         };
-        let dss = DssIntervals::read(bundle, mesh.base_step_seconds)?;
-        let iterations = Iterations::read(bundle)?;
+        let dss = DssIntervals::read(bundle, mesh.base_step_seconds())?;
+        let iterations = Iterations::read(bundle, downstream)?;
         let native_handover = direct_native_handover_from_env()?;
         check_theta(native_handover, river.params.theta)?;
         Ok(Self {
@@ -309,10 +313,10 @@ impl DirectUpstreamModel {
                 let step = clock.main_step.ok_or_else(|| {
                     Refusal::invalid("direct mesh exchange has no combined warmup")
                 })?;
-                let elapsed = step as i64 * mesh.base_step_seconds;
+                let elapsed = step as i64 * mesh.base_step_seconds();
                 // The DW step record and direct outlet tally use the nominal
                 // interval. The widened FD clock stays inside the FD solve.
-                let seconds = dw_step_seconds(mesh.base_step_seconds);
+                let seconds = dw_step_seconds(mesh.base_step_seconds());
                 let trial = if self.downstream {
                     self.sweep_downstream(river, &mut area, clock, elapsed, next_inflow)?
                 } else {
@@ -373,7 +377,7 @@ impl DirectUpstreamModel {
         ]
         .map(|volume| (volume / VolumeTally::FT3_PER_ACRE_FOOT) as f32);
         let mesh = Output {
-            step_seconds: vec![mesh.base_step_seconds as f32; times.len()],
+            step_seconds: vec![mesh.base_step_seconds() as f32; times.len()],
             times,
             computation_times,
             storage_connection: Vec::new(),
@@ -526,7 +530,7 @@ impl DirectUpstreamModel {
             let state = area
                 .advance(
                     elapsed as f64,
-                    dw_step_seconds(self.mesh.base_step_seconds),
+                    dw_step_seconds(self.mesh.base_step_seconds()),
                     None,
                     &[],
                 )
@@ -560,8 +564,10 @@ impl DirectUpstreamModel {
 
     /// One coupled step of a reach drained into the area: the reach closes at the area's
     /// interface stage, then the area takes the reach's new end flow through the mapped faces.
-    /// A sweep repeats from the step start, with the area's new interface stage, until the
-    /// reach-end flow of two sweeps agrees within the 1D-2D flow tolerance.
+    /// A sweep repeats from the step start, with the area's new interface stage, until that stage
+    /// is within the 1D-2D water surface tolerance of the one the reach closed at and, after a
+    /// repeat, the reach-end flows of the last two sweeps agree within the 1D-2D flow tolerance.
+    /// A first sweep that moves the stage less than the tolerance is therefore the only one.
     fn sweep_downstream<'a>(
         &'a self,
         river: &mut Engine<'_>,
@@ -590,7 +596,7 @@ impl DirectUpstreamModel {
             let state = area
                 .advance(
                     elapsed as f64,
-                    dw_step_seconds(self.mesh.base_step_seconds),
+                    dw_step_seconds(self.mesh.base_step_seconds()),
                     None,
                     &[],
                 )
@@ -600,8 +606,8 @@ impl DirectUpstreamModel {
                 .forcing
                 .interface_stage(&self.faces, &state.stage)
                 .map_or(stage, |z| z as f32);
-            let converged =
-                previous_flow.is_some_and(|before| self.iterations.accepts(before, river_flow));
+            let converged = (next_stage - stage).abs() <= self.iterations.stage
+                && previous_flow.is_none_or(|before| self.iterations.accepts(before, river_flow));
             if retries == maximum || converged {
                 return Ok(Trial {
                     river_flow,
@@ -634,8 +640,10 @@ impl DirectUpstreamModel {
     /// Settle a downstream attachment's starting state: warm the area up with the reach's
     /// initial end flow, then close the reach's initial profile at the warmed area's interface
     /// stage (HEC-RAS 7.0.2 BaldEagle p15 starts the reach end there, not at critical depth).
-    /// [`Self::run`] repeats the same deterministic warm-up. An upstream attachment is
-    /// unchanged.
+    /// The flow enters the area split at the reach-end stage, so the two are repeated until that
+    /// stage stands still: on p15 584.6891 (critical depth), 586.25616, then 586.2609 ft, where
+    /// HEC-RAS starts. [`Self::run`] repeats the last, deterministic warm-up. An upstream
+    /// attachment is unchanged.
     pub fn settle_downstream_start(
         &mut self,
         bundle: &Bundle,
@@ -645,9 +653,11 @@ impl DirectUpstreamModel {
         if !self.downstream {
             return Ok(());
         }
-        let (warm_up, stage) = {
-            let river = Engine::new(&self.river);
-            let warm_up = [river.qold[self.node], river.zold[self.node]];
+        for _ in 0..START_REPEATS {
+            let [flow, split_at] = {
+                let river = Engine::new(&self.river);
+                [river.qold[self.node], river.zold[self.node]]
+            };
             let area = self.mesh.start_area_with_initial_fd_flow(
                 0,
                 1,
@@ -655,17 +665,21 @@ impl DirectUpstreamModel {
                 false,
                 worker_pool(threads)?,
                 self.mesh.areas[0].warm_step_seconds,
-                self.flow(warm_up[0], warm_up[1]),
+                self.flow(flow, split_at),
             )?;
             let stage = area
                 .forcing
                 .interface_stage(&self.faces, &area.state.stage)
-                .ok_or("direct downstream interface is dry after the area warm-up")?;
-            (warm_up, stage)
-        };
-        self.river = River::from_direct_downstream_mesh_bundle_at(bundle, stage as f32)
-            .map_err(|e| e.to_string())?;
-        self.warm_up = Some(warm_up);
+                .ok_or("direct downstream interface is dry after the area warm-up")?
+                as f32;
+            drop(area);
+            self.warm_up = Some([flow, split_at]);
+            self.river = River::from_direct_downstream_mesh_bundle_at(bundle, stage)
+                .map_err(|e| e.to_string())?;
+            if stage == split_at {
+                break;
+            }
+        }
         Ok(())
     }
 }
@@ -686,10 +700,12 @@ struct Iterations {
     maximum: u32,
     relative: f32,
     minimum: f32,
+    /// The 1D-2D water surface tolerance, ft (a downstream attachment only).
+    stage: f32,
 }
 
 impl Iterations {
-    fn read(bundle: &Bundle) -> Result<Self, String> {
+    fn read(bundle: &Bundle, downstream: bool) -> Result<Self, String> {
         let parameters = &bundle.summary.plan_parameters;
         let maximum = parameters
             .get("1D-2D Maximum Iterations")
@@ -716,10 +732,18 @@ impl Iterations {
             Some(v) if v.is_finite() && v >= 0.0 => v,
             _ => return Err("invalid 1D-2D Minimum Flow Tolerance".into()),
         };
+        let stage = if maximum == 0 || !downstream {
+            0.0
+        } else {
+            get("1D-2D Water Surface Tolerance")
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or("invalid 1D-2D Water Surface Tolerance")?
+        };
         Ok(Self {
             maximum,
             relative,
             minimum,
+            stage,
         })
     }
 
@@ -882,7 +906,7 @@ mod replay {
             area.forcing
                 .set_mapped_stage(Some(model.stage(stage)))
                 .unwrap();
-            let dt = dw_step_seconds(model.mesh.base_step_seconds);
+            let dt = dw_step_seconds(model.mesh.base_step_seconds());
             let elapsed = step as f64 * dt;
             let state = area.advance(elapsed, dt, None, &[]).unwrap();
             let current = flux(&state);

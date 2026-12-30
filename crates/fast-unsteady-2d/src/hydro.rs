@@ -133,9 +133,11 @@ pub fn boundary_entries(bundle: &Bundle) -> Result<Vec<BoundaryEntry>, String> {
     }
     for group in bundle.h5.members(BOUNDARIES)?.0 {
         for dataset in bundle.h5.members(&format!("{BOUNDARIES}/{group}"))?.1 {
-            let attrs = bundle
-                .h5
-                .attrs(&format!("{BOUNDARIES}/{group}/{dataset}"))?;
+            let path = format!("{BOUNDARIES}/{group}/{dataset}");
+            if bundle.leaves_out(&path) {
+                continue;
+            }
+            let attrs = bundle.h5.attrs(&path)?;
             // An internal line (`bc.2d_internal_line`) has no perimeter faces: its flow is a cell
             // source read from the plan's table, so no solve hands flow to it or takes flow from it.
             if !attrs.contains_key("Face Indexes") {

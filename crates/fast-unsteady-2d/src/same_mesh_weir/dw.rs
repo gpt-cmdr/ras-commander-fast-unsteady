@@ -79,7 +79,7 @@ impl WeirFace {
     fn half_lines(&self, side: usize, water: WeirWater) -> [[f32; 2]; 2] {
         let cell = self.cells[side];
         let level = water.stage[cell] as f32;
-        if water.stage[cell] <= water.beds.levels()[cell] {
+        if !water.beds.wet(cell, water.stage[cell]) {
             return [[0.0, level]; 2];
         }
         let point = |faces: &[PointFace]| {

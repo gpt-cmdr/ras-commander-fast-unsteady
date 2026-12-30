@@ -162,7 +162,7 @@ pub fn real_run<L: Launch>(
                 row + 1
             )));
         }
-        engine.set_source(&rows.excess_rate(row, row + 1, loaded))?;
+        engine.set_source(&rows.excess_rate(row, row + 1, loaded)?)?;
         let native = rows.stage(row + 1, loaded);
         let e0: Vec<f64> = m.imposed.iter().map(|&c| before[c as usize]).collect();
         let e1: Vec<f64> = m.imposed.iter().map(|&c| native[c as usize]).collect();

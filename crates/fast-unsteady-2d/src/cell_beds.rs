@@ -6,11 +6,24 @@
 //! holds more water after the step than its faces brought (derived BaldEagle p03, 30 s steps: 3.56
 //! and 66.41 ac-ft against 3.55 and 66.41 ac-ft in the reported area volume).
 //!
+//! The stored water is counted anew only in a wet cell that the step solved for to its end. A dry
+//! cell, or a wet one outside the local grid that ended the step, keeps the volume it had, and its
+//! water surface: the next step starts from both ([`CellBeds::uncounted`]; three more derived p03
+//! plans).
+//!
 //! A crest that lies just below a cell from the start lowers the bed the same way, once, in the
 //! mesh and its volume table (`same_mesh_link::lower_beds_to_crests`). The mesh then keeps the
 //! cell's own bed ([`Mesh::own_beds`]).
 
+use crate::geometry::FlowArea;
 use crate::mesh::Mesh;
+
+#[derive(Debug, Clone, Copy)]
+struct Uncounted {
+    cell: usize,
+    bed: f64,
+    drop: f64,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CellBeds {
@@ -19,6 +32,10 @@ pub(crate) struct CellBeds {
     drops: Vec<f64>,
     /// How far the mesh's bed lies below the cell's own one; empty where no crest lowered any.
     shifts: Vec<f64>,
+    /// The cells whose bed the last step's cut lowered without counting their stored water anew,
+    /// each with the bed and the drop that its volume was counted at. The next step starts from
+    /// that volume.
+    uncounted: Vec<Uncounted>,
 }
 
 impl CellBeds {
@@ -38,6 +55,7 @@ impl CellBeds {
                 .map(|cell| f64::from(cell.minimum_elevation))
                 .collect(),
             drops: Vec::new(),
+            uncounted: Vec::new(),
         }
     }
 
@@ -48,6 +66,7 @@ impl CellBeds {
             levels: vec![bed; count],
             drops: Vec::new(),
             shifts: Vec::new(),
+            uncounted: Vec::new(),
         }
     }
 
@@ -56,7 +75,19 @@ impl CellBeds {
         &self.levels
     }
 
-    /// The elevation at which a cell's own volume table gives its storage at `stage`.
+    #[inline]
+    fn uncounted(&self, cell: usize) -> Option<&Uncounted> {
+        self.uncounted.iter().find(|held| held.cell == cell)
+    }
+
+    /// Whether `cell`, at the accepted `stage` of a step, holds water.
+    #[inline]
+    pub(crate) fn wet(&self, cell: usize, stage: f64) -> bool {
+        let held = self.uncounted(cell);
+        stage > held.map_or(self.levels[cell], |held| held.bed)
+    }
+
+    /// The elevation at which a cell's own volume table gives what the cell can store at `stage`.
     #[inline]
     pub(crate) fn table_stage(&self, cell: usize, stage: f64) -> f64 {
         if self.drops.is_empty() {
@@ -64,6 +95,42 @@ impl CellBeds {
         } else {
             stage + self.drops[cell]
         }
+    }
+
+    /// The elevation at which a cell's own volume table gives the water the cell holds at the
+    /// accepted `stage` of a step: that of [`Self::table_stage`], except in an uncounted cell.
+    #[inline]
+    pub(crate) fn stored_stage(&self, cell: usize, stage: f64) -> f64 {
+        match self.uncounted(cell) {
+            Some(held) => stage + held.drop,
+            None => self.table_stage(cell, stage),
+        }
+    }
+
+    /// The rates that take the water the uncounted cells do not hold out of a step of `seconds`
+    /// from `stage`: (cell, ft³/s). A step reads what each cell can store at its start; with these
+    /// among its sources it starts from what the cell holds.
+    pub(crate) fn missing_water<'a>(
+        &'a self,
+        area: &'a FlowArea,
+        stage: &'a [f64],
+        seconds: f64,
+    ) -> impl Iterator<Item = (usize, f64)> + 'a {
+        self.uncounted.iter().map(move |&Uncounted { cell, .. }| {
+            let volume = |elevation: f64| {
+                crate::htab::cell_storage(
+                    area.tables.cell_volume.curve(cell),
+                    f64::from(area.mesh.cells[cell].surface_area),
+                    elevation,
+                )
+                .0
+            };
+            let [held, full] = [
+                self.stored_stage(cell, stage[cell]),
+                self.table_stage(cell, stage[cell]),
+            ];
+            (cell, (volume(held) - volume(full)) / seconds)
+        })
     }
 
     /// The bed-limited water surface of the interior face between `cells`. Beside a lowered bed
@@ -112,19 +179,32 @@ impl CellBeds {
         }
     }
 
-    /// The beds once a breach has cut faces (face, cut elevation): each cell beside a face cut
-    /// below its bed takes the cut as its bed. `None` when that changes no bed.
-    pub(crate) fn cut_beside(
+    /// The beds after a step in which a breach cut faces (face, cut elevation): each cell beside a
+    /// face cut below its bed takes the cut as its bed. `None` when nothing changes. The step ended
+    /// at `stage`, and on the local grid of the cells `grid`, or on the full mesh.
+    pub(crate) fn after_step(
         &self,
         mesh: &Mesh,
         cut: impl Iterator<Item = (usize, f64)>,
+        stage: &[f64],
+        grid: Option<&[usize]>,
     ) -> Option<Self> {
         let cut: Vec<(usize, f64)> = cut
             .flat_map(|(face, bed)| mesh.faces[face].cells.map(|cell| (cell, bed)))
             .filter(|&(cell, bed)| self.above(cell, bed))
             .collect();
-        (!cut.is_empty()).then(|| {
+        // The step evaluated every cell over the beds it read, so none stays uncounted.
+        (!cut.is_empty() || !self.uncounted.is_empty()).then(|| {
             let mut beds = self.clone();
+            beds.uncounted.clear();
+            for &(cell, _) in &cut {
+                let solved = grid.is_none_or(|grid| grid.contains(&cell));
+                let bed = self.levels[cell];
+                if (stage[cell] <= bed || !solved) && beds.uncounted(cell).is_none() {
+                    let drop = self.drops.get(cell).copied().unwrap_or(0.0);
+                    beds.uncounted.push(Uncounted { cell, bed, drop });
+                }
+            }
             for (cell, bed) in cut {
                 beds.lower(cell, bed);
             }
@@ -166,6 +246,61 @@ mod tests {
         assert_eq!(beds.lowered().collect::<Vec<_>>(), [1]);
         beds.lower(1, 98.0);
         assert_eq!(beds.table_stage(1, 101.0), 103.5);
+    }
+
+    #[test]
+    fn only_a_wet_cell_the_step_solved_for_has_its_water_counted_over_a_lowered_bed() {
+        let area = two_cell_area();
+        let face = (0..area.mesh.faces.len())
+            .find(|&f| area.mesh.boundary_cell(f).is_none())
+            .unwrap();
+        let cut = |stage: [f64; 2], grid: Option<&[usize]>| {
+            CellBeds::of(&area.mesh)
+                .after_step(&area.mesh, [(face, 98.0)].into_iter(), &stage, grid)
+                .unwrap()
+        };
+        // The first cell is wet by a hundredth, the second dry at its bed.
+        let stage = [100.01, 100.5];
+        let beds = cut(stage, None);
+        assert_eq!(beds.levels(), [98.0, 98.0]);
+        assert_eq!([0, 1].map(|c| beds.wet(c, stage[c])), [true, false]);
+        assert_eq!(
+            [0, 1].map(|c| beds.stored_stage(c, stage[c])),
+            [102.01, 100.5]
+        );
+        assert_eq!(
+            [0, 1].map(|c| beds.table_stage(c, stage[c])),
+            [102.01, 103.0]
+        );
+        // The next step starts without the water the dry cell could store below its old bed.
+        let volume = |cell: usize, elevation: f64| {
+            let surface = f64::from(area.mesh.cells[cell].surface_area);
+            let curve = area.tables.cell_volume.curve(cell);
+            crate::htab::cell_storage(curve, surface, elevation).0
+        };
+        let missing: Vec<_> = beds.missing_water(&area, &stage, 2.0).collect();
+        assert_eq!(missing, [(1, (volume(1, 100.5) - volume(1, 103.0)) / 2.0)]);
+        assert!(missing[0].1 < 0.0);
+        // After that step every cell is counted, and nothing changes any more.
+        let next = beds.after_step(&area.mesh, std::iter::empty(), &stage, None);
+        let next = next.unwrap();
+        assert!(next.wet(1, 98.5) && !next.wet(1, 98.0));
+        assert_eq!(next.stored_stage(1, 99.0), 101.5);
+        assert_eq!(next.missing_water(&area, &stage, 2.0).count(), 0);
+        let unchanged = next.after_step(&area.mesh, std::iter::empty(), &stage, None);
+        assert!(unchanged.is_none());
+        // A wet cell outside the grid that ended the step keeps its volume, and stays wet.
+        let stage = [100.01, 100.51];
+        assert_eq!(
+            cut(stage, None).missing_water(&area, &stage, 2.0).count(),
+            0
+        );
+        let beds = cut(stage, Some(&[1]));
+        assert!(beds.wet(0, stage[0]) && beds.wet(1, stage[1]));
+        assert_eq!(
+            [0, 1].map(|c| beds.stored_stage(c, stage[c])),
+            [100.01, 103.01]
+        );
     }
 
     /// Faces 28691 and 28880 of derived BaldEagle p03, between a lowered cell and an unlowered

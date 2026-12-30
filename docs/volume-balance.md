@@ -5,6 +5,11 @@ that a flow-hydrograph line withdraws ([ND-2](native-defects.md)). Its convergen
 cells that end an iteration dry. Two environment variables show or change that for this engine.
 Both are off by default, and a run without them gives the same bits as before.
 
+A diffusion-wave run whose balance is off by 0.1 % or more of its starting storage and inflow warns about
+it, on standard error and in the report's `warnings`. `--correct-drying-cell-mass` closes the balance of
+every cell in every step ([ND-4](native-defects.md#nd-4-water-made-by-draining-cells)); unlike the strict test
+below it needs no extra iterations and does not stop a run whose drained cells cannot pass.
+
 ## `FAST_UNSTEADY_VOLUME_BALANCE`: report the balance of every step
 
 After each accepted step the engine sums the storage of every cell, dry ones included, and

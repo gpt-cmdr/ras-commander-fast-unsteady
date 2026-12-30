@@ -85,6 +85,9 @@ pub struct FaceForcing<'a> {
     connection_requests: Vec<(usize, f64)>,
     /// Per boundary line, whether its flow this step is a withdrawal.
     withdrawing: Vec<bool>,
+    /// Book and report the water a step moved through each boundary face (correction ND-4), not
+    /// what native books: a mean of two prescribed flows, and the outflow asked for.
+    moved_volumes: bool,
     workers: Option<Arc<ThreadPool>>,
     /// The connection faces whose crest an open breach has cut, with the tables the next step
     /// reads instead of the area's own. Empty without an open breach inside the mesh.
@@ -92,6 +95,9 @@ pub struct FaceForcing<'a> {
     /// The beds a breach or a connection crest has lowered, and the interior faces of their
     /// cells; `None` while none is.
     lowered: Option<(Arc<CellBeds>, Vec<usize>)>,
+    /// A device solves the steps and evaluates the interior face terms itself
+    /// ([`Self::leave_interior_terms`]).
+    device_terms: bool,
     blocks: FaceBlocks,
 }
 
@@ -265,15 +271,32 @@ impl<'a> FaceForcing<'a> {
             withdrawals: Vec::new(),
             connection_requests: Vec::new(),
             withdrawing: vec![false; boundaries.len()],
+            moved_volumes: false,
             workers: None,
             cut_faces: Vec::new(),
             lowered: None,
+            device_terms: false,
             blocks: FaceBlocks::new(mesh),
         };
         if !mesh.own_beds.is_empty() {
             forcing.set_beds(&Arc::new(CellBeds::of(mesh)));
         }
         Ok(forcing)
+    }
+
+    /// Leave the conveyance, pressure factor and matrix weight of the interior faces out of every
+    /// update: a device evaluates them for its own solve. The host keeps what its outputs read, the
+    /// flow area and normal gradient of every face and whether an interior face conveys water (a
+    /// conductance of one or zero), and evaluates the boundary faces in full.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn leave_interior_terms(&mut self) {
+        self.device_terms = true;
+        self.blocks.reset();
+    }
+
+    /// Book and report the discharges of the accepted step (correction ND-4).
+    pub(crate) fn set_moved_volumes(&mut self, on: bool) {
+        self.moved_volumes = on;
     }
 
     /// Read these cell beds from the next update on.
@@ -510,6 +533,19 @@ impl<'a> FaceForcing<'a> {
         self.next_flow_face_stages.copy_from_slice(face_stages);
     }
 
+    /// Copy the accepted flow-line stage state out, for the VRAM-resident driver's own memory. The
+    /// host samples the flow lines once at the start of a run, so its first step already has a
+    /// line-stage guess and stored face stages.
+    #[cfg(feature = "gpu-amg")]
+    pub(crate) fn copy_flow_stage_state(
+        &self,
+        line_stages: &mut [Option<f32>],
+        face_stages: &mut [f32],
+    ) {
+        line_stages.copy_from_slice(&self.flow_stages);
+        face_stages.copy_from_slice(&self.flow_face_stages);
+    }
+
     /// The boundary faces of the prepared step as the resident device engine takes them: every
     /// stage face with its elevation (the device builds its conductance, as on the single-area
     /// device path), and every face this forcing set to a prescribed flow (flow lines after the
@@ -600,6 +636,7 @@ impl<'a> FaceForcing<'a> {
         let area = self.area;
         let gradients = &self.gradients;
         let prescribed_faces = &self.prescribed_structure_faces;
+        let device_terms = self.device_terms;
         let initialize_face =
             |i: usize, term: &mut FaceTerm, wetted: &mut f64, normal: &mut f64| {
                 let face = &mesh.faces[i];
@@ -617,8 +654,14 @@ impl<'a> FaceForcing<'a> {
                             .map(|cell| f64::from(mesh.cells[cell].minimum_elevation)),
                         f64::from(face.minimum_elevation),
                     );
-                    let (section_area, conductance, radius) =
-                        section_with_exponent(area, i, face_stage, 2.0 / 3.0);
+                    let section = table_section(area, i, face_stage);
+                    let (section_area, conductance, radius) = if device_terms {
+                        let (h, radius) = section;
+                        let conveys = h.area > 0.0 && radius > 0.0 && h.manning_n > 0.0;
+                        (h.area, f64::from(u8::from(conveys)), radius)
+                    } else {
+                        conveyance_of(section, 2.0 / 3.0)
+                    };
                     *wetted = section_area;
                     if radius > MINIMUM_FACE_RADIUS_FT {
                         *normal = gradients[i].normal(stage[a], stage[b]);
@@ -729,14 +772,16 @@ impl<'a> FaceForcing<'a> {
                             if let Some(face_stage) = face_stage {
                                 self.next_flow_face_stages[face] = face_stage;
                             }
-                            if f64::from(self.next_flow_face_stages[face]) > invert {
+                            if scaled > 0.0 && f64::from(self.next_flow_face_stages[face]) > invert
+                            {
                                 // Native's ghost cell holds max(cell stage, face invert). A flow
                                 // face that carries water into a cell below its invert keeps that
                                 // drop as its normal gradient, which enters the tangential
                                 // gradient of the neighbouring faces (BaldEagle p18 inflow).
-                                // Native tests the stored stage, which a face keeps after the
-                                // line stage falls below it: a face that has carried water keeps
-                                // its drop once it is dry (BaldEagle p06 inflow recession).
+                                // Native tests the stored stage while the line carries positive
+                                // inflow, so a face that has carried water keeps its drop while
+                                // the line recedes (BaldEagle p06 inflow recession), and clears
+                                // that gradient once the line flow returns to zero.
                                 let [a, b] = mesh.faces[face].cells;
                                 let cell_stage =
                                     stage[if a < mesh.physical_cell_count { a } else { b }];
@@ -870,6 +915,9 @@ impl<'a> FaceForcing<'a> {
                            pressure: &mut FacePressure,
                            implicit_weight: &mut f64,
                            corrected_weight: &mut f64| {
+            if device_terms && matches!(term, FaceTerm::Interior { .. }) {
+                return;
+            }
             pressure.factor = 0.0;
             *implicit_weight = 0.0;
             match term {
@@ -1010,7 +1058,7 @@ impl<'a> FaceForcing<'a> {
             f64::from(mesh.cells[w.cell].surface_area),
             self.lowered
                 .as_ref()
-                .map_or(stage, |(beds, _)| beds.table_stage(w.cell, stage)),
+                .map_or(stage, |(beds, _)| beds.stored_stage(w.cell, stage)),
         )
         .0;
         let inflow = other_face_inflow(mesh, w.cell, w.face, discharge);
@@ -1120,6 +1168,34 @@ impl<'a> FaceForcing<'a> {
         elevation.max(f64::from(self.area.mesh.faces[face].minimum_elevation))
     }
 
+    /// The faces of the stage-hydrograph lines that do not use their initial stage
+    /// (`Use Initial Stage` False), ascending.
+    ///
+    /// On the first output row of a run that has taken no step, HEC-RAS 7.0.2 has not applied
+    /// these lines yet: each face, and its ghost cell in the mesh water surface, reports the
+    /// starting stage of its cell raised to the face invert, and the line the lowest of them. A
+    /// reference plan holds this on all 102 faces of its three such lines (up to 63 ft below the
+    /// hydrograph). Lines that use the initial stage report the hydrograph there, on
+    /// diffusion-wave and SWE-ELM plans.
+    pub(crate) fn unapplied_stage_faces(&self) -> Vec<usize> {
+        let unapplied = |line: &&BoundaryLine| {
+            matches!(
+                line.kind,
+                BoundaryKind::Stage {
+                    use_initial_stage: false,
+                    ..
+                }
+            )
+        };
+        let lines = self.boundaries.iter().filter(unapplied);
+        let mut faces: Vec<usize> = lines
+            .flat_map(|line| &line.faces)
+            .map(|f| f.index)
+            .collect();
+        faces.sort_unstable();
+        faces
+    }
+
     pub fn velocity(&self, face: usize, discharge: f64) -> f64 {
         let area = self.flow_area[face].abs();
         if area > 0.0 { discharge / area } else { 0.0 }
@@ -1184,7 +1260,8 @@ impl<'a> FaceForcing<'a> {
     /// The `Face Flow` value of a face, cfs: the discharge the solver stored, reported through
     /// the same table the face velocity uses. A connection face carries the link flow the coupling
     /// booked on it (its face velocity is that flow over a structure-specific area), other faces
-    /// the interior discharge, and boundary faces their boundary flow.
+    /// the interior discharge, and boundary faces their boundary flow. On the starting row a
+    /// stage-boundary face carries its flow at the section [`Self::starting_section`] gives.
     pub(crate) fn output_flow(
         &self,
         face: usize,
@@ -1206,6 +1283,9 @@ impl<'a> FaceForcing<'a> {
                 (f64::from(sign) * self.stage_line_discharge(face, cell, stage[cell], elevation))
                     as f32
             }
+            FaceTerm::Stage { elevation, .. } if initial && discharge != 0.0 => {
+                self.starting_stage_flow(face, discharge, stage, elevation) as f32
+            }
             FaceTerm::Flux { .. } => match self.normal_depth_flow(face) {
                 Some(flow) => flow as f32,
                 // A prescribed zero flow is written as +0, whichever way the face points:
@@ -1215,6 +1295,43 @@ impl<'a> FaceForcing<'a> {
             FaceTerm::Interior { conductance } if conductance > 0.0 && discharge == 0.0 => -0.0,
             FaceTerm::Closed => velocity * self.flow_area[face] as f32,
             _ => discharge as f32,
+        }
+    }
+
+    /// The `Face Flow` of a stage-boundary face on the starting row. HEC-RAS 7.0.2 keeps the
+    /// water-surface gradient of the boundary flow and takes the conveyance at the face's
+    /// starting `Face Water Surface`, so the boundary flow (its own `Flow per Face`) is scaled by
+    /// the ratio of the two conveyances. (SWE-ELM keeps the velocity and scales by the area.)
+    fn starting_stage_flow(
+        &self,
+        face: usize,
+        discharge: f64,
+        stage: &[f64],
+        elevation: f64,
+    ) -> f64 {
+        let (_, line, _) = self.section(face, elevation);
+        match self.starting_section(face, stage) {
+            Some((start, _, _)) if line > 0.0 => discharge * (self.section(face, start).1 / line),
+            _ => discharge,
+        }
+    }
+
+    /// The additional outputs' section of a perimeter face on the starting row: its stage, section
+    /// and hydraulic radius. A stage-boundary face stands between its cell and the line
+    /// ([`starting_stage_face`]), any other at its own cell ([`starting_perimeter_section`]).
+    pub(crate) fn starting_section(
+        &self,
+        face: usize,
+        stage: &[f64],
+    ) -> Option<(f64, FaceHydraulics, f64)> {
+        match self.terms[face] {
+            FaceTerm::Stage { elevation, .. } => {
+                let (cell, _) = self.area.mesh.boundary_cell(face)?;
+                let start = starting_stage_face(self.area, face, stage[cell], elevation);
+                let (section, radius) = table_section(self.area, face, start);
+                Some((start, section, radius))
+            }
+            _ => starting_perimeter_section(self.area, face, stage),
         }
     }
 
@@ -1263,7 +1380,7 @@ impl<'a> FaceForcing<'a> {
     /// gradient magnitude, floored as the solver floors it), with `velocity` the reported face
     /// velocity. A face whose section is dry, or has no roughness, has no shear. `starting` is the
     /// cell stage on the starting row, where a perimeter face takes
-    /// [`starting_perimeter_section`].
+    /// [`Self::starting_section`].
     pub(crate) fn shear_stresses(
         &self,
         velocity: &[f64],
@@ -1273,7 +1390,7 @@ impl<'a> FaceForcing<'a> {
         (0..self.area.mesh.faces.len())
             .map(|face| {
                 let (h, radius) = starting
-                    .and_then(|stage| starting_perimeter_section(self.area, face, stage))
+                    .and_then(|stage| self.starting_section(face, stage))
                     .map_or_else(
                         || {
                             let stage = self.output_face_stage_exact(face);
@@ -1314,6 +1431,11 @@ impl<'a> FaceForcing<'a> {
     pub(crate) fn with_theta(mut self, theta: f64) -> Self {
         self.theta = theta;
         self
+    }
+
+    /// The weighting factor of the step to come: the warm-up steps have their own.
+    pub(crate) fn set_theta(&mut self, theta: f64) {
+        self.theta = theta;
     }
 
     // The matrix uses the same imposed ordinate and pressure factor on both sides of
@@ -1359,6 +1481,12 @@ impl<'a> FaceForcing<'a> {
                     } else {
                         unbooked += taken.abs() * seconds;
                     }
+                } else if self.moved_volumes {
+                    // The faces' shares add up to the ordinate only to float32 rounding.
+                    for entry in &line.faces {
+                        let (_, direction) = self.area.mesh.boundary_cell(entry.index).unwrap();
+                        add(f64::from(direction) * current.discharge[entry.index] * seconds);
+                    }
                 } else {
                     // Accounting uses the prescribed ordinate before splitting it among faces.
                     add(-series.at(sample_time) * seconds);
@@ -1370,6 +1498,7 @@ impl<'a> FaceForcing<'a> {
                 let (cell, direction) = self.area.mesh.boundary_cell(face).unwrap();
                 let sign = f64::from(direction);
                 let weighted = match self.terms[face] {
+                    _ if self.moved_volumes => sign * current.discharge[face],
                     // Already weighted with this step's conductance. The previous
                     // discharge belongs to a different section and boundary stage.
                     FaceTerm::Stage { elevation, .. } => {
@@ -1471,11 +1600,14 @@ impl<'a> FaceForcing<'a> {
         Ok(())
     }
 
-    /// First-row stages of imposed-flow and dry normal-depth lines in an area that has taken no
+    /// First-row stages of imposed-flow, dry normal-depth and unapplied stage lines in an area that has taken no
     /// step: each face at its initial cell stage, before stage-line flooding (written into
     /// `samples`), and the line at its lowest face stage (returned). `None`, leaving `samples`
     /// alone, for any other line kind and for a withdrawing line. Dry normal-depth faces
     /// report their inverts with no discharge.
+    ///
+    /// A stage line that does not use its initial stage is not applied yet either: its faces
+    /// report the cell stage raised to the face invert ([`Self::unapplied_stage_faces`]).
     ///
     /// HEC-RAS 7.0.2 BaldEagle p06 (no warm-up steps) holds Upstream Inflow row 0 this way, and so
     /// does a rain-on-grid plan with no warm-up steps and no ramp whose inflow line starts dry
@@ -1498,6 +1630,18 @@ impl<'a> FaceForcing<'a> {
                 *row = [mesh.faces[entry.index].minimum_elevation, 0.0];
             }
             return Some(normal_depth_line_stage(samples, false));
+        }
+        let line = &self.boundaries[line_index];
+        if let BoundaryKind::Stage {
+            use_initial_stage: false,
+            ..
+        } = line.kind
+        {
+            for (row, entry) in samples.iter_mut().zip(&line.faces) {
+                let (cell, _) = mesh.boundary_cell(entry.index).unwrap();
+                row[0] = (stage[cell] as f32).max(mesh.faces[entry.index].minimum_elevation);
+            }
+            return Some(lowest_stage(samples));
         }
         self.flow_line_stages_at(line_index, samples, |face| {
             let (cell, _) = mesh.boundary_cell(face).unwrap();
@@ -1525,12 +1669,7 @@ impl<'a> FaceForcing<'a> {
         for (row, entry) in samples.iter_mut().zip(&line.faces) {
             row[0] = face_stage(entry.index);
         }
-        Some(
-            samples
-                .iter()
-                .map(|row| row[0])
-                .fold(f32::INFINITY, f32::min),
-        )
+        Some(lowest_stage(samples))
     }
 
     /// The `initial` flag reports stage-driven lines from the state's own face discharge;
@@ -1597,7 +1736,8 @@ impl<'a> FaceForcing<'a> {
                 let outward = discharge[face] * f64::from(sign);
                 match self.terms[face] {
                     FaceTerm::Stage { elevation, .. } => {
-                        let flow = if !initial && self.flow_area[face] > 0.0 {
+                        let native = !initial && !self.moved_volumes;
+                        let flow = if native && self.flow_area[face] > 0.0 {
                             self.stage_line_discharge(face, cell, stage[cell], elevation)
                         } else {
                             outward
@@ -1609,7 +1749,9 @@ impl<'a> FaceForcing<'a> {
                     }
                     FaceTerm::Flux { .. } if matches!(&line.kind, BoundaryKind::Flow { .. }) => {
                         let flow = match requested(face) {
-                            Some(requested) if !limited => flow_report(requested),
+                            Some(requested) if !limited && !self.moved_volumes => {
+                                flow_report(requested)
+                            }
                             _ => flow_report(outward),
                         };
                         // The stored per-face stage is floored at the face invert.
@@ -1626,13 +1768,18 @@ impl<'a> FaceForcing<'a> {
                     {
                         // The outflow uses the section from the start of the step.
                         let invert = mesh.faces[face].minimum_elevation;
-                        let outward = self.normal_depth_flow(face).unwrap() * f64::from(sign);
-                        let elevation = if outward == 0.0 {
+                        let asked = self.normal_depth_flow(face).unwrap() * f64::from(sign);
+                        let elevation = if asked == 0.0 {
                             invert
                         } else {
                             (self.previous_stage[cell] as f32).max(invert)
                         };
-                        [elevation, outward as f32]
+                        let flow = if self.moved_volumes && !initial {
+                            outward
+                        } else {
+                            asked
+                        };
+                        [elevation, flow as f32]
                     }
                     _ => [stage[cell] as f32, outward as f32],
                 }
@@ -1752,9 +1899,11 @@ impl<'a> FaceForcing<'a> {
         days: &mut [f32],
         update: impl Fn(&mut f32, &mut f32, f64) + Sync,
     ) -> (f64, Option<usize>) {
-        let Some(pool) =
-            crate::par::pool_for(self.workers(), discharge.len(), crate::par::Cost::Light)
-        else {
+        let Some(pool) = crate::par::pool_for(
+            self.workers(),
+            discharge.len(),
+            crate::par::Cost::DiffusionStep,
+        ) else {
             return self.visit_face_courants(seconds, discharge, stage, scale, |face, courant| {
                 update(&mut values[face], &mut days[face], courant);
             });
@@ -1853,6 +2002,14 @@ pub(crate) fn flow_line_stage(samples: &[[f32; 2]]) -> f32 {
     }
 }
 
+/// The lowest face stage of a line's `[stage, flow]` rows.
+fn lowest_stage(samples: &[[f32; 2]]) -> f32 {
+    samples
+        .iter()
+        .map(|row| row[0])
+        .fold(f32::INFINITY, f32::min)
+}
+
 /// Native line stage of a normal-depth boundary from its per-face `[stage, flow]` rows, in the
 /// order native writes the per-face columns (HEC-RAS 7.0.2).
 ///
@@ -1938,12 +2095,11 @@ pub(crate) fn line_stage_rests_on_assumption(samples: &[[f32; 2]], precipitation
 }
 
 /// The additional outputs' section of a perimeter face on the starting row: HEC-RAS 7.0.2 reports
-/// `Face Water Surface` at the stage of the face's own cell floored at the face invert, whatever
-/// the boundary, and takes `Face Shear Stress` from that section. Graded on flow and stage
-/// boundaries; a normal-depth face takes the same rule by assumption. The diffusion-wave writer
-/// keeps the boundary flow as `Face Flow`; the SWE-ELM writer writes a stage-boundary face's
-/// `Face Flow` as its written velocity times this section's area, as HEC-RAS 7.0.2 does. Returns
-/// the stage and its section and hydraulic radius; `None` for an interior face.
+/// `Face Water Surface` at the stage of the face's own cell floored at the face invert, and takes
+/// `Face Shear Stress` from that section. Graded on flow boundaries and closed faces; a
+/// normal-depth face takes the same rule by assumption, and a stage-boundary face has
+/// [`starting_stage_face`]. Returns the stage and its section and hydraulic radius; `None` for an
+/// interior face.
 pub(crate) fn starting_perimeter_section(
     area: &FlowArea,
     face: usize,
@@ -1953,6 +2109,42 @@ pub(crate) fn starting_perimeter_section(
     let stage = stage[cell].max(f64::from(area.mesh.faces[face].minimum_elevation));
     let (section, radius) = table_section(area, face, stage);
     Some((stage, section, radius))
+}
+
+/// The starting-row `Face Water Surface` of a stage-boundary face, from the stage of its cell and
+/// of the boundary line (floored at the face invert, as the ghost cell holds it).
+///
+/// Where the cell stands above the line, the face takes the bed-limited stage of an interior face
+/// ([`face_stage_over_step`]) with two differences: the bed step is the cell's highest table
+/// elevation less the face invert, and a ghost cell on the face's second side counts as low as
+/// the line stage mirrored about the cell stage. Otherwise it takes the line stage. Three HEC-RAS
+/// 7.0.2 references of Chippewa_2D p02 (two diffusion wave, one SWE-ELM) hold it on all their
+/// perimeter faces to float32 rounding. The rule set 6.6 friction section is the same formula. A
+/// ghost cell on the first side, and a line above its cell, are not in those references.
+pub(crate) fn starting_stage_face(
+    area: &FlowArea,
+    face: usize,
+    cell_stage: f64,
+    line_stage: f64,
+) -> f64 {
+    let geometry = &area.mesh.faces[face];
+    let invert = f64::from(geometry.minimum_elevation);
+    let ghost = line_stage.max(invert);
+    let Some((cell, _)) = area.mesh.boundary_cell(face) else {
+        return ghost;
+    };
+    if cell_stage <= ghost {
+        return ghost;
+    }
+    let lower = if geometry.cells[0] == cell {
+        ghost - (cell_stage - ghost)
+    } else {
+        ghost
+    };
+    let bed = f64::from(area.mesh.cells[cell].minimum_elevation);
+    let top = area.tables.cell_volume.curve(cell).last();
+    let step = top.map_or(0.0, |row| f64::from(row[0]) - invert);
+    face_stage_over_step([cell_stage, lower], bed, step, invert)
 }
 
 pub(crate) fn table_section(area: &FlowArea, face: usize, stage: f64) -> (FaceHydraulics, f64) {
@@ -2340,6 +2532,88 @@ pub(crate) mod tests {
         )
     }
 
+    /// Without the interior terms, an update gives the outputs and the device what a full one does.
+    #[cfg(feature = "gpu-amg")]
+    #[test]
+    fn interior_terms_left_to_the_device_change_no_output() {
+        const N: usize = 40;
+        let area = sloping_area(N);
+        let line = |name: &str, kind, index| BoundaryLine {
+            name: name.into(),
+            kind,
+            faces: vec![BoundaryFace {
+                index,
+                fraction: 1.0,
+            }],
+        };
+        let lines = [
+            line(
+                "In",
+                BoundaryKind::Stage {
+                    series: Hydrograph::from_points(vec![0.0, 1.0], vec![100.5, 101.0]),
+                    use_initial_stage: false,
+                },
+                0,
+            ),
+            line("Out", BoundaryKind::NormalDepth { energy_slope: 0.01 }, N),
+        ];
+        let mut full = FaceForcing::new(&area, &lines).unwrap();
+        let mut left = FaceForcing::new(&area, &lines).unwrap();
+        left.leave_interior_terms();
+        let mut wet = 0;
+        for step in 0..60 {
+            let bed = |cell: usize| f64::from(area.mesh.cells[cell].minimum_elevation);
+            let stage: Vec<f64> = (0..N)
+                .map(|cell| bed(cell) + (0.03 * step as f64 - 0.05 * cell as f64).max(0.0))
+                .collect();
+            let discharge: Vec<f64> = (0..=N).map(|face| ((face + step) % 3) as f64).collect();
+            let time = 30.0 * step as f64;
+            let mut seen = Vec::new();
+            for forcing in [&mut full, &mut left] {
+                forcing
+                    .update_with_ramp(&stage, time, 1.0, None, 30.0, &[])
+                    .unwrap();
+                let (mut stages, mut fluxes) = (Vec::new(), Vec::new());
+                forcing
+                    .device_boundary_faces(&mut stages, &mut fluxes)
+                    .unwrap();
+                let faces: Vec<_> = (0..=N)
+                    .map(|face| {
+                        (
+                            forcing.output_velocity_exact(face, discharge[face], &stage, false),
+                            forcing.courant_velocity(face, discharge[face], &stage),
+                            forcing.output_face_stage_exact(face),
+                            forcing.output_flow(face, discharge[face], &stage, false, 1.5),
+                        )
+                    })
+                    .collect();
+                let lines: Vec<_> = (0..2)
+                    .map(|i| {
+                        let row = FlowRow::Later;
+                        forcing.boundary_output(i, &stage, &discharge, false, false, row)
+                    })
+                    .collect();
+                let velocity = vec![1.0; N + 1];
+                let shear = forcing.shear_stresses(&velocity, 32.2, None);
+                seen.push(format!(
+                    "{stages:?} {fluxes:?} {faces:?} {lines:?} {shear:?}"
+                ));
+                forcing.accept_flow_stages();
+            }
+            assert_eq!(seen[0], seen[1], "step {step}");
+            let terms = full.terms.iter().zip(&left.terms);
+            for (full, left) in terms {
+                assert_eq!(
+                    std::mem::discriminant(full),
+                    std::mem::discriminant(left),
+                    "step {step}"
+                );
+                wet += usize::from(matches!(full, FaceTerm::Interior { .. }));
+            }
+        }
+        assert!(wet > 100, "the front has to wet interior faces: {wet}");
+    }
+
     /// An update that skips the closed blocks writes what an update of every face writes.
     #[test]
     fn skipping_closed_faces_changes_nothing() {
@@ -2541,6 +2815,104 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_stage_face_starts_between_its_cell_and_its_line() {
+        // Face 0: invert 100, cell bed 100, cell top 102, so a bed step of 2 ft that acts below a
+        // depth of 4 ft. Its ghost cell is on the second side.
+        let area = two_cell_area();
+        let start = |cell, line| starting_stage_face(&area, 0, cell, line);
+        // The mirrored line stage is 100.6 ft: 100.6 + (1.0^2 - 0.6^2) / 4.
+        assert!((start(101.0, 100.8) - 100.76).abs() < 1e-9);
+        // Deep water, a line at or above the cell and a dry face have no bed step.
+        assert_eq!(start(104.5, 104.0), 104.5);
+        assert_eq!(start(101.0, 101.0), 101.0);
+        assert_eq!(start(101.0, 101.5), 101.5);
+        // A line below the invert counts at the invert, where its ghost cell stands.
+        assert_eq!(start(100.0, 90.0), 100.0);
+        // With the ghost cell on the first side the line stage itself is the lower one.
+        let mut turned = two_cell_area();
+        turned.edit().0.faces[0].cells = [2, 0];
+        let first_side = starting_stage_face(&turned, 0, 101.0, 100.8);
+        assert!((first_side - (100.8 + (1.0 - 0.64) / 4.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_first_rows_face_flow_takes_the_conveyance_of_the_starting_section() {
+        let area = two_cell_area();
+        let stage_line = |level| {
+            [BoundaryLine {
+                name: "Outflow".into(),
+                kind: BoundaryKind::Stage {
+                    series: Hydrograph::from_points(vec![0.0, 1.0], vec![level; 2]),
+                    use_initial_stage: true,
+                },
+                faces: vec![BoundaryFace {
+                    index: 0,
+                    fraction: 1.0,
+                }],
+            }]
+        };
+        let lines = stage_line(100.8);
+        let mut forcing = FaceForcing::new(&area, &lines).unwrap();
+        let stage = [101.0, 101.0];
+        forcing.update(&stage, 0.0, 1.0).unwrap();
+        let flow = |forcing: &FaceForcing<'_>, discharge, initial| {
+            forcing.output_flow(0, discharge, &stage, initial, 1.0)
+        };
+        let start = starting_stage_face(&area, 0, stage[0], f64::from(100.8_f32));
+        let ratio = forcing.section(0, start).1 / forcing.section(0, f64::from(100.8_f32)).1;
+        assert!(ratio > 0.0 && (ratio - 1.0).abs() > 0.01, "{ratio}");
+        assert_eq!(flow(&forcing, 50.0, true), (50.0 * ratio) as f32);
+        assert_eq!(flow(&forcing, -50.0, true), (-50.0 * ratio) as f32);
+        // The stage, section and shear of the row come from the same place.
+        assert_eq!(forcing.starting_section(0, &stage).unwrap().0, start);
+        // `Flow per Face` keeps the boundary flow, and so does a face that carries none.
+        let mut discharge = [0.0; 3];
+        discharge[0] = 50.0;
+        let (_, samples) =
+            forcing.boundary_output(0, &stage, &discharge, true, false, FlowRow::Later);
+        assert_eq!(samples[0][1].abs(), 50.0);
+        assert_eq!(flow(&forcing, 0.0, true), 0.0);
+        // A line level with its cell changes nothing.
+        let level = stage_line(101.0);
+        let mut still = FaceForcing::new(&area, &level).unwrap();
+        still.update(&stage, 0.0, 1.0).unwrap();
+        assert_eq!(flow(&still, 50.0, true), 50.0);
+    }
+
+    #[test]
+    fn a_perched_flow_face_clears_its_gradient_when_line_flow_returns_to_zero() {
+        let area = two_cell_area();
+        let mut bc = receding_inflow();
+        let BoundaryKind::Flow { series, .. } = &mut bc[0].kind else {
+            unreachable!()
+        };
+        *series = Hydrograph::from_points(vec![0.0, 1.0, 2.0], vec![50.0, 0.5, 0.0]);
+        // Cell 1 stands below its flow face's invert.
+        let stage = [100.0, 100.2];
+        let mut forcing = FaceForcing::new(&area, &bc).unwrap();
+        forcing.update(&stage, 0.0, 1.0).unwrap();
+        let wet = forcing.normal_gradient[1];
+        assert_ne!(wet, 0.0);
+        forcing.accept_flow_stages();
+
+        // While the line still carries positive flow, the dry perched face keeps its drop.
+        forcing.update(&stage, 3600.0, 1.0).unwrap();
+        assert_eq!(forcing.normal_gradient[1], wet);
+        forcing.accept_flow_stages();
+        let saved = forcing.flow_face_stages.clone();
+
+        // Once the line returns to zero flow, the drop clears while the stored stage remains.
+        forcing.update(&stage, 7200.0, 1.0).unwrap();
+        assert_eq!(forcing.normal_gradient[1], 0.0);
+        assert_eq!(forcing.flow_face_stages, saved);
+        forcing.accept_flow_stages();
+
+        // If positive flow resumes below the perched face invert, the stored stage restores it.
+        forcing.update(&stage, 3600.0, 1.0).unwrap();
+        assert_eq!(forcing.normal_gradient[1], wet);
+    }
+
+    #[test]
     fn a_shared_area_holds_one_mesh_until_one_user_edits_it() {
         let first = two_cell_area();
         let mut second = first.share();
@@ -2620,15 +2992,9 @@ pub(crate) mod tests {
             },
         };
         let lines = [line];
-        assert_eq!(
-            crate::boundary::whole_line_initial_stage(mesh, &lines),
-            [101.0, 100.5]
-        );
+        assert_eq!(crate::boundary::initial_stage(mesh, &lines), [101.0, 100.5]);
         mesh.faces[2].minimum_elevation = 100.5;
-        assert_eq!(
-            crate::boundary::whole_line_initial_stage(mesh, &lines),
-            [101.0, 101.0]
-        );
+        assert_eq!(crate::boundary::initial_stage(mesh, &lines), [101.0, 101.0]);
     }
 
     #[test]
@@ -2873,6 +3239,37 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(samples[0], [101.5, 7.0]);
+    }
+
+    /// Three stage lines with `Use Initial Stage` False (HEC-RAS 7.0.2): the first row of a
+    /// run without a step has the cell stages, raised to the face inverts, not the hydrograph.
+    #[test]
+    fn an_unapplied_stage_line_reports_the_cell_stages() {
+        let area = two_cell_area();
+        let beds = [0, 1].map(|i| area.mesh.faces[i].minimum_elevation);
+        let stage_line = |use_initial_stage| {
+            let mut line = line([1.0, 0.5]);
+            line.kind = BoundaryKind::Stage {
+                series: Hydrograph::from_points(vec![0.0, 1.0], vec![140.0, 140.0]),
+                use_initial_stage,
+            };
+            [line]
+        };
+        let lines = stage_line(false);
+        let forcing = FaceForcing::new(&area, &lines).unwrap();
+        assert_eq!(forcing.unapplied_stage_faces(), [0, 1]);
+        let start = [f64::from(beds[0]) + 1.5, f64::from(beds[1]) - 0.25];
+        let mut samples = [[140.0_f32, 0.0]; 2];
+        let line = forcing.unstepped_line_stages(0, &start, InitialFaces::State, &mut samples);
+        assert_eq!(samples.map(|row| row[0]), [beds[0] + 1.5, beds[1]]);
+        assert_eq!(line, Some((beds[0] + 1.5).min(beds[1])));
+        // A line that uses its initial stage reports the hydrograph.
+        let lines = stage_line(true);
+        let forcing = FaceForcing::new(&area, &lines).unwrap();
+        assert!(forcing.unapplied_stage_faces().is_empty());
+        let mut samples = [[140.0_f32, 0.0]; 2];
+        let line = forcing.unstepped_line_stages(0, &start, InitialFaces::State, &mut samples);
+        assert_eq!((line, samples), (None, [[140.0, 0.0]; 2]));
     }
 
     #[test]

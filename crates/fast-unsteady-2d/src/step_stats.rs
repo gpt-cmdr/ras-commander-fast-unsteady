@@ -317,12 +317,14 @@ pub(crate) fn start() -> Result<(), String> {
             .transpose()?
     };
     RECORDER.set(recorder);
+    crate::phases::loop_starts();
     Ok(())
 }
 
 /// End the record of a time loop that reached the end of the plan. A probe stops there as well:
 /// its state is not the plan's, so its loop returns no output.
 pub(crate) fn finish() -> Result<(), String> {
+    crate::phases::loop_ends();
     let recorder = RECORDER.take();
     if PROBE.with_borrow(Option::is_none) {
         return Ok(());
@@ -418,6 +420,7 @@ pub(crate) fn device(solves: i32, krylov: i32, solve_ms: f64) {
 
 /// Record an accepted step; an error ends the loop.
 pub(crate) fn accepted(sim_hours: f64, step_seconds: f64) -> Result<(), String> {
+    crate::phases::step();
     RECORDER.with_borrow_mut(|slot| {
         let Some(r) = slot else { return Ok(()) };
         r.steps += 1;

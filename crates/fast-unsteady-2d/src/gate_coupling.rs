@@ -90,6 +90,44 @@ pub(crate) fn structure_flow<'a>(transfers: impl IntoIterator<Item = &'a Transfe
         .fold(0.0, |total, t| total + t.headwater_flow())
 }
 
+/// The weight of the flow before in every evaluation of an initial-conditions ramp step
+/// ([`crate::same_mesh_link::RampFlux`]).
+const RAMP_WEIGHT: f32 = 0.85;
+
+/// Blend one transfer with `old` at the weight `r` of the old one.
+fn blend(t: &mut Transfer, old: &Transfer, r: f32) {
+    let relaxed = (1.0 - r) * t.headwater_flow() + r * old.headwater_flow();
+    t.set_headwater_flow(relaxed);
+    t.open_area = (1.0 - r) * t.open_area + r * old.open_area;
+    t.submergence = (1.0 - r) * t.submergence + r * old.submergence;
+}
+
+fn same_opening((a, b): (&Transfer, &Transfer)) -> bool {
+    a.group == b.group && a.face == b.face
+}
+
+/// Blend an evaluation of a ramp step with the flows `before` it. With none before it (the first
+/// step of a ramp) it is blended with no flow.
+pub(crate) fn relax_ramp(fresh: &mut [Transfer], before: &[Transfer]) -> Result<(), String> {
+    if before.is_empty() {
+        for t in fresh {
+            let mut none = *t;
+            none.set_headwater_flow(0.0);
+            blend(t, &none, RAMP_WEIGHT);
+        }
+        return Ok(());
+    }
+    if fresh.len() != before.len() || !fresh.iter().zip(before).all(same_opening) {
+        return Err(OPENINGS_CHANGED.into());
+    }
+    for (t, old) in fresh.iter_mut().zip(before) {
+        blend(t, old, RAMP_WEIGHT);
+    }
+    Ok(())
+}
+
+const OPENINGS_CHANGED: &str = "the gate openings changed between two evaluations";
+
 /// Blend each new evaluation with the flows applied before it, one structure at a time, and each
 /// opening's area and submergence with the same weight. Returns whether some structure's total, before blending,
 /// moved by more than both tolerances from the applied one.
@@ -99,9 +137,20 @@ pub(crate) fn relax(
     k: usize,
     tolerance: FlowTolerance,
 ) -> Result<bool, String> {
-    let same = |(a, b): (&Transfer, &Transfer)| a.group == b.group && a.face == b.face;
-    if fresh.len() != applied.len() || !fresh.iter().zip(applied).all(same) {
-        return Err("the gate openings changed between two evaluations".into());
+    relax_with(fresh, applied, k, tolerance, |_, _| ())
+}
+
+/// [`relax`] that hands `weighted` each structure's group and the weight its flows before were
+/// blended at.
+pub(crate) fn relax_with(
+    fresh: &mut [Transfer],
+    applied: &[Transfer],
+    k: usize,
+    tolerance: FlowTolerance,
+    mut weighted: impl FnMut(usize, f32),
+) -> Result<bool, String> {
+    if fresh.len() != applied.len() || !fresh.iter().zip(applied).all(same_opening) {
+        return Err(OPENINGS_CHANGED.into());
     }
     let mut moving = false;
     let mut start = 0;
@@ -118,11 +167,9 @@ pub(crate) fn relax(
         let evaluated = |of: &[Transfer]| of.iter().fold(0.0_f32, |total, t| total + t.evaluated);
         let change = (evaluated(&fresh[start..end]) - evaluated(&applied[start..end])).abs();
         let r = previous_weight(k, change);
+        weighted(group, r);
         for (t, old) in fresh[start..end].iter_mut().zip(&applied[start..end]) {
-            let relaxed = (1.0 - r) * t.headwater_flow() + r * old.headwater_flow();
-            t.set_headwater_flow(relaxed);
-            t.open_area = (1.0 - r) * t.open_area + r * old.open_area;
-            t.submergence = (1.0 - r) * t.submergence + r * old.submergence;
+            blend(t, old, r);
         }
         start = end;
     }
@@ -131,7 +178,7 @@ pub(crate) fn relax(
 
 #[cfg(test)]
 mod tests {
-    use super::{FlowTolerance, previous_weight, relax, structure_flow};
+    use super::{FlowTolerance, previous_weight, relax, relax_ramp, structure_flow};
     use crate::dw::{Transfer, TransferMode};
     use fast_unsteady_bundle::hdf::Value;
     use std::collections::BTreeMap;
@@ -157,6 +204,32 @@ mod tests {
         };
         t.set_headwater_flow(flow);
         t
+    }
+
+    /// The second gated step of BaldEagle p03's 20 h ramp (HEC-RAS 7.0.2, one core). The step
+    /// before ended on an evaluation of 0.22728 cfs; this one evaluates 0.21523 at its start and
+    /// 0.57347 at the stage the first iteration leaves. The tail-water cell, dry until then, gains
+    /// 0.2775 cfs over the step, where the event's rule gives 0.538 and the flow held at the start
+    /// 0.215.
+    #[test]
+    fn a_ramp_step_follows_the_native_gate_flow() {
+        let gate = |flow| [transfer(0, 5, 1.0, flow)];
+        let mut first = gate(0.215_235);
+        relax_ramp(&mut first, &gate(0.227_277)).unwrap();
+        assert!((first[0].headwater_flow() - 0.225_471).abs() < 1e-6);
+        let mut second = gate(0.573_47);
+        relax_ramp(&mut second, &first).unwrap();
+        assert!((second[0].headwater_flow() - 0.277_67).abs() < 2e-4);
+        assert!((second[0].open_area - second[0].headwater_flow() / 10.0).abs() < 1e-6);
+    }
+
+    /// The first gated step has no flow before it: 0.15 of the evaluation, 0.0341 cfs of 0.22728.
+    #[test]
+    fn a_ramp_starts_from_no_gate_flow() {
+        let mut first = [transfer(0, 5, 1.0, 0.227_277)];
+        relax_ramp(&mut first, &[]).unwrap();
+        assert!((first[0].headwater_flow() - 0.034_092).abs() < 1e-6);
+        assert!(relax_ramp(&mut first, &[transfer(0, 6, 1.0, 1.0)]).is_err());
     }
 
     fn parameters(pairs: &[(&str, f64)]) -> BTreeMap<String, Value> {

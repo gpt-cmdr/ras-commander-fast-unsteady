@@ -414,21 +414,23 @@ fn exactly(found: &[String], expected: &[&str]) -> bool {
 ///
 /// HEC-RAS compiles these into the per-cell datasets of each 2D area, which are what the solver
 /// reads, so the layer itself changes nothing. The forms are `Base Overrides` alone (one row per
-/// land-cover and soil class) under 6.6, and the complete curve-number override-region layer under
-/// 7.0: `Base Overrides`, the region names and polygons, and the region values in `Variables`.
-/// A missing or additional member refuses.
+/// land-cover and soil class) under 6.6 and 7.0, and under 7.0 also the complete curve-number
+/// override-region layer: `Base Overrides`, the region names and polygons, and the region values in
+/// `Variables`. A missing or additional member refuses.
 fn compiled_infiltration_overrides(
     ruleset: Option<RuleSet>,
     (groups, sets): (&[String], &[String]),
     variables: (&[String], &[String]),
 ) -> bool {
+    let base_overrides = groups.is_empty() && exactly(sets, &["Base Overrides"]);
     match ruleset {
-        Some(RuleSet::Hecras66) => groups.is_empty() && exactly(sets, &["Base Overrides"]),
+        Some(RuleSet::Hecras66) => base_overrides,
         Some(RuleSet::Hecras70) => {
-            exactly(groups, &["Variables"])
-                && exactly(sets, &OVERRIDE_REGION_DATASETS)
-                && variables.0.is_empty()
-                && exactly(variables.1, &CURVE_NUMBER_VARIABLES)
+            base_overrides
+                || exactly(groups, &["Variables"])
+                    && exactly(sets, &OVERRIDE_REGION_DATASETS)
+                    && variables.0.is_empty()
+                    && exactly(variables.1, &CURVE_NUMBER_VARIABLES)
         }
         _ => false,
     }
@@ -471,12 +473,14 @@ fn infiltration_overrides(h: &H5, ruleset: Option<RuleSet>) -> Result<Option<Fea
     if !compiled_infiltration_overrides(ruleset, (&groups, &sets), (&variables.0, &variables.1)) {
         return Ok(None);
     }
+    // The 7.0 layer was checked only beside per-cell curve numbers in every 2D area.
+    if ruleset == Some(RuleSet::Hecras70) && !curve_numbers_compiled(h)? {
+        return Ok(None);
+    }
     let detail = if groups.is_empty() {
         "layer parameters edited in the geometry; HEC-RAS compiled them into the 2D areas' per-cell datasets"
-    } else if curve_numbers_compiled(h)? {
-        "layer parameters and override regions edited in the geometry; HEC-RAS compiled them into the 2D areas' per-cell datasets"
     } else {
-        return Ok(None);
+        "layer parameters and override regions edited in the geometry; HEC-RAS compiled them into the 2D areas' per-cell datasets"
     };
     Ok(Some(ok("geometry.infiltration_base_overrides", detail)))
 }
@@ -842,7 +846,7 @@ fn admitted_group(
             Some(ok(
                 SAME_MESH_CONNECTION_LINES,
                 "Geometry/Connections: names and polylines only; each line is a same-mesh \
-                 connection of this geometry, routed by the opted-in experimental form",
+                 connection of this geometry, routed by the same-mesh form",
             ))
         }
         _ => None,
@@ -916,6 +920,124 @@ mod root_group_tests {
             assert_eq!(refused.len(), 1, "{name}");
             assert_eq!(refused[0].key, "input.unknown_root_group");
         }
+    }
+}
+
+/// Refusal key for a structure outlet that no route applies ([`structure_outlet_refusal`]).
+pub const STRUCTURE_OUTLETS_KEY: &str = "geometry.structure_outlets";
+
+/// Outlets of a structure given as a rating curve or a time series that no route applies.
+///
+/// Lateral structures have their own rule (`structure.lateral_diversion_curve`), and so do the
+/// rating curves of a connection within one 2D area (`geometry.same_mesh_connection`). Anywhere
+/// else the curve would be left out of the run without a word, as it was for a same-mesh connection of a
+/// reference plan, where that moved the highest water surface by up to 3.6 ft.
+fn structure_outlet_refusal(h: &H5) -> Result<Option<Feature>> {
+    const STRUCTURES: &str = "Geometry/Structures/Attributes";
+    let mut found = Vec::new();
+    for (group, label) in [
+        ("Outlet Rating Curves", "rating curve"),
+        ("Outlet Time Series", "time series"),
+    ] {
+        let table = format!("Geometry/Structures/{group}/Attributes");
+        if h.shape(&table)?.is_none_or(|s| s.first() == Some(&0)) {
+            continue;
+        }
+        let owners = h.compound_number(&table, "Structure ID")?;
+        let fields = ["Type", "US Type", "DS Type", "US SA/2D", "DS SA/2D", "Mode"];
+        let rows = h.compound_strings(STRUCTURES, &fields)?;
+        for owner in owners {
+            let applied = rows.get(owner as usize).is_some_and(|row| {
+                let within_one_area = row[0] == "Connection"
+                    && row[1] == "2D"
+                    && row[2] == "2D"
+                    && row[3] == row[4]
+                    && row[5] != "Bridge Opening";
+                row[0] == "Lateral" || (within_one_area && label == "rating curve")
+            });
+            if !applied {
+                found.push(format!("{label} outlet of structure {owner}"));
+            }
+        }
+    }
+    Ok((!found.is_empty()).then(|| {
+        refuse(
+            STRUCTURE_OUTLETS_KEY,
+            format!("{}: not implemented", found.join(", ")),
+            "unknown",
+        )
+    }))
+}
+
+#[cfg(test)]
+mod structure_outlet_tests {
+    use super::{STRUCTURE_OUTLETS_KEY, structure_outlet_refusal};
+    use crate::hdf::H5;
+    use fast_unsteady_h5::build::{I32, compound_strings_dataset, compound_type, contiguous};
+    use fast_unsteady_h5::{File, write_new};
+
+    const FIELDS: [(&str, u32); 6] = [
+        ("Type", 16),
+        ("US Type", 8),
+        ("DS Type", 8),
+        ("US SA/2D", 16),
+        ("DS SA/2D", 16),
+        ("Mode", 24),
+    ];
+    const SAME_MESH: [&str; 6] = ["Connection", "2D", "2D", "Area", "Area", ""];
+    const TWO_AREAS: [&str; 6] = ["Connection", "2D", "2D", "Area", "Other", ""];
+    const BRIDGE: [&str; 6] = ["Connection", "2D", "2D", "Area", "Area", "Bridge Opening"];
+    const INLINE: [&str; 6] = ["Inline", "XS", "XS", "", "", ""];
+    const LATERAL: [&str; 6] = ["Lateral", "XS", "2D", "", "Area", ""];
+
+    /// The refusal for a plan with `rows` as its structures and one outlet in `group` on each
+    /// structure of `owners`.
+    fn refusal(name: &str, rows: &[[&str; 6]], group: &str, owners: &[i32]) -> Option<String> {
+        let mut file = File::default();
+        let table = format!("Geometry/Structures/{group}");
+        for path in ["Geometry", "Geometry/Structures", &table] {
+            file.group_attrs.push((path.into(), Vec::new()));
+        }
+        let rows: Vec<Vec<String>> = rows.iter().map(|r| r.map(str::to_owned).into()).collect();
+        file.datasets.push(compound_strings_dataset(
+            "Geometry/Structures/Attributes",
+            &FIELDS,
+            &rows,
+        ));
+        file.datasets.push(contiguous(
+            &format!("{table}/Attributes"),
+            compound_type(&[("Structure ID", I32)]),
+            &[owners.len() as u64],
+            owners.iter().flat_map(|id| id.to_le_bytes()).collect(),
+        ));
+        let path =
+            std::env::temp_dir().join(format!("fu-outlet-{}-{name}.hdf", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        write_new(&file, &path).expect("write scratch HDF");
+        let found = structure_outlet_refusal(&H5::open(&path).expect("open scratch HDF"));
+        let _ = std::fs::remove_file(&path);
+        found.unwrap().map(|feature| {
+            assert_eq!(feature.key, STRUCTURE_OUTLETS_KEY);
+            feature.detail
+        })
+    }
+
+    #[test]
+    fn an_outlet_no_route_applies_is_refused_with_its_structure() {
+        const CURVES: &str = "Outlet Rating Curves";
+        const SERIES: &str = "Outlet Time Series";
+        let applied = [SAME_MESH, LATERAL];
+        assert_eq!(refusal("applied", &applied, CURVES, &[0, 1]), None);
+        assert_eq!(refusal("none", &[TWO_AREAS], CURVES, &[]), None);
+        for (name, row) in [("areas", TWO_AREAS), ("bridge", BRIDGE), ("inline", INLINE)] {
+            let detail = refusal(name, &[SAME_MESH, row], CURVES, &[0, 1]).expect(name);
+            assert_eq!(
+                detail,
+                "rating curve outlet of structure 1: not implemented"
+            );
+        }
+        let detail = refusal("series", &[SAME_MESH], SERIES, &[0]).expect("time series");
+        assert_eq!(detail, "time series outlet of structure 0: not implemented");
     }
 }
 
@@ -1389,6 +1511,7 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
         ));
     }
 
+    f.extend(structure_outlet_refusal(h)?);
     f.extend(routing_reach_refusal(&b.summary.execution_sidecar.sections));
 
     match crate::lateral_inflow::read(&b.summary.boundary_sidecar.path) {
@@ -3273,55 +3396,78 @@ Extra Commands
     }
 
     #[test]
-    fn a_hecras66_infiltration_override_table_is_already_compiled() {
+    fn an_infiltration_override_table_alone_is_already_compiled() {
         let admit = |ruleset, groups: &[&str], sets: &[&str]| {
             compiled_infiltration_overrides(ruleset, (&names(groups), &names(sets)), (&[], &[]))
         };
         let table = ["Base Overrides"];
-        assert!(admit(Some(RuleSet::Hecras66), &[], &table));
-        // HEC-RAS 7.0 plans keep their refusal of the table alone, and so does every other member.
-        assert!(!admit(Some(RuleSet::Hecras70), &[], &table));
         assert!(!admit(None, &[], &table));
-        assert!(!admit(Some(RuleSet::Hecras66), &["Regions"], &table));
-        assert!(!admit(Some(RuleSet::Hecras66), &[], &[]));
-        assert!(!admit(
-            Some(RuleSet::Hecras66),
-            &[],
-            &["Base Overrides", "Region Overrides"]
-        ));
+        for ruleset in [Some(RuleSet::Hecras66), Some(RuleSet::Hecras70)] {
+            assert!(admit(ruleset, &[], &table));
+            // Every other member refuses, and so does an empty group.
+            assert!(!admit(ruleset, &["Regions"], &table));
+            assert!(!admit(ruleset, &["Variables"], &table));
+            assert!(!admit(ruleset, &[], &[]));
+            assert!(!admit(ruleset, &[], &["Region Overrides"]));
+            assert!(!admit(
+                ruleset,
+                &[],
+                &["Base Overrides", "Region Overrides"]
+            ));
+            assert!(!admit(ruleset, &[], &["Base Overrides", "Attributes"]));
+        }
     }
+
+    const OVERRIDE_LAYER: &str = "Geometry/Infiltration";
+    const OVERRIDE_CELLS: &str = "Geometry/2D Flow Areas/Area/Infiltration";
 
     /// A geometry with the 7.0 override-region layer. `skip` leaves one dataset out and `extra`
     /// adds datasets; both are full paths.
     fn override_region_hdf(tag: &str, skip: &str, extra: &[&str]) -> Scratch {
-        const LAYER: &str = "Geometry/Infiltration";
-        const CELLS: &str = "Geometry/2D Flow Areas/Area/Infiltration";
-        let path =
-            std::env::temp_dir().join(format!("fu-overrides-{}-{tag}.hdf", std::process::id()));
-        let _ = std::fs::remove_file(&path);
         let mut paths: Vec<String> = OVERRIDE_REGION_DATASETS
             .iter()
-            .map(|set| format!("{LAYER}/{set}"))
-            .chain(
-                CURVE_NUMBER_VARIABLES
-                    .iter()
-                    .flat_map(|v| [format!("{LAYER}/Variables/{v}"), format!("{CELLS}/{v}")]),
-            )
+            .map(|set| format!("{OVERRIDE_LAYER}/{set}"))
+            .chain(CURVE_NUMBER_VARIABLES.iter().flat_map(|v| {
+                [
+                    format!("{OVERRIDE_LAYER}/Variables/{v}"),
+                    format!("{OVERRIDE_CELLS}/{v}"),
+                ]
+            }))
             .filter(|p| p != skip)
             .collect();
         paths.extend(names(extra));
+        overrides_hdf(tag, &paths)
+    }
+
+    /// A geometry with `Base Overrides` alone and one 2D area holding the per-cell `variables`.
+    /// `extra` adds datasets by full path.
+    fn base_overrides_hdf(tag: &str, variables: &[&str], extra: &[&str]) -> Scratch {
+        let mut paths = vec![
+            format!("{OVERRIDE_LAYER}/Base Overrides"),
+            "Geometry/2D Flow Areas/Area/Cells Center Coordinate".to_owned(),
+        ];
+        paths.extend(variables.iter().map(|v| format!("{OVERRIDE_CELLS}/{v}")));
+        paths.extend(names(extra));
+        overrides_hdf(tag, &paths)
+    }
+
+    /// A scratch HDF with one dataset at each of `paths`.
+    fn overrides_hdf(tag: &str, paths: &[String]) -> Scratch {
+        let path =
+            std::env::temp_dir().join(format!("fu-overrides-{}-{tag}.hdf", std::process::id()));
+        let _ = std::fs::remove_file(&path);
         let mut file = File {
             attrs: vec![attr_str("File Type", "HEC-RAS Results")],
             ..Default::default()
         };
         let mut groups = std::collections::BTreeSet::new();
-        for p in &paths {
+        for p in paths {
             groups.extend(p.match_indices('/').map(|(end, _)| p[..end].to_owned()));
         }
         for group in groups {
             file.group_attrs.push((group, Vec::new()));
         }
-        for p in &paths {
+        for p in paths {
             file.datasets.push(f32_dataset(p, &[1], &[1.0], Vec::new()));
         }
         write_new(&file, &path).expect("write scratch HDF");
@@ -3341,6 +3487,41 @@ Extra Commands
         for ruleset in [Some(RuleSet::Hecras66), None] {
             assert!(infiltration_overrides(&h, ruleset).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn a_hecras70_base_override_table_needs_curve_numbers_in_every_area() {
+        let admitted = |tag: &str, ruleset, variables: &[&str], extra: &[&str]| {
+            infiltration_overrides(&base_overrides_hdf(tag, variables, extra), Some(ruleset))
+                .unwrap()
+        };
+        let all = &CURVE_NUMBER_VARIABLES;
+        let feature = admitted("base", RuleSet::Hecras70, all, &[]).expect("admitted");
+        assert_eq!(feature.key, "geometry.infiltration_base_overrides");
+        assert_eq!(feature.support, Support::Supported);
+        // One per-cell dataset short, or another loss method's cells.
+        assert!(admitted("base-short", RuleSet::Hecras70, &all[..2], &[]).is_none());
+        assert!(admitted("base-loss", RuleSet::Hecras70, &["Maximum Deficit"], &[]).is_none());
+        // A second 2D area without per-cell parameters.
+        let other = ["Geometry/2D Flow Areas/Other/Cells Center Coordinate"];
+        assert!(admitted("base-area", RuleSet::Hecras70, all, &other).is_none());
+        // Part of the override-region layer is neither form.
+        for (i, extra) in [
+            "Geometry/Infiltration/Attributes",
+            "Geometry/Infiltration/Region Overrides",
+            "Geometry/Infiltration/Variables/Curve Number",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = format!("base-extra{i}");
+            assert!(
+                admitted(&tag, RuleSet::Hecras70, all, &[extra]).is_none(),
+                "{extra}"
+            );
+        }
+        // The 6.6 rule is unchanged: the table alone is enough.
+        assert!(admitted("base-66", RuleSet::Hecras66, &all[..2], &[]).is_some());
     }
 
     #[test]

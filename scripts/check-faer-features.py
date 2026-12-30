@@ -3,11 +3,11 @@
 
 Usage: python -I scripts/check-faer-features.py [--allow-rayon]
 
-`nightly` enables faer's AVX-512 kernels, which break bit equality across hosts and must stay
-off. The `release` feature set includes `faer-parallel`, so faer's `rayon` feature is part of the
-shipped build and must be present: with one thread `Par::Seq` remains the default and is bitwise
-identical to building without `rayon`. `--allow-rayon` is kept for older callers and checks the
-same configuration.
+`nightly`, `std`, and `rayon` must stay off on `faer-fast` (and `private-gemm-x86` must stay
+absent from `Cargo.lock`) so neither `pulp`, `gemm`, `nano-gemm`, nor `private-gemm-x86` emits
+FMA instructions into the shipped `release` binary. Multi-threaded supernodal factorization runs
+through `rayon` + `spindle` directly with our pure-Rust 0-FMA SSE2/AVX2/AVX-512F kernels in
+`crates/fast-unsteady-linalg/src/faer_0fma.rs`. `--allow-rayon` is kept for older callers.
 """
 import argparse
 import re
@@ -28,10 +28,10 @@ def tree(target: str, features: str) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--allow-rayon", action="store_true",
-                    help="accepted for older callers; `release` already includes `faer-parallel`")
+                    help="accepted for older callers; `faer-fast` stays 0-FMA without `std`/`rayon`")
     ap.parse_args()
     features = "release"
-    forbidden = ("nightly",)
+    forbidden = ("nightly", "std", "rayon")
     bad = []
     for target in TARGETS:
         out = tree(target, features)
@@ -41,17 +41,16 @@ def main() -> None:
         if not enabled:
             bad.append(f"{target}: no faer-fast features found in `cargo tree` output")
         bad += [f"{target}: {f}" for f in enabled if f in forbidden]
-        # `release` ships `faer-parallel`: a build without faer's `rayon` is not the shipped one.
-        if "rayon" not in enabled:
-            bad.append(f"{target}: `rayon` is not enabled by {features}")
+        if "sparse-linalg" not in enabled:
+            bad.append(f"{target}: `sparse-linalg` is not enabled by {features}")
     lock = open("Cargo.lock", encoding="utf-8").read()
     gemm = re.search(r'name = "private-gemm-x86"\nversion = "([^"]+)"', lock)
     print(f"private-gemm-x86 {gemm.group(1) if gemm else 'absent'}")
-    if gemm and gemm.group(1) != "0.1.22":
-        bad.append(f"private-gemm-x86 is {gemm.group(1)}, expected 0.1.22")
+    if gemm:
+        bad.append(f"private-gemm-x86 {gemm.group(1)} must be absent (0-FMA release build)")
     if bad:
         raise SystemExit("forbidden faer configuration: " + "; ".join(bad))
-    print(f"faer ({features}): forbidden features {forbidden} are off")
+    print(f"faer ({features}): forbidden features {forbidden} are off and private-gemm-x86 is absent")
 
 
 if __name__ == "__main__":

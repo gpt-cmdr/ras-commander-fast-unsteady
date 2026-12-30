@@ -22,7 +22,7 @@ use fast_unsteady_linalg::settings::{
 };
 
 /// Refusal key for any request for the VRAM-resident path.
-pub const VRAM_RESIDENT_UNAVAILABLE: &str = "solver.vram_resident_unavailable";
+pub const VRAM_RESIDENT_UNAVAILABLE: &str = fast_unsteady_2d::route::VRAM_RESIDENT_UNAVAILABLE;
 /// Refusal key for an environment value that cannot be used.
 pub const SETTING_INVALID: &str = "solver.setting_invalid";
 /// The environment variable the retired VRAM-resident path was switched by.
@@ -286,15 +286,22 @@ mod tests {
     #[test]
     fn a_solver_switch_must_be_a_switch_value() {
         assert!(check_switches(&env(&[])).is_ok());
-        for value in ["1", "0", "FALSE", " off "] {
+        for value in ["1", "0", "FALSE", " off ", "on", "YeS", "No", "true"] {
             let pairs = [
                 ("FAST_UNSTEADY_FAER_DIRECT", value),
                 ("FAST_UNSTEADY_DW_DIAG", value),
+                ("FAST_UNSTEADY_GPU_SWE_FP32_IR", value),
+                ("FAST_UNSTEADY_GPU_AMG_SELECTIVE_REFRESH", value),
             ];
             let set = env(&pairs);
             assert!(check_switches(&set).is_ok(), "{value:?}");
         }
-        for variable in ["FAST_UNSTEADY_SPD_SKIP_EQUAL", "FAST_UNSTEADY_DW_ASPIN"] {
+        for variable in [
+            "FAST_UNSTEADY_SPD_SKIP_EQUAL",
+            "FAST_UNSTEADY_DW_ASPIN",
+            "FAST_UNSTEADY_GPU_SWE_FP32_IR",
+            "FAST_UNSTEADY_GPU_AMG_SELECTIVE_REFRESH",
+        ] {
             let pairs = [(variable, "flase")];
             let set = env(&pairs);
             refused(check_switches(&set), variable);

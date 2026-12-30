@@ -23,7 +23,8 @@ pub struct BreachSpec {
     pub pipe_center: Option<f64>,
     pub final_width: f64,
     pub final_invert: f64,
-    pub side_slope: f64,
+    pub left_slope: f64,
+    pub right_slope: f64,
     pub trigger: f64,
     pub formation_s: f64,
     /// Share of the final width at each share of the formation time.
@@ -106,14 +107,12 @@ pub fn read_records(sidecar: &str) -> Result<Vec<BreachSpec>, String> {
             },
             final_width: number(shape[0])?,
             final_invert: number(shape[1])?,
-            side_slope: number(shape[3])?,
+            left_slope: number(shape[3])?,
+            right_slope: number(shape[4])?,
             trigger: number(time[0])?,
             formation_s: 3600.0 * number(time[2])?,
             table,
         };
-        if number(shape[4])? != spec.side_slope {
-            return Err("Breach Data: the two side slopes differ".into());
-        }
         spec.check()?;
         out.push(spec);
     }
@@ -129,7 +128,8 @@ impl BreachSpec {
             && t.windows(2)
                 .all(|w| w[0][0] < w[1][0] && w[0][1] <= w[1][1])
             && self.final_width > 0.0
-            && self.side_slope >= 0.0
+            && self.left_slope >= 0.0
+            && self.right_slope >= 0.0
             && self.weir_coefficient > 0.0
             && self.formation_s > 0.0
             && self
@@ -152,7 +152,19 @@ impl BreachSpec {
     /// The opening over a step from `from` to `to` seconds with the head water at `head`, and the
     /// state after it. `crest` is the crest level at the breach. `was` is the state the step starts
     /// from and stays as it is, so that a step that is undone has not moved the breach.
-    pub fn step(&self, was: &Growth, crest: f64, from: f64, to: f64, head: f64) -> Growth {
+    ///
+    /// `roof` is the level a pipe cannot grow past: the crest in a connection inside the 2D area,
+    /// infinity in one at a storage area. A pipe falls in when its top reaches the head water, or
+    /// in the step in which its last top and all the growth of the step reach the roof. A top that
+    /// would pass the roof stays there and the bottom takes the rest of the growth.
+    pub fn step(
+        &self,
+        was: &Growth,
+        [crest, roof]: [f64; 2],
+        from: f64,
+        to: f64,
+        head: f64,
+    ) -> Growth {
         let mut s = was.clone();
         if s.started.is_none() && head >= self.trigger {
             s.started = Some(from);
@@ -167,7 +179,8 @@ impl BreachSpec {
                 2.0,
                 self.final_width,
                 self.final_invert,
-                self.side_slope,
+                self.left_slope,
+                self.right_slope,
                 0.0,
             ]);
             return s;
@@ -182,36 +195,66 @@ impl BreachSpec {
         let Some(center) = self.pipe_center else {
             s.lowered += more;
             let bottom = (crest - s.lowered).max(self.final_invert);
-            s.shape = Some([2.0, width, bottom, self.side_slope, 0.0]);
+            s.shape = Some([2.0, width, bottom, self.left_slope, self.right_slope, 0.0]);
             return s;
         };
-        s.shape = Some(if let Some([invert_rate, slope_rate]) = s.opened {
-            s.lowered += invert_rate * eroded;
-            let slope = s.shape.map_or(0.0, |o| o[3]);
-            [
-                2.0,
-                width,
-                (center - s.lowered).max(self.final_invert),
-                (slope + slope_rate * eroded).min(self.side_slope),
-                0.0,
-            ]
-        } else {
-            // A pipe grows about its centre until its bottom is at the final invert, then upward.
-            s.lowered += 0.5 * more;
-            let bottom = center - s.lowered;
-            let (bottom, top) = if bottom < self.final_invert {
-                (self.final_invert, self.final_invert + s.reached)
+        s.shape = Some(
+            if let Some([invert_rate, left_rate, right_rate]) = s.opened {
+                s.lowered += invert_rate * eroded;
+                let [left_slope, right_slope] = s.shape.map_or([0.0; 2], |o| [o[3], o[4]]);
+                [
+                    2.0,
+                    width,
+                    (center - s.lowered).max(self.final_invert),
+                    (left_slope + left_rate * eroded).min(self.left_slope),
+                    (right_slope + right_rate * eroded).min(self.right_slope),
+                    0.0,
+                ]
             } else {
-                (bottom, center + s.lowered)
-            };
-            if top >= head {
-                let left = hours * (1.0 - reached);
-                s.opened = Some([(bottom - self.final_invert) / left, self.side_slope / left]);
-                [2.0, width, bottom, 0.0, 0.0]
-            } else {
-                [1.0, width, bottom, 0.0, top]
-            }
-        });
+                // A pipe grows about its centre until its bottom is at the final invert, then upward.
+                let reach = s.shape.map_or(center, |o| o[5]) + more;
+                s.lowered += 0.5 * more;
+                let bottom = center - s.lowered;
+                let (bottom, top) = if bottom < self.final_invert {
+                    (self.final_invert, self.final_invert + s.reached)
+                } else {
+                    (bottom, center + s.lowered)
+                };
+                let (bottom, top) = if top > roof {
+                    let bottom = (roof - s.reached).max(self.final_invert);
+                    s.lowered = center - bottom;
+                    (bottom, roof)
+                } else {
+                    (bottom, top)
+                };
+                if top >= head || reach >= roof {
+                    let left = hours * (1.0 - reached);
+                    if left > 0.0 {
+                        s.opened = Some([
+                            (bottom - self.final_invert) / left,
+                            self.left_slope / left,
+                            self.right_slope / left,
+                        ]);
+                        [2.0, width, bottom, 0.0, 0.0, 0.0]
+                    } else {
+                        // The table is at its end before the formation time is: nothing is left to
+                        // grow over, so the pipe falls in to the final shape.
+                        s.opened = Some([0.0; 3]);
+                        s.lowered = center - self.final_invert;
+                        [
+                            2.0,
+                            width,
+                            self.final_invert,
+                            self.left_slope,
+                            self.right_slope,
+                            0.0,
+                        ]
+                    }
+                } else {
+                    [1.0, width, bottom, 0.0, 0.0, top]
+                }
+            },
+        );
         s.pipe = s.shape.is_some_and(|o| o[0] < 1.5);
         s
     }
@@ -223,8 +266,8 @@ pub struct Growth {
     pub started: Option<f64>,
     reached: f64,
     lowered: f64,
-    /// Rates of the bottom and of the side slopes once a pipe has fallen in.
-    opened: Option<[f64; 2]>,
+    /// Rates of the bottom and of the left and right side slopes once a pipe has fallen in.
+    opened: Option<[f64; 3]>,
     pub pipe: bool,
     pub shape: Option<Opening>,
 }
@@ -294,7 +337,11 @@ fn section(line: &[[f64; 2]], water: f64) -> (f64, f64) {
 
 /// The table of a face that is the crest line between two stations: HEC-RAS's knots, from the lowest
 /// crest point around the face up by `max(range / 50, 0.5)`, and a row 100 ft above the highest.
-/// `n` is the Manning value of the face's own table.
+/// Above the last knot a stepped face widens only by the parts that are wet at that knot. The last
+/// knot lies above the crest in most tables, and then that is all of the face; where a knot lands
+/// on the top itself, crest at that level carries nothing at any stage, so a cut 1 ft deep into a
+/// level crest conveys through the opening alone and one 0.8 ft deep over the whole face. A flat
+/// face has one knot and keeps its width. `n` is the Manning value of the face's own table.
 pub fn crest_table(line: &[[f32; 2]], from: f32, to: f32, n: f32) -> Result<FaceTable, String> {
     let last = line.len() - 1;
     let first = line.partition_point(|p| p[0] <= from).saturating_sub(1);
@@ -322,13 +369,22 @@ pub fn crest_table(line: &[[f32; 2]], from: f32, to: f32, n: f32) -> Result<Face
             .map(|p| [wide(p[0]), wide(p[1])]),
     );
     part.push([wide(to), wide(crest_at(line, to, false))]);
+    let steps = knots.len();
     let cap = part.iter().map(|p| p[1]).fold(f64::MIN, f64::max) + 100.0;
-    if cap > wide(knots[knots.len() - 1]) {
+    if cap > wide(knots[steps - 1]) {
         knots.push(cap as f32);
     }
     let (mut a, mut r) = (Vec::new(), Vec::new());
     for (k, &z) in knots.iter().enumerate() {
-        let (area, wet) = section(&part, wide(z));
+        let (area, wet) = if k == steps && steps > 1 {
+            let last = wide(knots[steps - 1]);
+            part.windows(2)
+                .filter(|w| w[0][1].min(w[1][1]) < last)
+                .map(|w| section(w, wide(z)))
+                .fold((0.0, 0.0), |s, p| (s.0 + p.0, s.1 + p.1))
+        } else {
+            section(&part, wide(z))
+        };
         let area = if k == 0 { 0.0 } else { area as f32 };
         // A rounding must not make a table fall.
         let area = a.last().map_or(area, |&was: &f32| area.max(was));
@@ -349,13 +405,14 @@ pub fn cut_crest(
     station: f64,
     o: &Opening,
 ) -> Result<(Vec<[f32; 2]>, [f32; 2]), String> {
-    let (width, bottom, slope) = (o[1], o[2], o[3]);
+    let (width, bottom, left_slope, right_slope) = (o[1], o[2], o[3], o[4]);
     let half = 0.5 * width;
     let off = || format!("the breach at {station} does not lie inside the crest");
     // Where the side that leaves the corner `toe` outward meets the crest, and the first crest point
     // beyond it.
     let meet = |up: bool| -> Result<([f64; 2], usize), String> {
         let sign = if up { 1.0 } else { -1.0 };
+        let slope = if up { right_slope } else { left_slope };
         let toe = station + sign * half;
         let side = |x: f64| bottom + sign * (x - toe) / slope;
         let mut next = if up {
@@ -420,7 +477,8 @@ mod tests {
             pipe_center: Some(630.0),
             final_width: 200.0,
             final_invert: 595.0,
-            side_slope: 0.5,
+            left_slope: 0.5,
+            right_slope: 0.5,
             trigger: 676.0,
             formation_s: 3.2 * 3600.0,
             table: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]],
@@ -463,9 +521,9 @@ mod tests {
         for k in 0..1400 {
             let t = f64::from(k) * dt;
             let head = if k < 20 { 675.9 } else { 676.2 };
-            let trial = b.step(&s, 683.0, t, t + dt, head);
+            let trial = b.step(&s, [683.0, f64::INFINITY], t, t + dt, head);
             // an undone step leaves nothing behind
-            assert_eq!(trial, b.step(&s, 683.0, t, t + dt, head));
+            assert_eq!(trial, b.step(&s, [683.0, f64::INFINITY], t, t + dt, head));
             if let (Some(o), Some(was)) = (trial.shape, s.shape) {
                 assert!(o[1] >= was[1] && o[2] <= was[2] && o[0] >= was[0]);
             }
@@ -478,7 +536,7 @@ mod tests {
             }
         }
         assert!(pipes > 100 && open > 100, "{pipes} {open}");
-        assert_eq!(s.shape, Some([2.0, 200.0, 595.0, 0.5, 0.0]));
+        assert_eq!(s.shape, Some([2.0, 200.0, 595.0, 0.5, 0.5, 0.0]));
     }
 
     #[test]
@@ -501,17 +559,112 @@ mod tests {
         assert!((t.a[1] - 0.52 * (1965.452 - 1774.3)).abs() < 0.1);
     }
 
+    /// A level crest with water over it: 1 ft down the knots end on the crest and the face conveys
+    /// through the opening alone, 0.8 ft down they pass it and the whole face conveys.
+    #[test]
+    fn a_crest_level_with_the_last_knot_conveys_nothing_beside_the_opening() {
+        let crest = [[0.0, 674.42f32], [5000.0, 674.42]];
+        let area = |bottom: f64| {
+            let o = [2.0, 100.0, bottom, 0.0, 0.0, 0.0];
+            let (line, _) = cut_crest(&crest, 2600.0, &o).unwrap();
+            let t = crest_table(&line, 2450.0, 2750.0, 0.03).unwrap();
+            assert!(t.a.windows(2).all(|w| w[0] <= w[1]));
+            (t.z.clone(), f64::from(*t.a.last().unwrap()))
+        };
+        let (z, a) = area(673.42);
+        assert_eq!(z, [673.42, 673.92, 674.42, 774.42]);
+        assert!((a - 100.0 * 101.0).abs() < 0.1, "{a}");
+        let (z, a) = area(673.62);
+        assert_eq!(z.len(), 4);
+        assert!((a - (300.0 * 100.0 + 100.0 * 0.8)).abs() < 0.1, "{a}");
+    }
+
+    /// Under a crest that is itself under water a pipe falls in when its last top and the growth of
+    /// the step reach the crest. Its top never passes the crest.
+    #[test]
+    fn a_pipe_opens_under_a_crest_that_is_under_water() {
+        let b = BreachSpec {
+            pipe_center: Some(673.9),
+            final_width: 100.0,
+            final_invert: 673.42,
+            trigger: 678.0,
+            formation_s: 180.0,
+            ..dam()
+        };
+        let crest = 674.42;
+        // The first step, 1.11 ft, passes the crest at once: the bottom ends at the final invert.
+        let s = b.step(&Growth::default(), [crest; 2], 0.0, 2.0, 680.0);
+        assert!(!s.pipe);
+        let o = s.shape.unwrap();
+        assert_eq!([o[0], o[2], o[3], o[4]], [2.0, 673.42, 0.0, 0.0]);
+        // Small steps: a pipe first, open before its top is at the crest.
+        let mut s = Growth::default();
+        let (mut pipes, mut top) = (0, 673.9);
+        for k in 0.. {
+            let t = f64::from(k) * 0.2;
+            s = b.step(&s, [crest; 2], t, t + 0.2, 680.0);
+            let o = s.shape.unwrap();
+            if !s.pipe {
+                assert!(top + 100.0 * 0.2 / 180.0 >= crest && o[2] >= 673.42);
+                break;
+            }
+            pipes += 1;
+            top = o[5];
+            assert!(top < crest);
+        }
+        assert!(pipes >= 2, "{pipes}");
+        // Without the roof it stays a pipe up to the head water.
+        let s = b.step(&Growth::default(), [crest, f64::INFINITY], 0.0, 2.0, 680.0);
+        assert!(s.pipe);
+    }
+
+    /// A table that is at 1 before the formation time ends leaves no growth to share out when the
+    /// pipe falls in after that: no division by zero, the final shape at once.
+    #[test]
+    fn a_pipe_that_opens_after_its_table_ended_takes_the_final_shape() {
+        let b = BreachSpec {
+            pipe_center: Some(630.0),
+            formation_s: 100.0,
+            table: vec![[0.0, 0.0], [0.5, 1.0], [1.0, 1.0]],
+            ..dam()
+        };
+        b.check().unwrap();
+        let roof = [683.0, f64::INFINITY];
+        let mut s = Growth::default();
+        // Deep head water holds the pipe under it until the table is at its end.
+        for k in 0..60 {
+            let t = f64::from(k);
+            s = b.step(&s, roof, t, t + 1.0, 2_000.0);
+            assert!(s.pipe, "at {t}");
+        }
+        // The pool falls below the top of the pipe.
+        let done = Some([2.0, 200.0, 595.0, 0.5, 0.5, 0.0]);
+        for k in 60..120 {
+            let t = f64::from(k);
+            s = b.step(&s, roof, t, t + 1.0, 640.0);
+            assert!(!s.pipe);
+            assert!(s.shape.unwrap().iter().all(|v| v.is_finite()), "{s:?}");
+            assert!(s.opened.unwrap().iter().all(|v| v.is_finite()), "{s:?}");
+            assert_eq!(s.shape, done, "at {t}");
+        }
+    }
+
     #[test]
     fn a_cut_lies_inside_the_crest_and_never_above_it() {
         let crest = [[0.0, 674.42f32], [5000.0, 674.42]];
-        let o = [2.0, 100.0, 673.42, 0.5, 0.0];
+        let o = [2.0, 100.0, 673.42, 0.5, 0.5, 0.0];
         let (line, ends) = cut_crest(&crest, 2600.0, &o).unwrap();
         assert_eq!(ends, [2549.5, 2650.5]);
         assert_eq!(line[2], [2550.0, 673.42]);
         assert!(cut_crest(&crest, 30.0, &o).is_err());
+        // Unequal slopes: left 0.25, right 0.75 over 1 ft depth -> wings 0.25 and 0.75.
+        let asym = [2.0, 100.0, 673.42, 0.25, 0.75, 0.0];
+        let (_, asym_ends) = cut_crest(&crest, 2600.0, &asym).unwrap();
+        assert!((asym_ends[0] - 2549.75).abs() < 1e-4);
+        assert!((asym_ends[1] - 2650.75).abs() < 1e-4);
         // Uneven crest: the sides stop where they meet it.
         let crest = [[0.0, 10.0f32], [40.0, 12.0], [60.0, 9.0], [100.0, 11.0]];
-        let (line, _) = cut_crest(&crest, 50.0, &[2.0, 10.0, 5.0, 2.0, 0.0]).unwrap();
+        let (line, _) = cut_crest(&crest, 50.0, &[2.0, 10.0, 5.0, 2.0, 2.0, 0.0]).unwrap();
         for p in &line {
             assert!(p[1] <= crest_at(&crest, p[0], true) + 1.0e-4, "{p:?}");
         }

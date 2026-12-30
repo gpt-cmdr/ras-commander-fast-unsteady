@@ -107,6 +107,18 @@ pub struct CacheStats {
     pub peak_bytes: u64,
 }
 
+/// The linear-solver work of one solve, sub-solvers included: a factorization of a mesh split into
+/// blocks counts each block that is factored on its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkStats {
+    /// Orderings and symbolic factorizations.
+    pub analyses: u64,
+    /// Numeric factorizations; those that reuse left out are not counted.
+    pub factorizations: u64,
+    /// Solves with a right-hand side.
+    pub solves: u64,
+}
+
 /// The reuse counters of one solve (always compiled; relaxed atomics).
 ///
 /// There is no process-wide total: solves that run at once in one process each count into their
@@ -121,6 +133,9 @@ pub struct Counters {
     oversize: AtomicU64,
     skipped: AtomicU64,
     peak: AtomicU64,
+    analyses: AtomicU64,
+    factorizations: AtomicU64,
+    solves: AtomicU64,
 }
 
 thread_local! {
@@ -149,6 +164,27 @@ impl Counters {
             oversize: self.oversize.load(Ordering::Relaxed),
             skipped_factorizations: self.skipped.load(Ordering::Relaxed),
             peak_bytes: self.peak.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn work(&self) -> WorkStats {
+        WorkStats {
+            analyses: self.analyses.load(Ordering::Relaxed),
+            factorizations: self.factorizations.load(Ordering::Relaxed),
+            solves: self.solves.load(Ordering::Relaxed),
+        }
+    }
+
+    #[allow(dead_code)] // Used by the faer and MKL backends.
+    pub(crate) fn note_work(&self, analyses: u64, factorizations: u64, solves: u64) {
+        for (counter, amount) in [
+            (&self.analyses, analyses),
+            (&self.factorizations, factorizations),
+            (&self.solves, solves),
+        ] {
+            if amount > 0 {
+                counter.fetch_add(amount, Ordering::Relaxed);
+            }
         }
     }
 

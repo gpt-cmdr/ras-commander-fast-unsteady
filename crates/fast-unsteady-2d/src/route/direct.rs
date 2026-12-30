@@ -29,6 +29,13 @@ pub(super) fn refusal(bundle: &Bundle) -> Result<Option<Refusal>, String> {
     }))
 }
 
+/// Whether the plan is one reach whose downstream end drains into a 2D flow area, and nothing else
+/// is attached to an area.
+pub fn drains_into_area(bundle: &Bundle) -> Result<bool, String> {
+    Ok(crate::model::direct::refusal(&bundle.h5)?.is_some()
+        && crate::model::direct::attached_end(&bundle.h5) == Ok("downstream"))
+}
+
 /// What the route's model accounts for, from the 1D shape the reader accepted and the rows of
 /// the bundle's structure and storage-area tables.
 #[derive(Debug, PartialEq, Eq)]

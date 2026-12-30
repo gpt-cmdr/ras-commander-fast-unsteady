@@ -857,7 +857,8 @@ impl LateralWeir {
         let last = Opening {
             width: record.final_width,
             bottom: record.final_invert,
-            side_slope: record.side_slope,
+            left_slope: record.left_slope,
+            right_slope: record.right_slope,
             top: None,
         };
         if self.opened(&breach, last).is_none() {
@@ -1252,8 +1253,8 @@ impl LateralWeir {
                 row[2..].copy_from_slice(&[
                     opening.width,
                     opening.bottom,
-                    opening.side_slope,
-                    opening.side_slope,
+                    opening.left_slope,
+                    opening.right_slope,
                     breach_flow,
                     velocity,
                     breach_area,

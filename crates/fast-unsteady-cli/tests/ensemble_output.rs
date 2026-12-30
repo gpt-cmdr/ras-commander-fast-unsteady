@@ -5,8 +5,10 @@
 mod channel;
 mod common;
 
-use channel::{Scratch, plan, text, wave, write_plan};
+use channel::{Scratch, courant, plan, text, wave, write_plan};
 use fast_unsteady_bundle::hdf::H5;
+use fast_unsteady_h5::build::{attr_i32, compound_strings_dataset};
+use fast_unsteady_h5::campaign::read_storm_marks;
 use serde_json::{Value, json};
 
 fn run(args: &[&str], expected: i32) -> Vec<Value> {
@@ -162,5 +164,113 @@ fn packs_use_identical_peak_rows_across_profiles_and_keep_successes() {
                 .unwrap()
         });
         assert_eq!(baseline.get_or_insert_with(|| values.clone()), &values);
+    }
+}
+
+/// A pack is told from a default one by its own contents: each row has the marks of the storm's
+/// result file, and a default run says that it has no correction.
+#[test]
+fn a_pack_names_the_corrections_and_unqualified_features_of_its_storms() {
+    let scratch = Scratch::new("pack-marks");
+    let mut file = plan(&wave(500.0));
+    courant(&mut file);
+    let a = write_plan(&scratch.path("a"), &file);
+    let bundles = format!("{0},{0}", text(&a));
+    let flag = "--correct-face-courant-record";
+    let nd1 = "ND-1 face Courant record keeps the maximum";
+    for (name, profile, flags, expected) in [
+        ("default", "envelope-only", &[][..], vec![]),
+        ("corrected", "envelope-only", &[flag][..], vec![nd1]),
+        ("corrected-files", "full", &[flag][..], vec![nd1]),
+    ] {
+        let dir = scratch.path(name);
+        let pack = dir.join("campaign.h5");
+        let common = [
+            "--bundles",
+            &bundles,
+            "--out-dir",
+            text(&dir),
+            "--output-profile",
+            profile,
+            "--campaign-pack",
+            text(&pack),
+        ];
+        let docs = run(&[&common[..], flags].concat(), 0);
+        let summary = &docs.last().unwrap()["solve_ensemble"];
+        let marks = read_storm_marks(&pack).unwrap();
+        assert_eq!(marks.len(), 2, "{name}");
+        for (k, storm) in marks.iter().enumerate() {
+            assert_eq!(storm.storm_index, k as i32);
+            let corrections = storm.corrections.as_ref().unwrap();
+            assert_eq!(corrections, &expected, "{name}");
+            let features = storm.unqualified_features.as_ref().unwrap();
+            let reported = &summary["per_storm"][k]["unqualified_features_used"];
+            assert_eq!(&json!(features), reported, "{name}");
+            if profile == "full" {
+                let result = H5::open(&dir.join(format!("storm-{k}.hdf"))).unwrap();
+                let mark = &result.attrs("Results/Unsteady").unwrap()["Fast Unsteady Corrections"];
+                assert_eq!(mark.as_text(), Some(corrections.join("; ").as_str()));
+            }
+        }
+    }
+}
+
+/// ND-5 (`--correct-bc-node-index`) is added after the 2D solve and must be captured in the
+/// campaign pack's `Corrections` dataset alongside `per_storm` provenance and result attributes.
+#[test]
+fn a_pack_captures_nd5_correction_after_solve() {
+    let scratch = Scratch::new("pack-marks-nd5");
+    let mut file = plan(&wave(500.0));
+    file.datasets.push(compound_strings_dataset(
+        "Geometry/GeomPreprocess/Node Info/Node Attributes",
+        &[("Type", 16), ("Name", 16)],
+        &[vec!["2D Area".to_owned(), "Mesh".to_owned()]],
+    ));
+    for (line, number) in [("In", 1), ("Out", 7)] {
+        let path = format!("BCLine: {line}");
+        let found = file.datasets.iter_mut().find(|d| d.name.ends_with(&path));
+        found.unwrap().attrs.push(attr_i32("Node Index", number));
+    }
+    let a = write_plan(&scratch.path("misnumbered-a"), &file);
+    let b = write_plan(&scratch.path("misnumbered-b"), &file);
+    let bundles = format!("{},{}", text(&a), text(&b));
+    let flag = "--correct-bc-node-index";
+    let nd5 = "ND-5 boundary-condition lines applied whatever their Node Index";
+    for (name, profile, flags, expected) in [
+        ("default", "envelope-only", &[][..], vec![]),
+        ("nd5-pack-only", "envelope-only", &[flag][..], vec![nd5]),
+        ("nd5-full", "full", &[flag][..], vec![nd5]),
+    ] {
+        let dir = scratch.path(name);
+        let pack = dir.join("campaign.h5");
+        let common = [
+            "--bundles",
+            &bundles,
+            "--out-dir",
+            text(&dir),
+            "--output-profile",
+            profile,
+            "--campaign-pack",
+            text(&pack),
+        ];
+        let docs = run(&[&common[..], flags].concat(), 0);
+        let summary = &docs.last().unwrap()["solve_ensemble"];
+        let marks = read_storm_marks(&pack).unwrap();
+        assert_eq!(marks.len(), 2, "{name}");
+        for (k, storm) in marks.iter().enumerate() {
+            assert_eq!(storm.storm_index, k as i32);
+            let corrections = storm.corrections.as_ref().unwrap();
+            assert_eq!(corrections, &expected, "{name}");
+            let reported_corrections = &summary["per_storm"][k]["corrections"];
+            assert_eq!(&json!(corrections), reported_corrections, "{name}");
+            let features = storm.unqualified_features.as_ref().unwrap();
+            let reported_features = &summary["per_storm"][k]["unqualified_features_used"];
+            assert_eq!(&json!(features), reported_features, "{name}");
+            if profile == "full" {
+                let result = H5::open(&dir.join(format!("storm-{k}.hdf"))).unwrap();
+                let mark = &result.attrs("Results/Unsteady").unwrap()["Fast Unsteady Corrections"];
+                assert_eq!(mark.as_text(), Some(corrections.join("; ").as_str()));
+            }
+        }
     }
 }

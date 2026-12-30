@@ -8,8 +8,9 @@
 //!   abstraction is `ratio x S`; the minimum rate is in/hr converted to ft/s;
 //! - `Pcum += P`. Above the initial abstraction, the SCS excess is
 //!   `(Pcum - Ia)^2 / ((S + Pcum) - Ia)` and the infiltration rate is
-//!   `min(max(((excess + P) - scs) x (1 / dt), minimum), P x (1 / dt))` (native multiplies by
-//!   the reciprocal of the step, which rounds differently from a division), where `excess` is
+//!   `min(max(((excess + P) - scs) x (1 / dt), minimum), P x (1 / dt))` (native on Windows
+//!   multiplies by the reciprocal of the step, which rounds differently from a division; for
+//!   the Linux build see [`CN_LOSS_DIVIDES_ENV`]), where `excess` is
 //!   the stored `Pcum - infiltrated` of the previous step; the step's infiltration is
 //!   `rate x dt` and the stored excess becomes `Pcum - infiltrated`. At or below it, all of `P` infiltrates, the
 //!   rate is `P x (1 / dt)` and the stored excess is zero;
@@ -127,6 +128,79 @@ pub fn cn_rounding_native_from_env() -> Result<bool, String> {
     crate::env_switch(CN_ROUNDING_NATIVE_ENV)
 }
 
+/// `1`: below the initial abstraction the curve-number loss rate is `P / dt`, as the Linux build of
+/// HEC-RAS 7.0.2 rounds it. Unset, empty or `0`: `P x (1 / dt)`, as the Windows build does. The two
+/// builds differ in the last bit on the same input, and so do the dry cells left with a rounding of
+/// the rain rate as excess (docs/2d-infiltration.md).
+///
+/// The CLI exposes this setting directly via `--cn-loss-mode windows|linux` (default `windows`),
+/// falling back to this environment variable when the flag is omitted.
+pub const CN_LOSS_DIVIDES_ENV: &str = "FAST_UNSTEADY_CN_LOSS_DIVIDES";
+
+/// Curve-number loss-rate rounding mode below initial abstraction (`docs/2d-infiltration.md`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CnLossMode {
+    /// Windows HEC-RAS 7.0.2 (`P * (1 / dt)`). Default.
+    #[default]
+    Windows,
+    /// Linux HEC-RAS 7.0.2 (`P / dt`).
+    Linux,
+}
+
+impl CnLossMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::Linux => "linux",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "windows" => Some(Self::Windows),
+            "linux" => Some(Self::Linux),
+            _ => None,
+        }
+    }
+
+    pub fn divides(self) -> bool {
+        matches!(self, Self::Linux)
+    }
+}
+
+/// Process-wide override installed by the CLI (`--cn-loss-mode`).
+/// `0` = unset (fall back to [`CN_LOSS_DIVIDES_ENV`]), `1` = Windows, `2` = Linux.
+static CN_LOSS_MODE_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Set or clear the process-wide curve-number loss mode (`None` restores env fallback).
+pub fn set_cn_loss_mode(mode: Option<CnLossMode>) {
+    let encoded = match mode {
+        None => 0,
+        Some(CnLossMode::Windows) => 1,
+        Some(CnLossMode::Linux) => 2,
+    };
+    CN_LOSS_MODE_OVERRIDE.store(encoded, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Effective curve-number loss mode: explicit CLI override if set, otherwise
+/// [`CN_LOSS_DIVIDES_ENV`] (`1` -> [`CnLossMode::Linux`], unset/empty/`0` -> [`CnLossMode::Windows`]).
+pub fn cn_loss_mode() -> Result<CnLossMode, String> {
+    match CN_LOSS_MODE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Ok(CnLossMode::Windows),
+        2 => Ok(CnLossMode::Linux),
+        _ => Ok(if cn_loss_divides_from_env()? {
+            CnLossMode::Linux
+        } else {
+            CnLossMode::Windows
+        }),
+    }
+}
+
+/// Whether [`CN_LOSS_DIVIDES_ENV`] is on; a value other than `0`, `1` or empty is an error.
+pub fn cn_loss_divides_from_env() -> Result<bool, String> {
+    crate::env_switch(CN_LOSS_DIVIDES_ENV)
+}
+
 /// The 2D infiltration loss of one area: SCS curve number, deficit and constant, or Green-Ampt.
 #[derive(Debug)]
 pub struct InfiltrationLoss {
@@ -194,6 +268,8 @@ struct Parameters {
     minimum_rate: f64,
     /// Whether the step takes the SCS denominator of [`CN_ROUNDING_NATIVE_ENV`].
     native_rounding: bool,
+    /// Whether the rate below the initial abstraction is the division of [`CN_LOSS_DIVIDES_ENV`].
+    divides: bool,
 }
 
 /// Deficit-and-constant parameters of one cell, in feet and ft/s.
@@ -362,6 +438,7 @@ impl Parameters {
             abstraction: f64::from(ratio) * retention,
             minimum_rate: f64::from(minimum_in_per_hour) / 12.0 / 3600.0,
             native_rounding: false,
+            divides: false,
         }
     }
 
@@ -374,6 +451,7 @@ impl Parameters {
             abstraction: f64::from(ratio) * retention,
             minimum_rate: f64::from(minimum_in_per_hour) * INCHES_PER_HOUR_TO_FEET_PER_SECOND,
             native_rounding: true,
+            divides: false,
         }
     }
 }
@@ -651,6 +729,10 @@ impl InfiltrationLoss {
         else {
             return None;
         };
+        // The device step has only the default form.
+        if cells.iter().any(|p| p.divides) {
+            return None;
+        }
         Some(CurveNumberArrays {
             retention: cells.iter().map(|p| p.retention).collect(),
             abstraction: cells.iter().map(|p| p.abstraction).collect(),
@@ -705,6 +787,7 @@ fn read_curve_number(
     let ratios = cell_values(h5, path, "Abstraction Ratio", cells)?;
     let rates = cell_values(h5, path, "Minimum Infiltration Rate", cells)?;
     let reset_hours = reset_hours(h5, path)?;
+    let divides = cn_loss_mode()?.divides();
     let mut params = Vec::with_capacity(cells);
     for (index, ((cn, ratio), rate)) in numbers.into_iter().zip(ratios).zip(rates).enumerate() {
         let rate = minimum_rate_in_per_hour(rate, ruleset, native_rounding);
@@ -714,11 +797,12 @@ fn read_curve_number(
                  abstraction ratio {ratio}, minimum infiltration rate {rate})"
             ));
         }
-        params.push(if native_rounding {
+        let cell = if native_rounding {
             Parameters::native(cn, ratio, rate)
         } else {
             Parameters::new(cn, ratio, rate)
-        });
+        };
+        params.push(Parameters { divides, ..cell });
     }
     Ok(Method::CurveNumber {
         cells: params,
@@ -876,7 +960,7 @@ impl CellState {
         dt: f64,
     ) -> f64 {
         let rain = rain_rate * dt;
-        // Native multiplies by the reciprocal of the step rather than dividing.
+        // Native on Windows multiplies by the reciprocal of the step rather than dividing.
         let per_second = 1.0 / dt;
         let rainfall = self.rainfall + rain;
         let infiltration = if rainfall > p.abstraction {
@@ -894,10 +978,14 @@ impl CellState {
             rate
         } else {
             // All of the depth infiltrates; native adds the depth itself to the total and
-            // stores the rate `P x (1 / dt)`.
+            // stores the rate `P x (1 / dt)`, or `P / dt` in its Linux build.
             self.infiltrated += rain;
             self.excess = 0.0;
-            rain * per_second
+            if p.divides {
+                rain / dt
+            } else {
+                rain * per_second
+            }
         };
         self.rainfall = rainfall;
         self.excess_total += excess_rate(rain_rate, pervious, infiltration) * dt;
@@ -2325,6 +2413,42 @@ mod rounding_form_tests {
                 assert_eq!(rate.to_bits(), expected.to_bits(), "{depth} in");
             }
         }
+    }
+
+    /// Below the initial abstraction the Linux form divides by the step. The surface excess it
+    /// leaves differs from the default's; above the abstraction the two forms are one.
+    #[test]
+    fn the_linux_loss_rate_divides_by_the_step_below_the_abstraction() {
+        const DT: f64 = 60.0;
+        let product = Parameters::new(75.0, 0.2, 0.0);
+        let quotient = Parameters {
+            divides: true,
+            ..product
+        };
+        let (mut left, mut differ) = ([0; 2], 0);
+        for k in 0..1000 {
+            let rain_rate = 1e-6 * (1.0 + f64::from(k) / 777.0);
+            let rates = [product, quotient].map(|p| {
+                let mut state = CellState::default();
+                let rate = state.step(&p, 86400.0, 1.0, rain_rate, DT);
+                assert_eq!(state.infiltrated, rain_rate * DT);
+                (rate, state.excess_total)
+            });
+            assert_eq!(rates[0].0, (rain_rate * DT) * (1.0 / DT));
+            assert_eq!(rates[1].0, (rain_rate * DT) / DT);
+            differ += usize::from(rates[0].0 != rates[1].0);
+            for (left, (_, excess)) in left.iter_mut().zip(rates) {
+                assert!(excess < 1e-19);
+                *left += usize::from(excess > 0.0);
+            }
+        }
+        assert!(differ > 0 && left[0] != left[1], "{differ} {left:?}");
+        let wet = [product, quotient].map(|p| {
+            CellState::default()
+                .step(&p, 86400.0, 1.0, 3.0 / 12.0 / DT, DT)
+                .to_bits()
+        });
+        assert_eq!(wet[0], wet[1]);
     }
 
     /// `f = PI x (-0.01) + 1`; a fully impervious cell has `f = 0` and a fully pervious one 1.

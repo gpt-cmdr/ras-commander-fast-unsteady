@@ -5,8 +5,10 @@
 //! and monolithic symbolic analysis on every local grid wastes ordering time and fills the pattern
 //! cache with one-off entries. Instead, this solver splits the nonzero off-diagonal graph into
 //! connected components, handles 1x1 and 2x2 components directly, and factors larger components
-//! with AMD-ordered `FaerSpdSolver::with_options` (bypassing the global LRU cache) in parallel
-//! across components when `faer-parallel` is enabled.
+//! with AMD-ordered solvers of their own (`FaerSpdSolver::for_block`, which bypasses the pattern
+//! cache of the meshes) in parallel across components when `faer-parallel` is enabled. The analyses
+//! of those components are parked by pattern on the calling thread: a wet front that stands still
+//! gives the same few components step after step.
 
 use super::{FaerOptions, FaerSpdSolver, Ordering, options};
 use crate::spd_reuse;
@@ -269,7 +271,10 @@ impl FaerOneShotSolver {
 
         // Extract compact upper-CSR submatrices containing only nonzero off-diagonals.
         let mut local_pos = vec![usize::MAX; n];
-        let mut jobs: Vec<(Vec<usize>, CsrMatrix, Vec<f64>)> = Vec::with_capacity(raw_blocks.len());
+        type Job = (Vec<usize>, CsrMatrix, Vec<f64>, FaerSpdSolver);
+        let mut jobs: Vec<Job> = Vec::with_capacity(raw_blocks.len());
+        // Taken here, on the caller's thread: the blocks may run on pool threads.
+        let counters = spd_reuse::HandleCounters::default();
         for nodes in raw_blocks {
             let bn = nodes.len();
             for (pos, &node) in nodes.iter().enumerate() {
@@ -307,12 +312,6 @@ impl FaerOneShotSolver {
                 },
                 values: b_values,
             };
-            jobs.push((nodes, sub, b_rhs));
-        }
-
-        let solve_block =
-            |(nodes, sub, b_rhs): (Vec<usize>, CsrMatrix, Vec<f64>)| -> Result<SparseBlock, SolverError> {
-            let bn = nodes.len();
             let block_threads = if !par_blocks && threads > 1 && bn >= base_opts.par_min_rows {
                 threads
             } else {
@@ -335,24 +334,30 @@ impl FaerOneShotSolver {
                 flush_subnormals: base_opts.flush_subnormals,
                 ..FaerOptions::default()
             };
-            let mut solver = FaerSpdSolver::with_options(opts);
-            solver.analyze(&sub.pattern)?;
-            let mut bx = vec![0.0; bn];
-            solver
-                .factor_solve_analyzed(&sub, &b_rhs, &mut bx)
-                .map_err(|e| match e {
-                    SolverError::ZeroPivot { row } if row < bn => {
-                        SolverError::ZeroPivot { row: nodes[row] }
-                    }
-                    other => other,
-                })?;
-            Ok(SparseBlock {
-                nodes,
-                solver,
-                rhs: b_rhs,
-                x: bx,
-            })
-        };
+            let solver = FaerSpdSolver::for_block(&sub.pattern, opts, &counters);
+            jobs.push((nodes, sub, b_rhs, solver));
+        }
+
+        let solve_block =
+            |(nodes, sub, b_rhs, mut solver): Job| -> Result<SparseBlock, SolverError> {
+                let bn = nodes.len();
+                solver.analyze(&sub.pattern)?;
+                let mut bx = vec![0.0; bn];
+                solver
+                    .factor_solve_analyzed(&sub, &b_rhs, &mut bx)
+                    .map_err(|e| match e {
+                        SolverError::ZeroPivot { row } if row < bn => {
+                            SolverError::ZeroPivot { row: nodes[row] }
+                        }
+                        other => other,
+                    })?;
+                Ok(SparseBlock {
+                    nodes,
+                    solver,
+                    rhs: b_rhs,
+                    x: bx,
+                })
+            };
 
         let blocks: Vec<SparseBlock> = {
             #[cfg(feature = "faer-parallel")]
@@ -458,10 +463,48 @@ impl FaerOneShotSolver {
     }
 }
 
+impl Drop for FaerOneShotSolver {
+    fn drop(&mut self) {
+        for block in &mut self.blocks {
+            block.solver.park_block();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::faer_spd::tests::grid;
+
+    #[test]
+    fn a_repeated_local_grid_keeps_its_analysis_and_its_bits() {
+        let counters = std::sync::Arc::new(spd_reuse::Counters::default());
+        let first = grid(12, 3);
+        let mut second = first.clone();
+        for value in &mut second.values {
+            *value *= 1.25;
+        }
+        let rhs: Vec<f64> = (0..first.pattern.n).map(|i| (i % 5) as f64 - 2.0).collect();
+        let solve = |matrix: &CsrMatrix| {
+            let mut x = vec![0.0; rhs.len()];
+            counters.install(|| {
+                FaerOneShotSolver::factor_solve(matrix, &rhs, &mut x).unwrap();
+            });
+            x
+        };
+        let fresh = std::thread::scope(|s| s.spawn(|| solve(&second)).join().unwrap());
+        assert_eq!(counters.work().analyses, 1);
+        solve(&first);
+        assert_eq!(counters.work().analyses, 2);
+        let reused = solve(&second);
+        assert_eq!(
+            counters.work().analyses,
+            2,
+            "the pattern was analysed again"
+        );
+        assert_eq!(counters.stats().hits, 1);
+        assert!(spd_reuse::bitwise_equal(&fresh, &reused));
+    }
 
     #[test]
     fn oneshot_matches_monolithic_on_disconnected_blocks() {

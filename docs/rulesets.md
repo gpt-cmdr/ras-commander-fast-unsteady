@@ -94,7 +94,6 @@ until HEC-RAS results confirm them. The evidence column names the results that c
 | Area | Difference seen in 6.6 reference results | Rule in this engine (assumption) | Evidence (results) |
 |---|---|---|---|
 | 2D Courant number (Courant stepping) | The 6.6 step clock halves less often: on the Chippewa 75 s first step, 6.6 settles at 37.5 s and 7.0.2 at 18.75 s | `courant_scale` 0.5 under the 6.6 rule set in `model/adaptive_run.rs` (reported and limiting value) | Chippewa 6.6 `adapt_norain` and `adapt_rain`: step clock bitwise (383 rows) |
-| 2D Courant stepping, count to double | A step in which nothing moves (Courant number 0) does not count as a low step in 6.6 | `NativeStepController::restart_count_on_still_steps` under `RuleSet::Hecras66`, diffusion wave (`adaptive.rs`) | eBFE MIDG02, which starts dry: 6.6 doubles its 37.5 s step after 375 s, not after 225 s, and the rule predicts all 984 steps from the native's own Courant numbers. The other rule that fits MIDG02 (a count that completes off the doubled grid starts again) fails on a derived BaldEagle p06 with a count of 3. No 7.0.2 result with still steps was compared, so the 7.0 rule set is unchanged |
 | Step ending beside a gate inside the mesh (diffusion wave) | From the third outer iteration on, when no cell moved more than the stage tolerance, 6.6 accepts the step although the gate flow still moves: status 7, no cell, 0 % active. 7.0.2 goes on over the full mesh until the flow settles | `DiffusionWave::set_empty_grid_ends_step` under `RuleSet::Hecras66` (`dw.rs`, `dw_partial.rs`) | BaldEagle p06: 131 of the 9,995 adaptive output rows of the 6.6 native end so, none of the 7.0.2 native's 7,527. Largest difference 5.14 ft without the rule, 0.00012 ft with it |
 | Empty minimum infiltration rate (input) | 6.6 bundles of regional models hold -9999 in every cell and run without a floor on the loss | A negative rate is 0 under `RuleSet::Hecras66`. Under `RuleSet::Hecras70` only -9999 is 0, and any other negative rate is refused (`infiltration.rs`) | 6.6: eBFE MIDG02 and UPGU3, cumulative infiltration bitwise in every cell and output row. 7.0.2: BaldEagle p06 with -9999 against 0, 246 of 246 datasets bitwise |
 | Infiltration `Base Overrides` table (input) | The geometry holds the edited layer table beside the per-cell datasets compiled from it | `geometry.infiltration_base_overrides`: admitted and not read, when it is the group's only member (`capability.rs`) | eBFE MIDG02: cumulative infiltration bitwise in all 17 rows of 510,312 cells |
@@ -131,7 +130,7 @@ until HEC-RAS results confirm them. The evidence column names the results that c
 | 1D gate start | A prescribed headwater is found by the gate trials that 7.0.2 plans need `structure.inline_ic_native` for | `model.rs` | Overflow p01 |
 | 1D gate start, small openings | When the gates cannot pass the initial flow even with water at the top of the embankment, the headwater search begins at the gate sill and skips the trial at the crest | `sill_start` in `structure_path.rs` | BaldEagleDamBrk p04 and p05: the first inline-structure row is bitwise; it was 1 % off |
 | 1D bridges, reverse flow | A reversed crossing on the free-flow curve gives the stage of the section the flow comes from | `structure_bridge.rs` | Native per-step rows |
-| 1D step without a finite solution | When an iteration of an unstable step has no finite solution, the next one starts halfway back to the state the step began with. The step still ends at the iteration limit and keeps its best iteration. If the first iteration already has no finite solution, the run stops with `engine.nonfinite_solution`. 7.0.2 plans keep the earlier behaviour: the run stops one step later | `overflow_steps_back` in `engine.rs` | Our own rule: no public plan reaches it |
+| 1D step without a finite solution | When an iteration of an unstable step has no finite solution, the next one starts halfway back to the state the step began with. The step still ends at the iteration limit and keeps its best iteration. If the first iteration already has no finite solution, the run stops with `engine.nonfinite_solution`. A 7.0.2 plan stops at any such iteration. Both rule sets check the solution and prospective state before applying it | `overflow_steps_back` in `engine.rs` | Our own rule: no public plan reaches it |
 | 1D dry lateral weir (output) | The depth and coefficient columns of a dry row hold 0; 7.0.2 rows hold NaN | `lateral_weir.rs` | All 116,247 dry rows of the public 6.6 plans |
 | 1D node labels (output) | `Node Info` holds the node's name after its station and fills the label with spaces to 64 characters | `named_nodes` in `fast-unsteady-results` | All public 6.6 1D plans |
 | 1D plan files (input) | 6.6 writes no `Default Weir Connectivity` table and no `Use Momentum` column, 0 as the ordinate total of gate series, and shorter gate records | Connectivity comes from the `.x##` sidecar (`execution_nodes.rs`); `written_by_6_6` in `structure_gate.rs` | All public 6.6 1D plans |
@@ -270,8 +269,9 @@ not run: its maintainers dropped 6.6 support, because 6.6 stores no face profile
 ### What stays open under the 6.6 rule set
 
 - **BaldEagle p03** (gate inside the mesh after a 20 h initial ramp-up): needs
-  `geometry.same_mesh_experimental`. HEC-RAS's ramp-up rule with a gate is not established, for 7.0.2
-  either ([same-mesh-connections.md](same-mesh-connections.md#hec-ras-66)).
+  `geometry.same_mesh_experimental`. The comparisons above predate the gate ramp and the
+  6.6 calibration region fix. The [new grades](same-mesh-connections.md#initial-ramp-results)
+  still depend on the solver.
 - **Regional models A and B** (connections inside the mesh without a gate): need the same opt-in, beside
   `bc.2d_precipitation_hydrograph` and `geometry.same_mesh_crest_above_last_knot`. Model A misses 7.0.2 by
   the same 5.56 ft, so its gap is not a 6.6 one. HEC-RAS 6.6 itself accepts 228 of its 360 steps
@@ -300,9 +300,10 @@ not run: its maintainers dropped 6.6 support, because 6.6 stores no face profile
 - **eBFE EastGalvBay p08** (1,133,288 cells, 48 h) was not graded: the CPU run was stopped after three
   hours, unfinished and on an earlier build, and the GPU solver does not converge on the first step in its
   default 100 iterations.
-- **GPU.** `gpu-amg-vram` gives no result for four plans from the start: BaldEagle p03 (a gate inside
-  the mesh), p06 (a connection inside the mesh with Courant stepping), model B (additional 2D output
-  variables) and EastGalvBay. Model A stops at 45 simulated minutes in the default 100 iterations, and MIDG02 at
+- **GPU.** In this grading `gpu-amg-vram` gave no result for four plans from the start: BaldEagle p03 (a
+  gate inside the mesh), p06 (a connection inside the mesh with Courant stepping), model B (additional
+  2D output variables) and EastGalvBay. It now takes p06, whose 6.6 step ending the device engine
+  carries; no run on a card has been graded. Model A stops at 45 simulated minutes in the default 100 iterations, and MIDG02 at
   1 h 14 min in 1,000 iterations, because the pressure system does not converge.
 
 ## 6.6 1D qualification on 2026-12-27

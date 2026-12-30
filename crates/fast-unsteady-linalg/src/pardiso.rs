@@ -560,8 +560,10 @@ impl PardisoSolver {
         self.last_factored = false;
         if equal && options.skip_equal {
             self.counters.note_skipped_factorization();
+            self.counters.note_work(0, 0, 1);
             self.call(phase::SOLVE, b, xp)?;
         } else if options.split_phases {
+            self.counters.note_work(u64::from(!self.allocated), 1, 1);
             if !self.allocated {
                 self.allocated = cfg!(feature = "mkl-link");
                 self.call(phase::ANALYSIS, null, null)?;
@@ -569,6 +571,7 @@ impl PardisoSolver {
             self.call(phase::FACTOR, null, null)?;
             self.call(phase::SOLVE, b, xp)?;
         } else {
+            self.counters.note_work(u64::from(!self.allocated), 1, 1);
             let phase = if self.allocated {
                 phase::FACTOR_SOLVE
             } else {
@@ -610,6 +613,10 @@ impl PardisoSolver {
                 } => {
                     self.iparm[iparm::ORDERING] = if variable_pattern { 3 } else { 2 };
                     self.iparm[7] = 0;
+                    // iparm(34) = 1 is what HEC-RAS sets and does not keep PARDISO on one thread. On
+                    // Kalamazoo (48,124 cells, 4 threads) 1 and 4 take the same time and give the
+                    // same file as one thread does; 0 takes a third less time and iparm(24) = 1
+                    // 40 % less, but both change the last bits, so neither is used.
                     self.iparm[iparm::CNR] = i32::from(!legacy_cnr);
                 }
                 NativeSpd::Sls => {

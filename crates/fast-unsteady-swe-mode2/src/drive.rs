@@ -23,8 +23,8 @@ use crate::kernels::{cell_inverse, face_area};
 use crate::mesh::{EdgeFace, FaceTable, Mesh, NewCell};
 use crate::quarantine::Mode2Error;
 use crate::structures::{
-    DriveEnds, GATE_VALUES, KIND_FLOW, KIND_LINK, KIND_SLOPE, KIND_STAGE, NO_FACE, Opening,
-    Specials, inner_section,
+    BREACH_VALUES, DriveEnds, GATE_VALUES, KIND_FLOW, KIND_LINK, KIND_SLOPE, KIND_STAGE, NO_FACE,
+    Opening, Specials, inner_section,
 };
 
 fn bad(message: String) -> Mode2Error {
@@ -275,8 +275,9 @@ impl Drive {
             if let Some(b) = &l.breach {
                 b.check().map_err(bad)?;
                 let top = level_at(&l.crest, b.station);
-                let reach = 0.5 * b.final_width + b.side_slope * (top - b.final_invert);
-                let whole = [-reach, reach]
+                let reach_left = 0.5 * b.final_width + b.left_slope * (top - b.final_invert);
+                let reach_right = 0.5 * b.final_width + b.right_slope * (top - b.final_invert);
+                let whole = [-reach_left, reach_right]
                     .iter()
                     .all(|d| level_at(&l.crest, b.station + d) == top);
                 if !(top > b.final_invert) || !whole {
@@ -613,7 +614,7 @@ impl Driven {
                 runs.push(BreachRun {
                     spec: b.clone(),
                     crest: level_at(&l.crest, b.station),
-                    head_cell: self.pool_cell(l.pool) as u32,
+                    head_cells: [self.pool_cell(l.pool) as u32; 2],
                     place: Place::Pool { link: i },
                     now: Growth::default(),
                     next: Growth::default(),
@@ -631,7 +632,12 @@ impl Driven {
                 runs.push(BreachRun {
                     spec: b.clone(),
                     crest: f64::from(crest_at(&l.crest, b.station as f32, true)),
-                    head_cell: l.head_cells[at],
+                    head_cells: {
+                        let f = l.faces[at] as usize;
+                        let (a, b) = (m.ca[f], m.cb[f]);
+                        let head = l.head_cells[at];
+                        [head, if a == head { b } else { a }]
+                    },
                     place: Place::Mesh {
                         crest: l.crest.clone(),
                         stations: l.stations.clone(),
@@ -648,8 +654,13 @@ impl Driven {
                 });
             }
         }
+        // A pool is the head water on both sides, and breaches of one dam share it: every cell once.
+        let mut heads: Vec<u32> = runs.iter().flat_map(|r| r.head_cells).collect();
+        heads.sort_unstable();
+        heads.dedup();
         (!runs.is_empty()).then(|| Control {
             mesh: self.mesh.clone(),
+            heads,
             links: self.drive.links.len(),
             start_s: 0.0,
             step_s,
@@ -676,7 +687,8 @@ enum Place {
 struct BreachRun {
     spec: BreachSpec,
     crest: f64,
-    head_cell: u32,
+    /// The cells whose higher water is the head water: the pool, or the two beside the breach.
+    head_cells: [u32; 2],
     place: Place,
     /// Growth at the start of the period, and at its end if it stands.
     now: Growth,
@@ -695,6 +707,8 @@ pub struct Control {
     /// The plan's step: while a breach grows no period is longer than this or a thousandth of its
     /// formation, whichever is more.
     step_s: f64,
+    /// The head-water cells of all breaches, each once, in rising order.
+    heads: Vec<u32>,
     runs: Vec<BreachRun>,
 }
 
@@ -750,22 +764,39 @@ impl Control {
             .max(1)
     }
 
-    /// The cells whose stages start the breaches.
-    pub fn head_cells(&self) -> Vec<u32> {
-        self.runs.iter().map(|r| r.head_cell).collect()
+    /// Microseconds from `t_us` to the end of the plan's first step, in which HEC-RAS starts no
+    /// breach. A period ends there, so that a breach starts at the same time whatever the levels.
+    pub fn wait_us(&self, t_us: u64) -> u64 {
+        let end = ((self.step_s - self.start_s) * 1.0e6).round();
+        let left = (end.max(0.0) as u64).saturating_sub(t_us);
+        if left == 0 { u64::MAX } else { left }
+    }
+
+    /// The cells whose stages start the breaches, each once: never more than the mesh has.
+    pub fn head_cells(&self) -> &[u32] {
+        &self.heads
     }
 
     /// Grows a copy of every breach over the next period; `held` is `[volume, slope]` of the
-    /// head-water cells. The openings of the structures at a storage area, for the engine.
+    /// [`head_cells`](Self::head_cells), in their order. The openings of the structures at a storage area, for the engine.
     pub fn try_period(&mut self, t_us: u64, us: u64, held: &[[f64; 2]]) -> Vec<Opening> {
-        let m = &*self.mesh;
+        assert_eq!(held.len(), self.heads.len(), "one value per head cell");
+        let (m, heads) = (&*self.mesh, &self.heads);
         let from = self.start_s + t_us as f64 * 1.0e-6;
         let to = from + us as f64 * 1.0e-6;
-        let mut openings = vec![[0.0; 5]; self.links];
-        for (r, held) in self.runs.iter_mut().zip(held) {
-            let c = r.head_cell as usize;
-            let (z, v) = m.cell_table(c);
-            let head = cell_inverse(z, v, m.surf[c], held[0]).0;
+        let first = self.wait_us(t_us) != u64::MAX;
+        let mut openings = vec![[0.0; BREACH_VALUES]; self.links];
+        for r in &mut self.runs {
+            let stage = |cell: u32| {
+                let at = heads.binary_search(&cell).expect("a listed head cell");
+                let c = cell as usize;
+                let (z, v) = m.cell_table(c);
+                cell_inverse(z, v, m.surf[c], held[at][0]).0
+            };
+            let mut head = stage(r.head_cells[0]).max(stage(r.head_cells[1]));
+            if first && r.now.started.is_none() && r.at_s.is_none() {
+                head = f64::NEG_INFINITY;
+            }
             if let Some(at) = r.at_s {
                 r.spec.trigger = if from >= at {
                     f64::NEG_INFINITY
@@ -773,7 +804,11 @@ impl Control {
                     f64::INFINITY
                 };
             }
-            r.next = r.spec.step(&r.now, r.crest, from, to, head);
+            let roof = match r.place {
+                Place::Pool { .. } => f64::INFINITY,
+                Place::Mesh { .. } => r.crest,
+            };
+            r.next = r.spec.step(&r.now, [r.crest, roof], from, to, head);
             if let (Place::Pool { link }, Some(o)) = (&r.place, r.next.shape) {
                 openings[*link] = o;
             }
@@ -802,14 +837,6 @@ impl Control {
         self.runs
             .iter()
             .map(|r| (r.spec.node, r.now.clone()))
-            .collect()
-    }
-
-    /// The trigger and head-water cell of every breach.
-    pub fn triggers(&self) -> Vec<(f64, u32)> {
-        self.runs
-            .iter()
-            .map(|r| (r.spec.trigger, r.head_cell))
             .collect()
     }
 }

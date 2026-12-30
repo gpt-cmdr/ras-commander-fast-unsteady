@@ -4,7 +4,7 @@
 //! cannot name a solver this build lacks or miss a key it accepts. It opens no plan.
 
 use crate::dispatch;
-use fast_unsteady_2d::route::{Backend, UNQUALIFIED_GPU_DW_VRAM, UNQUALIFIED_GPU_SWE};
+use fast_unsteady_2d::route::{Backend, Engine, UNQUALIFIED_GPU_DW_VRAM, UNQUALIFIED_GPU_SWE};
 use fast_unsteady_bundle::omitted_outputs::WARNING_EXIT_CODE;
 use serde_json::{Value, json};
 
@@ -64,6 +64,9 @@ fn solver(backend: Backend) -> Value {
         "name": backend.name(),
         "in_build": backend.available(),
         "default": Backend::default_available() == Some(backend),
+        // The standalone 2D diffusion wave has a default of its own.
+        "default_2d_diffusion_wave":
+            Backend::default_for(Engine::DiffusionWave) == Some(backend),
         "experimental": backend.is_amg(),
         "two_d_only": backend.is_amg(),
         "needs_gpu_plugin": matches!(backend, Backend::GpuAmg | Backend::GpuAmgVram),
@@ -88,6 +91,8 @@ pub fn report() -> Value {
         ],
         "gpu_plugin": gpu_plugin(),
         "opt_in_keys": dispatch::UNQUALIFIED_FEATURE_KEYS,
+        // Without it, a plan takes the keys it needs whose feature no comparison contradicts.
+        "qualified_only_flag": crate::run_with_warning::QUALIFIED_ONLY_FLAG,
         "exit_codes": {
             "0": "success",
             "1": "I/O or runtime error",
@@ -113,11 +118,14 @@ mod tests {
             let backend = Backend::parse(name).unwrap();
             assert_eq!(s["in_build"], backend.available(), "{name}");
         }
-        let defaults = solvers.iter().filter(|s| s["default"] == true).count();
-        assert_eq!(
-            defaults,
-            usize::from(Backend::default_available().is_some())
-        );
+        for name in ["default", "default_2d_diffusion_wave"] {
+            let defaults = solvers.iter().filter(|s| s[name] == true).count();
+            assert_eq!(
+                defaults,
+                usize::from(Backend::default_available().is_some()),
+                "{name}"
+            );
+        }
         for key in solvers
             .iter()
             .flat_map(|s| s["opt_in_keys"].as_array().unwrap())

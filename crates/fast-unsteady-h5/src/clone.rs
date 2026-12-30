@@ -82,6 +82,8 @@ fn try_reflink_linux(src: &Path, dst: &Path) -> std::io::Result<Option<CloneMeth
         .write(true)
         .create_new(true)
         .open(dst)?;
+    // SAFETY: both descriptors belong to files that stay open through the call, and FICLONE takes
+    // the source descriptor by value: the kernel reads and writes no memory of this process.
     let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
     if rc == 0 {
         return Ok(Some(CloneMethod::ReflinkFiclone));
@@ -159,6 +161,9 @@ fn try_reflink_windows(src: &Path, dst: &Path) -> std::io::Result<Option<CloneMe
 
     // Quick check: only ReFS supports FSCTL_DUPLICATE_EXTENTS_TO_FILE.
     let mut fs_name = [0u16; 32];
+    // SAFETY: the handle is that of the open `src_file`; `fs_name` is writable for the length
+    // passed, in UTF-16 units; every other output is optional and null, the volume name with the
+    // length 0 that goes with it.
     let ok = unsafe {
         GetVolumeInformationByHandleW(
             src_file.as_raw_handle(),
@@ -200,6 +205,8 @@ fn try_reflink_windows(src: &Path, dst: &Path) -> std::io::Result<Option<CloneMe
         }
         root_w.push(0);
         let (mut spc, mut bps, mut fc, mut tc) = (0u32, 0u32, 0u32, 0u32);
+        // SAFETY: `root_w` ends with a zero and outlives the call, and the four outputs are
+        // distinct live `u32` locals.
         let got =
             unsafe { GetDiskFreeSpaceW(root_w.as_ptr(), &mut spc, &mut bps, &mut fc, &mut tc) };
         if got != 0 && spc > 0 && bps > 0 {
@@ -226,6 +233,10 @@ fn try_reflink_windows(src: &Path, dst: &Path) -> std::io::Result<Option<CloneMe
             byte_count: chunk as i64,
         };
         let mut returned = 0u32;
+        // SAFETY: both handles belong to files open through the call. The input buffer is the live
+        // `dup`, a `repr(C)` DUPLICATE_EXTENTS_DATA, passed with its own size; there is no output
+        // buffer (null, length 0); `returned` is a live `u32`; and a null OVERLAPPED makes the
+        // call synchronous, so nothing is accessed after it returns.
         let rc = unsafe {
             DeviceIoControl(
                 dst_file.as_raw_handle(),

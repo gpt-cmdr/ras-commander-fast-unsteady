@@ -8,7 +8,6 @@ use crate::forcing::VolumeLimit;
 use crate::mesh::Mesh;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use std::collections::VecDeque;
-use std::ffi::OsStr;
 #[cfg(feature = "faer")]
 use std::sync::OnceLock;
 
@@ -16,8 +15,10 @@ const FRINGE: u8 = 5;
 /// Native `PARTIAL_GRID_FRACTION_DW`, read at run time from the solver controls.
 const PARTIAL_FRACTION: f64 = 0.3;
 const OUTSIDE: u8 = u8::MAX;
-/// Switch for an assumption, off by default: the ghost of a face with an imposed stage never
-/// seeds the local re-solve grid.
+/// Switch for a rule, on by default (`0` restores the earlier one): the ghost of a face with an
+/// imposed stage never seeds the local re-solve grid. HEC-RAS 7.0.2 leaves a still pool behind a
+/// stage line out of that grid on every step of a 7.3k-cell plan. With the pool in the grid, 18 of
+/// 3,600 steps took another number of iterations and stages moved by up to 0.002 ft.
 pub const IMPOSED_GHOSTS_DO_NOT_SEED_ENV: &str = "FAST_UNSTEADY_IMPOSED_GHOSTS_DO_NOT_SEED";
 /// Opt-out switch for the one-shot component-split faer local-grid solver (`0` uses the default
 /// variable-pattern solver).
@@ -33,21 +34,9 @@ fn oneshot_partial_enabled() -> bool {
     })
 }
 
-/// Whether [`IMPOSED_GHOSTS_DO_NOT_SEED_ENV`] turns the assumption on.
+/// Whether the rule of [`IMPOSED_GHOSTS_DO_NOT_SEED_ENV`] is on.
 pub fn imposed_ghosts_do_not_seed_from_env() -> Result<bool, String> {
-    parse_switch(std::env::var_os(IMPOSED_GHOSTS_DO_NOT_SEED_ENV).as_deref())
-}
-
-/// Unset, empty or `0` is off and `1` is on; anything else is an error.
-fn parse_switch(value: Option<&OsStr>) -> Result<bool, String> {
-    match value.map(OsStr::to_str) {
-        None | Some(Some("" | "0")) => Ok(false),
-        Some(Some("1")) => Ok(true),
-        Some(_) => Err(format!(
-            "{IMPOSED_GHOSTS_DO_NOT_SEED_ENV} must be 0 or 1, not {:?}",
-            value.unwrap_or_default()
-        )),
-    }
+    crate::env_switch_default_on(IMPOSED_GHOSTS_DO_NOT_SEED_ENV)
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +57,13 @@ pub(crate) struct PartialWorkspace {
     /// Clean level array and empty list for choosing the next grid while this one is in use.
     next_levels: Vec<u8>,
     next_visited: Vec<usize>,
+    /// Ghosts that joined the step with the local grid in use, sorted. Their first outer
+    /// iteration is the one that grid has just run.
+    fresh_ghosts: Vec<usize>,
+    /// The grid the last returned correction ended on.
+    last_grid: Vec<usize>,
+    /// All ghosts that joined the step with one of its local grids, sorted.
+    joined_ghosts: Vec<usize>,
     queue: VecDeque<usize>,
     positions: Vec<usize>,
     local_stage: Vec<f64>,
@@ -122,6 +118,9 @@ impl PartialWorkspace {
             visited: Vec::new(),
             next_levels: vec![OUTSIDE; total],
             next_visited: Vec::new(),
+            fresh_ghosts: Vec::new(),
+            last_grid: Vec::new(),
+            joined_ghosts: Vec::new(),
             queue: VecDeque::new(),
             positions: vec![usize::MAX; n],
             local_stage: Vec::new(),
@@ -143,6 +142,23 @@ impl PartialWorkspace {
         }
         self.visited.clear();
     }
+
+    /// Note the ghosts of the grid just chosen that take part in the step for the first time:
+    /// `active` is the step's own grid, and `joined_ghosts` holds those of the earlier local ones.
+    fn join_ghosts(&mut self, active: &CurrentGrid<'_>, physical: usize) {
+        self.fresh_ghosts.clear();
+        for &cell in &self.visited {
+            if cell >= physical
+                && !active.contains(cell)
+                && self.joined_ghosts.binary_search(&cell).is_err()
+            {
+                self.fresh_ghosts.push(cell);
+            }
+        }
+        self.fresh_ghosts.sort_unstable();
+        self.joined_ghosts.extend_from_slice(&self.fresh_ghosts);
+        self.joined_ghosts.sort_unstable();
+    }
 }
 
 #[cfg(test)]
@@ -156,6 +172,13 @@ fn keeps_level(levels: &[u8], a: usize, b: usize) -> bool {
     a != OUTSIDE && b != OUTSIDE && (a < FRINGE || b < FRINGE)
 }
 
+/// Whether the local grid solves for the flow of matrix entry `slot` between cells `a` and `b`.
+/// `cut` holds the entries that an earlier grid of the step cut, sorted.
+#[inline]
+fn solves_for(levels: &[u8], cut: &[usize], slot: usize, a: usize, b: usize) -> bool {
+    keeps_level(levels, a, b) && (cut.is_empty() || cut.binary_search(&slot).is_err())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn local_pressure_product(
     full: &CsrMatrix,
@@ -163,6 +186,7 @@ fn local_pressure_product(
     cells: &[usize],
     positions: &[usize],
     levels: &[u8],
+    cut: &[usize],
     local_diag: &[f64],
     full_stage: &[f64],
     local_stage: &[f64],
@@ -182,7 +206,7 @@ fn local_pressure_product(
                 let col = full_col_idx[index];
                 let col_pos = positions[col];
                 if col_pos != usize::MAX {
-                    let coeff = if keeps_level(levels, cell, col) {
+                    let coeff = if solves_for(levels, cut, index, cell, col) {
                         full_values[index]
                     } else {
                         0.0
@@ -273,6 +297,8 @@ pub(crate) struct LocalTransfers<'a> {
 
 pub(crate) struct PartialStep<'a> {
     pub mesh: &'a Mesh,
+    /// The step's active grid, as for `select`.
+    pub active: CurrentGrid<'a>,
     /// The bed of each physical cell.
     pub beds: &'a [f64],
     pub face_slots: &'a [Option<usize>],
@@ -316,6 +342,8 @@ pub(crate) struct PartialCorrection {
     pub solves: usize,
     /// Local outer iterations: each has one solve or more.
     pub outers: usize,
+    /// Physical cells of the last local grid.
+    pub cells: usize,
     pub maximum_volume_residual: f64,
     pub residual: (f64, i32),
     pub correction: (f64, i32),
@@ -343,7 +371,7 @@ struct LocalState {
     /// The structure transfers of the next solve, and whether they still move.
     held: Vec<Transfer>,
     moving: bool,
-    /// The flow through each cut face of the grid in use, sorted by face.
+    /// The flow through each face that a grid of the step cut, sorted by face.
     edges: Vec<(usize, f64)>,
     solves: usize,
     outers: usize,
@@ -437,7 +465,9 @@ impl PartialWorkspace {
         imposed: &[StageFace],
         structures: &[usize],
     ) -> Option<Vec<usize>> {
-        self.grow(
+        self.fresh_ghosts.clear();
+        self.joined_ghosts.clear();
+        let grid = self.grow(
             mesh,
             stage,
             outer_stage,
@@ -448,11 +478,15 @@ impl PartialWorkspace {
             imposed,
             structures,
             false,
-        )
+        );
+        if grid.is_some() {
+            self.join_ghosts(current, mesh.physical_cell_count);
+        }
+        grid
     }
 
-    /// [`Self::select`], where `inside` lets the grid grow only through the faces that the grid
-    /// in `next_levels` solves for.
+    /// [`Self::select`], where `inside` lets a structure cell seed the grid only from within the
+    /// current one.
     #[allow(clippy::too_many_arguments)]
     fn grow(
         &mut self,
@@ -480,7 +514,7 @@ impl PartialWorkspace {
             }
         }
         for &cell in structures {
-            if self.levels[cell] == OUTSIDE && (!inside || self.next_levels[cell] != OUTSIDE) {
+            if self.levels[cell] == OUTSIDE && (!inside || current.contains(cell)) {
                 self.levels[cell] = 0;
                 self.visited.push(cell);
                 self.queue.push_back(cell);
@@ -488,7 +522,9 @@ impl PartialWorkspace {
         }
         // A ghost's outer correction compares the raw stage of its physical cell with the
         // ghost value at the start of the outer iteration. Before the first outer iteration
-        // that value is the accepted ghost stage, floored at the face invert.
+        // that value is the accepted ghost stage, floored at the face invert. A ghost outside the
+        // step's active grid keeps that value until a local grid takes it in, so it is read once
+        // more after that grid's first outer iteration.
         for &gf in &self.ghost_faces {
             if !imposed.is_empty()
                 && imposed
@@ -497,11 +533,12 @@ impl PartialWorkspace {
             {
                 continue;
             }
-            let reference = if first_outer {
-                previous_stage[gf.phys_cell].max(gf.min_elev)
-            } else {
-                outer_stage[gf.phys_cell]
-            };
+            let reference =
+                if first_outer || self.fresh_ghosts.binary_search(&gf.ghost_cell).is_ok() {
+                    previous_stage[gf.phys_cell].max(gf.min_elev)
+                } else {
+                    outer_stage[gf.phys_cell]
+                };
             if (stage[gf.phys_cell] - reference).abs() > tolerance
                 && current.contains(gf.ghost_cell)
                 && self.levels[gf.ghost_cell] == OUTSIDE
@@ -528,9 +565,7 @@ impl PartialWorkspace {
             for entry in mesh.cell_faces(cell) {
                 let [a, b] = mesh.faces[entry.face].cells;
                 let other = if a == cell { b } else { a };
-                if self.levels[other] == OUTSIDE
-                    && (!inside || keeps_level(&self.next_levels, cell, other))
-                {
+                if self.levels[other] == OUTSIDE {
                     self.levels[other] = level + 1;
                     self.visited.push(other);
                     self.queue.push_back(other);
@@ -550,10 +585,7 @@ impl PartialWorkspace {
                 for entry in mesh.cell_faces(cell) {
                     let [a, b] = mesh.faces[entry.face].cells;
                     let other = if a == cell { b } else { a };
-                    if other >= n
-                        && self.levels[other] == OUTSIDE
-                        && (!inside || self.next_levels[other] != OUTSIDE)
-                    {
+                    if other >= n && self.levels[other] == OUTSIDE {
                         self.levels[other] = FRINGE;
                         self.visited.push(other);
                         count += 1;
@@ -577,6 +609,11 @@ impl PartialWorkspace {
         }
         cells.sort_unstable();
         Some(cells)
+    }
+
+    /// The cells of the grid that the last correction [`Self::try_correction`] returned ended on.
+    pub(crate) fn last_grid(&self) -> &[usize] {
+        &self.last_grid
     }
 
     pub(crate) fn try_correction(
@@ -615,7 +652,13 @@ impl PartialWorkspace {
             }
             match run {
                 Ok(LocalRun::Next(grid)) => next = Some(grid),
-                Ok(LocalRun::Done(correction)) => break Ok(Some(correction)),
+                Ok(LocalRun::Done(correction)) => {
+                    self.last_grid.clear();
+                    if !correction.empty {
+                        self.last_grid.extend_from_slice(grid);
+                    }
+                    break Ok(Some(correction));
+                }
                 Ok(LocalRun::FullMesh) => break Ok(None),
                 Err(error) => break Err(error),
             }
@@ -628,17 +671,15 @@ impl PartialWorkspace {
     /// more than the tolerance, by the rule of [`Self::select`] with this grid as the current
     /// one. Without one that qualifies the levels stay those of this grid.
     ///
-    /// The new grid grows only through faces this one solves for, so a cut face stays cut and
-    /// keeps its flow. Growing past the edge would set a moved cell against a neighbour the
-    /// local solves never moved: on derived BaldEagle p02 that left residuals of 0.005 ft where
-    /// HEC-RAS 7.0.2 has 1e-11, and face velocities above 1,000 ft/s.
+    /// The ghosts that joined the step with this grid are compared with their floored stage of
+    /// the step's start once, after the first outer iteration they take part in. Dry cells beside
+    /// a higher face then seed the next grid, so at the second local outer iteration it can be
+    /// larger than the moving cells ask for, or too large to be taken.
     ///
-    /// On the same plan, where a step can take 18 local outer iterations on one cell, HEC-RAS
-    /// shows the edge of such a smaller grid five cells from it.
-    ///
-    /// When the first change of grid happens is an approximation. From the third local outer
-    /// iteration on this rule gives the HEC-RAS grid on every step tested. At the second one
-    /// HEC-RAS keeps its first grid on some steps where this rule already leaves it.
+    /// The new grid may grow past the edge of this one, but a face this one cut stays cut and
+    /// keeps its flow (`LocalState::edges`). Solving for such a face would set a moved cell
+    /// against a neighbour the local solves never moved: on derived BaldEagle p02 that left
+    /// residuals of 0.005 ft where HEC-RAS 7.0.2 has 1e-11, and face velocities above 1,000 ft/s.
     fn select_next(
         &mut self,
         step: &PartialStep<'_>,
@@ -653,7 +694,7 @@ impl PartialWorkspace {
             step.mesh,
             stage,
             before,
-            before,
+            step.previous_stage,
             false,
             step.controls.stage_tolerance,
             &CurrentGrid {
@@ -664,9 +705,11 @@ impl PartialWorkspace {
             true,
         );
         if grid.is_none() {
+            self.fresh_ghosts.clear();
             std::mem::swap(&mut self.levels, &mut self.next_levels);
             std::mem::swap(&mut self.visited, &mut self.next_visited);
         } else {
+            self.join_ghosts(&step.active, step.mesh.physical_cell_count);
             for cell in self.next_visited.drain(..) {
                 self.next_levels[cell] = OUTSIDE;
             }
@@ -699,7 +742,13 @@ impl PartialWorkspace {
         let mesh = step.mesh;
         let stage = &state.stage;
         let len = cells.len();
-        let held = std::mem::take(&mut state.edges);
+        let edges = &state.edges;
+        let mut cut: Vec<usize> = edges
+            .iter()
+            .filter_map(|&(face, _)| step.face_slots[face])
+            .collect();
+        cut.sort_unstable();
+        let mut new_edges = Vec::new();
         for (position, &cell) in cells.iter().enumerate() {
             self.positions[cell] = position;
         }
@@ -785,7 +834,7 @@ impl PartialWorkspace {
                     continue;
                 };
                 let [a, b] = mesh.faces[face].cells;
-                if keeps_level(levels, a, b) {
+                if solves_for(levels, &cut, slot, a, b) {
                     // Faces that join the same two cells share one matrix entry, which already
                     // holds the sum of their weights. The first of them takes it once.
                     let taken = mesh
@@ -808,22 +857,23 @@ impl PartialWorkspace {
                             * f64::from(entry.orientation);
                     }
                 } else if full.values[slot] != 0.0 {
-                    // A face the grid before this one already cut keeps its flow.
-                    let discharge = match held.binary_search_by_key(&face, |&(face, _)| face) {
-                        Ok(index) => held[index].1,
+                    // A face an earlier grid already cut keeps its flow.
+                    let discharge = match edges.binary_search_by_key(&face, |&(face, _)| face) {
+                        Ok(index) => edges[index].1,
                         Err(_) => {
                             let pressure = step.prepared.pressure[face];
                             let now = pressure.cut_discharge(stage[a], stage[b]);
-                            if theta == 1.0 {
+                            let flow = if theta == 1.0 {
                                 now
                             } else {
                                 theta * now
                                     + (1.0 - theta)
                                         * pressure.cut_discharge(previous[a], previous[b])
-                            }
+                            };
+                            new_edges.push((face, flow));
+                            flow
                         }
                     };
-                    state.edges.push((face, discharge));
                     balance -= (discharge * step.controls.seconds) * f64::from(entry.orientation);
                 }
             }
@@ -853,16 +903,13 @@ impl PartialWorkspace {
                 diagonal
             });
             let row = &full.pattern.row_ptr;
-            let entries = row[cell] + 1..row[cell + 1];
-            for (&col, &full_value) in full.pattern.col_idx[entries.clone()]
-                .iter()
-                .zip(&full.values[entries])
-            {
+            for slot in row[cell] + 1..row[cell + 1] {
+                let col = full.pattern.col_idx[slot];
                 let col_pos = positions[col];
                 if col_pos != usize::MAX {
                     matrix.pattern.col_idx.push(col_pos);
-                    let value = if keeps_level(levels, cell, col) {
-                        full_value
+                    let value = if solves_for(levels, &cut, slot, cell, col) {
+                        full.values[slot]
                     } else {
                         0.0
                     };
@@ -879,6 +926,7 @@ impl PartialWorkspace {
             cells,
             positions,
             levels,
+            &cut,
             &self.local_pressure_diag,
             stage,
             &self.local_stage,
@@ -943,6 +991,7 @@ impl PartialWorkspace {
                     cells,
                     &self.positions,
                     &self.levels,
+                    &cut,
                     &self.local_pressure_diag,
                     &state.stage,
                     &self.local_stage,
@@ -1061,7 +1110,10 @@ impl PartialWorkspace {
                 state.held = fresh;
             }
             if let Some(grid) = self.select_next(step, &state.stage, before) {
+                // A face between two cells of the rim was cut from both of them.
+                state.edges.append(&mut new_edges);
                 state.edges.sort_unstable_by_key(|&(face, _)| face);
+                state.edges.dedup_by_key(|&mut (face, _)| face);
                 return Ok(LocalRun::Next(grid));
             }
             if self.empty_grid_ends_step() {
@@ -1078,6 +1130,7 @@ impl PartialWorkspace {
                     residual: (0.0, -1),
                     correction: (0.0, -1),
                     capped: false,
+                    cells: 0,
                     empty: true,
                 }));
             }
@@ -1110,6 +1163,7 @@ impl PartialWorkspace {
             reference,
             solves: state.solves,
             outers: state.outers,
+            cells: len,
             maximum_volume_residual,
             residual,
             correction,
@@ -1390,6 +1444,7 @@ pub(crate) mod tests {
         let beds = vec![-10.0; n];
         let step = PartialStep {
             mesh: &mesh,
+            active: CurrentGrid { cells: None },
             beds: &beds,
             face_slots: &face_slots,
             full: &full,
@@ -1446,6 +1501,7 @@ pub(crate) mod tests {
                 .unwrap();
             let step = || PartialStep {
                 mesh: &mesh,
+                active: CurrentGrid { cells: None },
                 beds: &beds,
                 face_slots: &face_slots,
                 full: &full,
@@ -1579,6 +1635,7 @@ pub(crate) mod tests {
         base_target[twin] = 1.0;
         let step = PartialStep {
             mesh: &mesh,
+            active: CurrentGrid { cells: None },
             beds: &vec![-10.0; n],
             face_slots: &face_slots,
             full: &full,
@@ -1682,6 +1739,7 @@ pub(crate) mod tests {
                 pressure: &pressure,
             },
             previous_stage: &before,
+            active: CurrentGrid { cells: None },
             base_target: &base_target,
             late_sources: None,
             face_terms: &face_terms,
@@ -1740,6 +1798,7 @@ pub(crate) mod tests {
         };
         let step = PartialStep {
             mesh: &mesh,
+            active: CurrentGrid { cells: None },
             beds: &before,
             face_slots: &[],
             full: &full,
@@ -1790,18 +1849,15 @@ pub(crate) mod tests {
         assert_eq!(workspace.select_next(&step, &moved(&[120]), &before), None);
     }
 
-    /// The grid in use ends at cell 125. One around cell 124 would reach 129 on the whole mesh.
+    /// The grid in use ends at cell 125. One around cell 124 reaches 129, as on the whole mesh.
     #[allow(clippy::needless_range_loop)]
     #[test]
-    fn the_next_grid_does_not_grow_past_the_edge_of_the_one_in_use() {
+    fn the_next_grid_grows_past_the_edge_of_the_one_in_use() {
         let mesh = strip_of(200);
         let mut workspace = PartialWorkspace::new(&mesh);
         let before = vec![0.0; 200];
         let mut stage = before.clone();
         stage[124] = 0.02;
-        for cell in 81..=125 {
-            workspace.next_levels[cell] = if cell == 125 { FRINGE } else { 0 };
-        }
         let current: Vec<usize> = (81..=125).collect();
         let grid = workspace.grow(
             &mesh,
@@ -1817,7 +1873,111 @@ pub(crate) mod tests {
             &[],
             true,
         );
-        assert_eq!(grid, Some((119..126).collect()));
+        assert_eq!(grid, Some((119..130).collect()));
+    }
+
+    /// The bed-level ghost beside cell 0 lies 1 ft under its face. It is not in the step's active
+    /// grid and joins with the first local grid, so it seeds the next choice and no later one.
+    #[test]
+    fn a_ghost_that_joins_with_a_local_grid_seeds_the_next_choice_once() {
+        let n = 400;
+        let mesh = strip_of(n);
+        let before = vec![0.0; n];
+        let moved = |cells: &[usize]| {
+            let mut stage = before.clone();
+            for &cell in cells {
+                stage[cell] = 0.02;
+            }
+            stage
+        };
+        let (weights, terms) = (vec![0.5; n + 1], vec![FaceTerm::Closed; n + 1]);
+        let full = CsrMatrix {
+            pattern: CsrPattern {
+                n: 0,
+                row_ptr: vec![0],
+                col_idx: Vec::new(),
+            },
+            values: Vec::new(),
+        };
+        let physical: Vec<usize> = (0..n).collect();
+        // With the ghost in the active grid its reference is the stage of the last iteration.
+        let with_ghost: Vec<usize> = (0..=n).collect();
+        let seeds = moved(&[3, 60, 90, 120, 150, 180]);
+        for (active, joins) in [(&physical, true), (&with_ghost, false)] {
+            let step = PartialStep {
+                mesh: &mesh,
+                previous_stage: &before,
+                active: CurrentGrid {
+                    cells: Some(active),
+                },
+                beds: &before,
+                face_slots: &[],
+                full: &full,
+                stage_faces: &[],
+                prepared: PreparedFaces {
+                    weights: &weights,
+                    outer_stage_weights: &weights,
+                    pressure: &[],
+                },
+                base_target: &before,
+                late_sources: None,
+                face_terms: &terms,
+                limits: &[],
+                transfers: None,
+                imposed: &[],
+                structures: &[],
+                controls: capped_controls(false),
+                solves_before: 0,
+                strict_volume: false,
+            };
+            let mut workspace = PartialWorkspace::new(&mesh);
+            let first = |workspace: &mut PartialWorkspace| {
+                let grid = workspace.select(
+                    &mesh,
+                    &seeds,
+                    &before,
+                    &before,
+                    false,
+                    0.01,
+                    &step.active,
+                    &[],
+                    &[],
+                );
+                // Cells 0 to 8 and five groups of eleven, with the ghost.
+                assert_eq!(grid.unwrap().len(), 64);
+                assert_eq!(workspace.visited.len(), 65);
+            };
+            first(&mut workspace);
+            // The ghost and cells 0 to 4 beside the eleven around cell 60: 17 of at most 19.
+            let around: Vec<usize> = (55..66).collect();
+            let mut expected: Vec<usize> = if joins { (0..5).collect() } else { Vec::new() };
+            expected.extend(&around);
+            assert_eq!(
+                workspace.select_next(&step, &moved(&[60]), &before),
+                Some(expected)
+            );
+            workspace.reset_levels();
+            first(&mut workspace);
+            // Refused with two groups moving; by the next iteration the ghost has settled.
+            assert_eq!(
+                workspace.select_next(&step, &moved(&[60, 90]), &before),
+                None
+            );
+            assert_eq!(
+                workspace.select_next(&step, &moved(&[60]), &before),
+                Some(around)
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_matrix_entry_is_not_solved_again() {
+        let levels = [0, 1, FRINGE, FRINGE, OUTSIDE];
+        assert!(solves_for(&levels, &[], 7, 0, 1));
+        assert!(solves_for(&levels, &[3, 9], 7, 1, 2));
+        assert!(!solves_for(&levels, &[3, 7, 9], 7, 1, 2));
+        assert!(!solves_for(&levels, &[], 7, 2, 3));
+        assert!(!solves_for(&levels, &[], 7, 0, 4));
     }
 
     fn capped_controls(native_iteration_cap: bool) -> StepControls {
@@ -1855,17 +2015,5 @@ pub(crate) mod tests {
         assert!(local_step_capped(&controls, 4, 1e-9));
         assert!(!local_step_capped(&controls, 4, 0.0));
         assert!(!local_step_capped(&controls, 3, 1.0));
-    }
-
-    #[test]
-    fn switch_accepts_only_zero_and_one() {
-        let parse = |value: &str| parse_switch(Some(OsStr::new(value)));
-        assert_eq!(parse_switch(None), Ok(false));
-        assert_eq!(
-            [parse(""), parse("0"), parse("1")],
-            [Ok(false), Ok(false), Ok(true)]
-        );
-        let error = parse("yes").unwrap_err();
-        assert!(error.contains(IMPOSED_GHOSTS_DO_NOT_SEED_ENV), "{error}");
     }
 }

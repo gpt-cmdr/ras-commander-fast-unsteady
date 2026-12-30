@@ -144,7 +144,11 @@
       "platform": "windows-x86_64",
       "tier": "L1",
       "evidence": ["rescore-ce73515", "gate-ce73515", "gate-pr46-merged", "gate-pr50", "gate-pr39"],
-      "basis": "4 rows: dw-be18, dw-be19, dw-chippewa, nt-dw-chippewa, all L1. BE17 (L2, the PR #46 known gap) is not on this route: the CLI refuses its direct 1D-2D reach-end interface (geometry.direct_1d_2d_interface), so it never reports a tier."
+      "basis": "4 rows: dw-be18, dw-be19, dw-chippewa, nt-dw-chippewa, all L1. BE17 (L2, the PR #46 known gap) is not on this route: the CLI refuses its direct 1D-2D reach-end interface (geometry.direct_1d_2d_interface), so it never reports a tier.",
+      "excluded": {
+        "plan.breach": "breach plans have been graded on Linux only, and not every one of them is within L2 of HEC-RAS 7.0.2 there (docs/2d-breach.md)",
+        "geometry.same_mesh_overflow": "connections without gates inside one 2D area have been graded on Linux only (docs/same-mesh-connections.md)"
+      }
     },
     {
       "route": "2d_swe_elm",
