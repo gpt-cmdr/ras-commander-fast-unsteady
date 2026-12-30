@@ -88,8 +88,10 @@ solution.
 
 A diffusion-wave step normally ends when the volume residual is within the volume tolerance in
 every cell whose water stands above its bed. That is HEC-RAS's rule. With this switch the cells
-that are dry must pass too, so a step may take more iterations and **the result changes**. It is not
-HEC-RAS parity: use it to see whether dry cells matter in a plan, not to compare with a native result.
+that are dry must pass too, and the post-solve residual after the first solve is always checked
+(rather than keeping HEC-RAS's pre-solve pass-0 acceptance), so a step may take more iterations and
+**the result changes**. It is not HEC-RAS parity: use it to see whether dry cells matter in a plan,
+not to compare with a native result.
 
 - **On the command line it takes two things:** the variable, and the opt-in
   `--allow-unqualified-feature solver.strict_volume`. The variable alone is refused before anything
