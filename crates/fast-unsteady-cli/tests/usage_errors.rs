@@ -51,6 +51,8 @@ fn usage_errors_exit_2() {
         (&["frobnicate"], "unknown command frobnicate"),
         (&["inspect"], "USAGE:"),
         (&["capabilities", "a.hdf", "b.hdf"], "USAGE:"),
+        (&["early-check"], "USAGE:"),
+        (&["early-check", "a.p01", "b.p01"], "USAGE:"),
         (&["solve"], "USAGE:"),
         (&["solve", "in.hdf"], "solve needs --out"),
         (

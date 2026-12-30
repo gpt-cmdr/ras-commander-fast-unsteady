@@ -14,6 +14,7 @@ mod dag;
 mod describe;
 mod dispatch;
 mod dss_out;
+mod early_check;
 mod ensemble;
 #[cfg(test)]
 mod flag_policy;
@@ -514,6 +515,12 @@ USAGE:
   fast-unsteady describe
       Print, as JSON, what this build can do: version, commands, solvers (and whether each is in
       the build), whether the CUDA plugin loads, opt-in keys and exit codes. Opens no plan.
+  fast-unsteady early-check <PLAN_FILE> [--ruleset 6.6|7.0]
+      For a 2D plan that HEC-RAS has not prepared yet (Model.p01, its text file): print, as JSON,
+      what no solver runs whatever is opted in to. Preparing a large plan can take hours. Reads the
+      plan and flow files and the geometry HDF beside them. --ruleset: the release that will
+      prepare it (default: the one the plan was saved in, at least 6.6). Exit 3 when something is
+      refused, else 0; 0 does not say that the plan can run (docs/early-check.md).
   fast-unsteady strip-results <PLAN_HDF> <OUT_TMP_HDF>
       Copy a plan HDF without the groups a native run writes (Results, Computation Block, DSS
       Time Series, Unsteady Time Series; skipped unread, so a dataset in them that the copy cannot
@@ -3928,6 +3935,18 @@ fn run_command(
             }
             print(&describe::report());
             ExitCode::SUCCESS
+        }
+        "early-check" => {
+            let [plan] = args.positional.as_slice() else {
+                return fail(2, USAGE);
+            };
+            match early_check::report(Path::new(plan), args.ruleset) {
+                Ok((report, refused)) => {
+                    print(&report);
+                    ExitCode::from(if refused { 3 } else { 0 })
+                }
+                Err(e) => fail(2, e),
+            }
         }
         "strip-results" => {
             let [input, output] = args.positional.as_slice() else {
