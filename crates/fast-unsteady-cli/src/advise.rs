@@ -20,8 +20,8 @@ mod trace;
 use fast_unsteady_2d::features::{AreaFeatures, PlanFeatures};
 use fast_unsteady_2d::storm::Storm;
 use fast_unsteady_2d::{step_stats, volume_balance};
-use fast_unsteady_bundle::Bundle;
 use fast_unsteady_bundle::hdf::Value as Setting;
+use fast_unsteady_bundle::{Bundle, OpenOptions};
 use hardware::Hardware;
 pub(crate) use hardware::local_memory_gib;
 use process::{Ended, run_within};
@@ -674,10 +674,14 @@ pub fn run(args: &[String]) -> ExitCode {
     if let Some(refusal) = crate::batch_physics_refusal(&req.rest) {
         return crate::setting_refused("advise", &refusal);
     }
-    let bundle = match Bundle::open(Path::new(&req.plan), req.x.as_deref()) {
-        Ok(bundle) => bundle,
-        Err(e) => return crate::bundle_error(e),
+    let open_options = OpenOptions {
+        allow_sibling_execution_sidecar: req.rest.iter().any(|f| f == "--x-from-sibling-plan"),
     };
+    let bundle =
+        match Bundle::open_with_options(Path::new(&req.plan), req.x.as_deref(), open_options) {
+            Ok(bundle) => bundle,
+            Err(e) => return crate::bundle_error(e),
+        };
     let read = PlanFeatures::read(&bundle).and_then(|features| {
         if features.areas.is_empty() {
             return Err("advise needs a plan with a 2D flow area".into());

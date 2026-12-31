@@ -18,6 +18,8 @@ const FIELD: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     kind: i32,
+    /// Reach name (16-character field), as the sidecar prints it.
+    pub reach: String,
     /// River station, as the sidecar prints it.
     pub station: String,
     /// Line index of the record's header.
@@ -25,8 +27,19 @@ pub struct Node {
 }
 
 impl Node {
+    /// Numeric `NODE` record type (`1` cross section, `2` culvert, `3` bridge, `4` multiple
+    /// opening, `5` inline structure, `6` lateral structure, `7` ungaged Z-Q bound).
+    pub fn kind(&self) -> i32 {
+        self.kind
+    }
+
     pub fn is_cross_section(&self) -> bool {
         self.kind == CROSS_SECTION
+    }
+
+    /// Zero-based line index of the `NODE` header line in the execution sidecar.
+    pub fn line(&self) -> usize {
+        self.line
     }
 }
 
@@ -81,9 +94,11 @@ impl<'a> ExecutionNodes<'a> {
                 .and_then(|v| v.trim().parse().ok())
                 .ok_or_else(|| format!("line {}: unreadable NODE type", line + 1))?;
             // The reach name takes 16 characters and the river station the next 8.
+            let reach = row.get(8..24).unwrap_or("").trim().to_owned();
             let station = row.get(24..32).unwrap_or("").trim().to_owned();
             nodes.push(Node {
                 kind,
+                reach,
                 station,
                 line,
             });
