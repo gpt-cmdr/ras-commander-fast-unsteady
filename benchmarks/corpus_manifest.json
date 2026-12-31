@@ -1,0 +1,402 @@
+{
+  "schema_version": 1,
+  "release": "0.7.0",
+  "paper": "gpt-cmdr/floodproofs#55",
+  "policy": {
+    "bucket_a": "Public third-party models and deterministic scripted derivatives. Never re-uploaded to DOI; downloaded directly from official public origins and rebuilt deterministically with SHA-256 verification.",
+    "bucket_b": "In-house CLB benchmark model (Cummins2D) compiled from 100% public US federal/state inputs where no official public pre-built 2D HEC-RAS model exists. Archived as a single canonical pre-solve base bundle on Zenodo DOI and documented via the ras-commander greenfield 2D builder notebook."
+  },
+  "noaa_atlas14_midg02": {
+    "source": "NOAA PFDS fe_text.csv, Atlas 14 Volume 11 Version 2 (Texas), PDS, English units",
+    "url": "https://hdsc.nws.noaa.gov/cgi-bin/hdsc/new/fe_text.csv?lat=29.310&lon=-97.663&data=intensity&units=english&series=pds",
+    "lat": 29.31,
+    "lon": -97.663,
+    "seed": 20261226
+  },
+  "bucket_a_models": [
+    {
+      "id": "chippewa_2d",
+      "name": "Chippewa_2D",
+      "tier": "quick",
+      "cells": 2441,
+      "license": "US Government Public Domain (USACE)",
+      "origin_type": "ras_examples",
+      "origin_project": "Chippewa_2D",
+      "origin_url": "https://www.hec.usace.army.mil/software/hec-ras/downloads.aspx",
+      "plans": [
+        {
+          "case": "chip-dw-p02",
+          "plan_file": "Chippewa_2D.p02.tmp.hdf",
+          "physics": "DW",
+          "sha256": "f6340964aabf6093d259234600f33c2caacbe709e7dd66d6c72127f1f3ca69d8"
+        }
+      ]
+    },
+    {
+      "id": "baldeagle",
+      "name": "BaldEagleCrkMulti2D",
+      "tier": "quick",
+      "cells": 5391,
+      "license": "US Government Public Domain (USACE)",
+      "origin_type": "ras_examples",
+      "origin_project": "BaldEagleCrkMulti2D",
+      "origin_url": "https://www.hec.usace.army.mil/software/hec-ras/downloads.aspx",
+      "plans": [
+        {
+          "case": "be-dw-p06",
+          "plan_file": "BaldEagleDamBrk.p06.tmp.hdf",
+          "physics": "DW",
+          "sha256": "2c961a9de66f646eca3e94f905b5976326e99ea46ad6a2efe0f95657667afe76"
+        },
+        {
+          "case": "be-swe-p19",
+          "plan_file": "BaldEagleDamBrk.p19.tmp.hdf",
+          "physics": "SWE-ELM",
+          "sha256": "e16dd93bd80502d823856a936f34a00272ae731e87abeb0943c73324943c2285"
+        },
+        {
+          "case": "be-breach-p01",
+          "plan_file": "BaldEagleDamBrk.p01.tmp.hdf",
+          "physics": "DW+Breach",
+          "sha256": "a62541bd0b9c8fa5fb690f164c2fb58f496af24c53d23475a517a6aaa29888b6"
+        }
+      ]
+    },
+    {
+      "id": "muncie_v7",
+      "name": "Muncie 2025 (v7.0.2 backport)",
+      "tier": "quick",
+      "cells": 7257,
+      "license": "US Government Public Domain (USACE)",
+      "origin_type": "ras2025_manifest",
+      "origin_project": "Muncie 2025",
+      "origin_url": "https://s3.hecdev.net/ras-public-examples/globalmanifest.json",
+      "plans": [
+        {
+          "case": "mun-swe-1s-12h",
+          "plan_file": "Muncie_v7.p01.tmp.hdf",
+          "physics": "SWE-ELM",
+          "sha256": "500336aad84b983bb9b741e544860d8370c62a87042642f0b12a247461c6bdf4"
+        }
+      ]
+    },
+    {
+      "id": "tuolumne_v7",
+      "name": "Tuolumne River (v7.0.2 backport & Mode 2b)",
+      "tier": "quick",
+      "cells": 25462,
+      "license": "US Government Public Domain (USACE)",
+      "origin_type": "ras2025_manifest",
+      "origin_project": "Tuolumne River",
+      "origin_url": "https://s3.hecdev.net/ras-public-examples/globalmanifest.json",
+      "plans": [
+        {
+          "case": "tuo-swe-1s-12h",
+          "plan_file": "Tuolumne_v7.p01.tmp.hdf",
+          "physics": "SWE-ELM",
+          "sha256": "3f9d53c802b2c9c0a81aad97360dd375151728dda9550b570f0f18df110656a4"
+        },
+        {
+          "case": "tuolumne_25k_r25",
+          "plan_file": "tuolumne_25k.r2r.h5",
+          "physics": "ras2025-explicit",
+          "sha256": "138b470ce15a366f10938db5b3d051525611cf8549cc642975b6385ff3b695fe"
+        }
+      ]
+    },
+    {
+      "id": "berryessa_2025",
+      "name": "Berryessa 2025 Dambreak",
+      "tier": "ras2025",
+      "cells": 45971,
+      "license": "US Government Public Domain (USACE)",
+      "origin_type": "ras2025_manifest",
+      "origin_project": "Berryessa 2025 Dambreak",
+      "origin_url": "https://s3.hecdev.net/ras-public-examples/globalmanifest.json",
+      "plans": []
+    },
+    {
+      "id": "tulsa_culverts_2025",
+      "name": "Culverts Example - Tulsa",
+      "tier": "ras2025",
+      "cells": 1651,
+      "license": "US Government Public Domain (USACE)",
+      "origin_type": "ras2025_manifest",
+      "origin_project": "Culverts Example - Tulsa",
+      "origin_url": "https://s3.hecdev.net/ras-public-examples/globalmanifest.json",
+      "plans": []
+    },
+    {
+      "id": "kalamazoo",
+      "name": "Kalamazoo River (Trowbridge Dam)",
+      "tier": "quick",
+      "cells": 48124,
+      "license": "CC0 1.0 Public Domain (USGS ScienceBase)",
+      "origin_type": "usgs_sciencebase",
+      "origin_doi": "10.5066/P13CPA5B",
+      "origin_url": "https://doi.org/10.5066/P13CPA5B",
+      "plans": [
+        {
+          "case": "kz-swe-2s-30m",
+          "plan_file": "kalamazoo_trowbridg.p52.tmp.hdf",
+          "physics": "SWE-ELM",
+          "sha256": "88dd02031ae14318dee227047c5042824254ee79fb1735679a96aab87a1e8ee5"
+        },
+        {
+          "case": "kz-dw-10s-6h",
+          "plan_file": "kalamazoo_trowbridg.p44.tmp.hdf",
+          "physics": "DW",
+          "sha256": "fef4ba93117c64d701688cbfb3d17b412a055b43b0c478856770379a6b80c230"
+        },
+        {
+          "case": "kalamazoo_48k_r25",
+          "plan_file": "kalamazoo_48k.r2r.h5",
+          "physics": "ras2025-explicit",
+          "sha256": "9b5355d5e32c549cb1d91725f8f586b379c54eac816ab155024f483ad88dbe23"
+        }
+      ],
+      "campaigns": [
+        "warmup32 (32 post-warm-up inflow forks, seed 20261226)"
+      ]
+    },
+    {
+      "id": "amite_wa2",
+      "name": "Amite River WA2 (HUC8 08070202)",
+      "tier": "ebfe",
+      "cells": 138005,
+      "license": "US Government Public Domain (FEMA Region 6 eBFE)",
+      "origin_type": "fema_ebfe",
+      "huc8": "08070202",
+      "ras_commander_helper": "RasEbfeModels.organize_amite()",
+      "origin_urls": [
+        "https://ebfedata.s3-us-west-2.amazonaws.com/08070202_Amite/Models/Input.zip",
+        "https://ebfedata.s3-us-west-2.amazonaws.com/08070202_Amite/Models/Output/WA2.zip"
+      ],
+      "plans": [
+        {
+          "case": "wa2-dw-60s-2h",
+          "plan_file": "WA2.p01.tmp.hdf",
+          "physics": "DW",
+          "sha256": "51420382b75d35ca245970cd832cc596e8f32dc1954e7452fd8dcf431da3c684"
+        }
+      ]
+    },
+    {
+      "id": "upgu3",
+      "name": "Upper Guadalupe UPGU3 (HUC8 12100201)",
+      "tier": "ebfe",
+      "cells": 292381,
+      "license": "US Government Public Domain (FEMA Region 6 eBFE)",
+      "origin_type": "fema_ebfe",
+      "huc8": "12100201",
+      "ras_commander_helper": "RasEbfeModels.organize_upper_guadalupe()",
+      "origin_urls": [
+        "https://ebfedata.s3.amazonaws.com/12100201_UpperGuadalupe/12100201_Models.zip"
+      ],
+      "plans": [
+        {
+          "case": "upgu3-dw-60s-2h",
+          "plan_file": "UPGU3.p01.tmp.hdf",
+          "physics": "DW",
+          "sha256": "af3166116dd4655e18068207cd91702a9ca92c4ed686cb1e2f982762078d7c74"
+        }
+      ]
+    },
+    {
+      "id": "midg02",
+      "name": "Middle Guadalupe MIDG02 (HUC8 12100202)",
+      "tier": "ebfe",
+      "cells": 507853,
+      "license": "US Government Public Domain (FEMA Region 6 eBFE)",
+      "origin_type": "fema_ebfe",
+      "huc8": "12100202",
+      "origin_urls": [
+        "https://ebfedata.s3.amazonaws.com/12100202_MiddleGuadalupe/12100202_Models.zip"
+      ],
+      "plans": [
+        {
+          "case": "mid-swe-2s-36m",
+          "plan_file": "MIDG02.p01.tmp.hdf",
+          "physics": "SWE-ELM",
+          "sha256": "9d6ce5c38d0664680bed2dcd72afdb46e375f93652587b119a10ad02e2ab8bd0"
+        },
+        {
+          "case": "mid-dw-60s-4h",
+          "plan_file": "MIDG02.p01.tmp.hdf",
+          "physics": "DW",
+          "sha256": "44956ebfccde6db8e384dde2dc5c451d7414cf112904d643930cc07ed32969f3"
+        },
+        {
+          "case": "mid-campaign-base",
+          "plan_file": "MIDG02.p01.tmp.hdf",
+          "physics": "DW-campaign-base",
+          "sha256": "c74f3b23aa6c2cd1ab0aab0a537e4952b958a62df7b68ffce462083071c2698a"
+        },
+        {
+          "case": "midg02_508k_rain_r25",
+          "plan_file": "midg02_508k_rain.r2r.h5",
+          "physics": "ras2025-explicit",
+          "sha256": "29a2abd8f13b6b4091be42ce5e077097251b9bc3031cd6cf71a9a5c025c6ea3f"
+        },
+        {
+          "case": "midg02_508k_flow_nd_r25",
+          "plan_file": "midg02_508k_flow_nd.r2r.h5",
+          "physics": "ras2025-explicit",
+          "sha256": "1289421e821ef199b586d6c2de8f45a5e63af7ae5503c1b7f1cda63d47e9ba59"
+        }
+      ],
+      "campaigns": [
+        "atlas14 (91 storms)",
+        "sst (100 storms)",
+        "mc (100 storms)",
+        "seed 20261226"
+      ]
+    },
+    {
+      "id": "galveston",
+      "name": "West Galveston Bay GalIsWGalBay (HUC8 12040204)",
+      "tier": "ebfe",
+      "cells": 533639,
+      "license": "US Government Public Domain (FEMA Region 6 eBFE)",
+      "origin_type": "fema_ebfe",
+      "huc8": "12040204",
+      "origin_urls": [
+        "https://ebfedata.s3.amazonaws.com/12040204_WestGalvestonBay/12040204_Models.zip"
+      ],
+      "plans": [
+        {
+          "case": "gal-swe-1s-6m",
+          "plan_file": "GalIsWGalBay.p01.tmp.hdf",
+          "physics": "SWE-ELM",
+          "sha256": "24a3a66a8c7156cb49b925e82341b882785c771177c5502aec21b0e43fffde39"
+        },
+        {
+          "case": "galveston_534k_r25",
+          "plan_file": "galveston_534k.r2r.h5",
+          "physics": "ras2025-explicit",
+          "sha256": "eb25945d7cda82d0fd00abe385c8896a2e34fdcad1ce59d2709d70b0aca51bd7"
+        }
+      ]
+    },
+    {
+      "id": "dmf1",
+      "name": "Double Mountain Fork Brazos DMF_1 (HUC8 12050004)",
+      "tier": "ebfe",
+      "cells": 980635,
+      "license": "US Government Public Domain (FEMA Region 6 eBFE)",
+      "origin_type": "fema_ebfe",
+      "huc8": "12050004",
+      "origin_urls": [
+        "https://ebfedata.s3-us-west-2.amazonaws.com/12050004_DoubleMountainForkBrazos/Models/DMF1.zip"
+      ],
+      "plans": []
+    },
+    {
+      "id": "eastgalvbay",
+      "name": "East Galveston Bay EastGalvBay (HUC8 12040202)",
+      "tier": "ebfe",
+      "cells": 1133288,
+      "license": "US Government Public Domain (FEMA Region 6 eBFE)",
+      "origin_type": "fema_ebfe",
+      "huc8": "12040202",
+      "ras_commander_helper": "RasEbfeModels.organize_east_galveston_bay()",
+      "origin_urls": [
+        "https://ebfedata.s3.amazonaws.com/12040202_EastGalvestonBay/12040202_Models.zip"
+      ],
+      "plans": [
+        {
+          "case": "egb-dw-60s-3h",
+          "plan_file": "EastGalvBay.p08.tmp.hdf",
+          "physics": "DW",
+          "sha256": "39f72c24277881c34d492c65b387cd4293d6ad61a78dab29e72a7848f6cbdb7a"
+        }
+      ]
+    },
+    {
+      "id": "guadalupe_537m",
+      "name": "Guadalupe 10-Model Combined Mesh (UPGU1-4 + MIDG01-06)",
+      "tier": "ebfe",
+      "cells": 5365818,
+      "license": "Derived deterministically from FEMA Region 6 eBFE HUC8 12100201 + 12100202 (US Government Public Domain)",
+      "origin_type": "scripted_merge",
+      "sources": [
+        "12100201_Models.zip (UPGU1..UPGU4)",
+        "12100202_Models.zip (MIDG01..MIDG06)"
+      ],
+      "node_index_note": "Published rebuild script defaults to Node Index = 1 (all 152 Normal Depth lines active in HEC-RAS 7.0.2). Pass --legacy-node-index-bug only to reproduce the legacy v0.6.0 fixture hash (e7c2d1b9...) where Node Index 1..152 shut 151 of 152 outflow lines.",
+      "plans": [
+        {
+          "case": "guad-dw-20m-legacy-nodeidx",
+          "plan_file": "huc8_guad_10model.p01.tmp.hdf",
+          "physics": "DW (legacy Node Index 1..152)",
+          "sha256": "e7c2d1b962474532fa48188f1f7531c24b62cc6d50b6d557922f9e72b61254af"
+        },
+        {
+          "case": "guadalupe_537m_r25",
+          "plan_file": "guadalupe_537m.r2r.h5",
+          "physics": "ras2025-explicit (single area, Node Index = 1)",
+          "sha256": "b6d206d84bd0d53050048cc940af99fa7bf4271d15cedcb7bb4ce50cff800f83"
+        },
+        {
+          "case": "guadalupe_537m_10areas_r25",
+          "plan_file": "guadalupe_537m_10areas_flow_nd.r2r.h5",
+          "physics": "ras2025-explicit (10 independent areas)",
+          "sha256": "c85ff61563c9d76adafc41b60c7f61b490dd9db227c338e3bc759c4a81fb68b8"
+        }
+      ]
+    }
+  ],
+  "bucket_b_models": [
+    {
+      "id": "cummins2d",
+      "name": "Cummins2D (Lower Colorado-Cummins, HUC8 12090301 greenfield 2D)",
+      "tier": "cummins",
+      "cells": 1511766,
+      "license": "CC-BY-4.0 (CLB Engineering Corporation, built from 100% public US federal/state datasets)",
+      "origin_type": "zenodo_doi",
+      "zenodo_doi": "10.5281/zenodo.25829787",
+      "zenodo_archive": "Cummins2D_base_v702.zip",
+      "greenfield_notebook": "ras-commander/examples/240_greenfield_2d_model_builder.ipynb",
+      "public_inputs": [
+        "USGS 3DEP 1 m LiDAR / TxGIO DEM (NAD83(2011) Texas Central ftUS, EPSG:6578)",
+        "TauDEM drainage network & 899 breaklines",
+        "MRLC NLCD 2021 30 m Land Cover",
+        "USDA NRCS SSURGO Soils (composite Curve Number)",
+        "NOAA Atlas 14 Vol 11 v2 100-yr 24-hr rainfall grid",
+        "FEMA Region 6 eBFE adjacent Austin-Travis Lakes A10 face-flow transfers (11 inflow lines + 1 Colorado River Normal Depth exit)"
+      ],
+      "plans": [
+        {
+          "case": "cum-dw-30s-3h",
+          "plan_file": "Cummins2D.p01.tmp.hdf",
+          "physics": "DW (canonical unshifted base)",
+          "sha256": "5bcfae47438d0f68bcc15ef4a66e049907b3910c2f4f3825441bcb4bb7aa5d83"
+        },
+        {
+          "case": "cum-swe-2s-10m",
+          "plan_file": "Cummins2D.p01.tmp.hdf",
+          "physics": "SWE-ELM (peak-shifted 13h, 2s/10m)",
+          "sha256": "5c07a3e4adfd1706632511b201bd242cf1197239e1d001cb0646076f8412a3d9"
+        },
+        {
+          "case": "cum-dw-30s-20m-peakwet",
+          "plan_file": "Cummins2D.p01.tmp.hdf",
+          "physics": "DW (peak-shifted 13h, 30s/20m)",
+          "sha256": "af7cb761416d35a55569efc6c01d538777bf021aab1bc2504ecf523aa4820a2f"
+        },
+        {
+          "case": "cummins_151m_r25",
+          "plan_file": "cummins_151m.r2r.h5",
+          "physics": "ras2025-explicit",
+          "sha256": "6637a74fc5488ca8783d1a9bdcd080e9a27261d8f1b3219fc0b3422116970ab4"
+        }
+      ],
+      "disclaimer": "Lower-detail 200 ft greenfield 2D development/benchmark model built by CLB Engineering Corporation from public inputs; NOT an official FEMA eBFE deliverable (official FEMA HUC8 12090301 is 1D-only).",
+      "zenodo_record_url": "https://zenodo.org/records/25829787",
+      "zenodo_download_url": "https://zenodo.org/records/25829787/files/Cummins2D_base_v702.zip?download=1",
+      "zenodo_archive_sha256": "909efcea66cbd4d558235f1f3a758132421ae9d8d42cbf058d8c29a8ecc3055f"
+    }
+  ],
+  "zenodo_doi": "10.5281/zenodo.25829787",
+  "zenodo_record_url": "https://zenodo.org/records/25829787"
+}
