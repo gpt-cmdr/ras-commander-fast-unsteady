@@ -72,6 +72,8 @@ pub struct Assembler {
     /// Per node: the stored upper curve index of a rated crossing (one-based, 0 = unset), used
     /// only with `bridge_curve_memory`.
     pub(crate) curve_index: Vec<std::cell::Cell<u32>>,
+    /// Diagnostic counts survive discarded trials, independently of the hydraulic state.
+    pub(crate) rating_counts: Vec<std::cell::Cell<crate::structure_bridge::RatingCounts>>,
     /// The reason the last assembly was refused as `unsupported_structure_flow`, when the
     /// structure that stopped it recorded one (the engine reads it into the refusal detail).
     pub(crate) structure_stop: Option<String>,
@@ -106,6 +108,7 @@ impl Assembler {
             junction_offset: Vec::new(),
             inline: Vec::new(),
             curve_index: vec![Default::default(); nodes],
+            rating_counts: vec![Default::default(); nodes],
             structure_stop: None,
             lateral_rule_state: Default::default(),
             junction_stage: Vec::new(),

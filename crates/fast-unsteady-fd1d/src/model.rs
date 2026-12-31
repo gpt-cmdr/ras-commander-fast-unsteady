@@ -1460,7 +1460,6 @@ impl Model {
                     q: saved.flow,
                     source: crate::initial::IcSource::RestartFile,
                     flows_match_oracle: None,
-                    entered: None,
                 };
                 restart = Some(RestartStages {
                     sections: saved.stage,

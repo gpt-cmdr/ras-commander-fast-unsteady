@@ -300,7 +300,6 @@ pub fn placeholder_model(bundle: &Bundle, main_steps: usize) -> Result<Option<Mo
             q,
             source: IcSource::Computed,
             flows_match_oracle: None,
-            entered: None,
         },
         restart: None,
         restart_write: None,

@@ -21,6 +21,24 @@ other structure type refuses the plan, as do 2D areas and the finite-volume engi
 
 Breaches of these structures need `plan.breach` as well. See [structure breaches](2d-breach.md).
 
+## Bridge and culvert rating warnings
+
+During a 1D finite-difference solve the engine checks each bridge and culvert against its stored
+rating family. If any lookup leaves the table, the solve receipt includes a warning and a
+`engine_report.summary.htab_extrapolations` list. Each entry gives the structure, kind and counts.
+The same summary is available when the solve stops during time stepping. In-range solves omit
+the list.
+
+- `trials` counts out-of-range matrix evaluations, including Newton iterations later discarded.
+  `accepted` counts out-of-range states at the start, during warm-up and after accepted steps.
+- `high_tailwater` and `low_tailwater` count lookups outside the elevations of the selected
+  submerged pair. A dry tailwater that selects free flow alone does not count as extrapolation.
+- `free_flow` and `submerged_flow` count discharges above the last point of the corresponding
+  curve. A single lookup can cross several limits. The endpoints themselves are in range.
+
+Review the indicated HTAB limits and convergence history before relying on the affected results.
+The range check leaves the interpolation, curve selection and solve status unchanged.
+
 ## Equations
 
 Each coupled storage area has its own row and column in the 1D matrix, so levels, river stages and

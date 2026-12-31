@@ -39,6 +39,8 @@ enum Control {
 #[derive(Debug, Clone)]
 struct Barrel {
     shape: Shape,
+    /// Only lateral barrels use the 6.6 circular-width calculation.
+    lateral_6_6: bool,
     invert: f32,
     outlet_invert: f32,
     diameter: f32,
@@ -174,6 +176,7 @@ impl Barrel {
         let fall = invert - outlet_invert;
         Self {
             shape,
+            lateral_6_6: false,
             invert,
             outlet_invert,
             diameter,
@@ -566,6 +569,7 @@ pub(crate) fn read(
         - 1;
     let barrels = [[invert, outlet_invert], [outlet_invert, invert]].map(|z| Barrel {
         inlet,
+        lateral_6_6: b.summary.ruleset == Some(RuleSet::Hecras66),
         ..Barrel::new(
             z,
             diameter,
