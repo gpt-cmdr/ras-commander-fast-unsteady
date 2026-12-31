@@ -1235,10 +1235,25 @@ NODE   1Main            500                                    0\r\n";
 
         // Default mode still refuses mismatched execution sidecar short ID.
         let err = Bundle::open(&hdf, None).err().expect("default must refuse");
-        assert!(
-            matches!(err, BundleError::Invalid(ref checks) if checks.iter().any(|c| !c.ok && c.item == "execution sidecar: plan short ID matches")),
-            "{err}"
-        );
+        let BundleError::Invalid(checks) = err else {
+            panic!("{err}");
+        };
+        let mismatch = checks
+            .iter()
+            .find(|c| !c.ok && c.item == "execution sidecar: plan short ID matches")
+            .expect("short ID mismatch");
+        for hint in [
+            "SIBLING_500YR",
+            "TARGET_100YR",
+            "overwrote",
+            ".x04",
+            "Re-prepare",
+            "HEC-RAS",
+            "--x-from-sibling-plan",
+            "unqualified",
+        ] {
+            assert!(mismatch.detail.contains(hint), "{}", mismatch.detail);
+        }
 
         // With sibling flag, matching geometry/schematic invariants admit the bundle and record
         // both short IDs.

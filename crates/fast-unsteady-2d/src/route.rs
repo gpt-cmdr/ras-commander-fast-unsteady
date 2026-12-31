@@ -1306,6 +1306,9 @@ mod prior_ws_tests {
     }
 }
 
+/// Refusal key for a model construction error without a more specific key.
+pub const MODEL_REJECTED: &str = "route.model_rejected";
+
 /// A model-read error as a refusal. The reader's `Initial Conditions` error and the two-mesh
 /// crest refusal carry their keys as a prefix and keep them; every other error is a
 /// `route.model_rejected` refusal.
@@ -1319,11 +1322,7 @@ fn model_rejection(engine: Engine, error: String) -> Refusal {
             return refusal(key, format!("{}: {rest}", engine.name()), priority);
         }
     }
-    refusal(
-        "route.model_rejected",
-        format!("{}: {error}", engine.name()),
-        "P4",
-    )
+    refusal(MODEL_REJECTED, format!("{}: {error}", engine.name()), "P4")
 }
 
 /// Refusal key for 2D infiltration outside the qualified SCS curve-number form.
