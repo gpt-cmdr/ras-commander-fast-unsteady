@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 const RELEASE: &str = "HEC-RAS 7.0.2 October 2026";
 
 pub fn write(dir: &Path) -> PathBuf {
+    write_with(dir, |_| {})
+}
+
+pub fn write_with(dir: &Path, customize: impl FnOnce(&mut fast_unsteady_h5::File)) -> PathBuf {
     let mut file = fast_unsteady_h5::File {
         attrs: vec![
             attr_str("File Type", "HEC-RAS Results"),
@@ -167,6 +171,7 @@ pub fn write(dir: &Path) -> PathBuf {
     }
     std::fs::create_dir_all(dir).unwrap();
     let path = dir.join("Channel.p01.tmp.hdf");
+    customize(&mut file);
     fast_unsteady_h5::write_new(&file, &path).unwrap();
     let boundary = format!(
         "{RELEASE}\r\nInitial Conditions Flow Information\r\n1\r\n40 1\r\n\

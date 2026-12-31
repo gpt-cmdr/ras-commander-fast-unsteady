@@ -111,6 +111,104 @@ fn amg_on_standalone_elm_requires_its_own_key_and_reports_unqualified() {
     }
 }
 
+/// Only the pool and weir metadata used by FV admission. No wet step should run.
+fn add_lateral_pool(file: &mut fast_unsteady_h5::File) {
+    use fast_unsteady_h5::H5Type;
+    use fast_unsteady_h5::build::{
+        F32, compound_strings_dataset, compound_type, contiguous, f32_dataset, i32_dataset,
+    };
+
+    let mut fields = Vec::new();
+    let mut data = Vec::new();
+    for (name, value) in [
+        ("Type", "Lateral"),
+        ("Mode", "Weir/Gate/Culverts"),
+        ("US Type", "XS"),
+        ("DS Type", "SA"),
+        ("Weir Shape", "Broad Crested"),
+    ] {
+        fields.push((
+            name,
+            H5Type::Str {
+                len: value.len() as u32,
+            },
+        ));
+        data.extend_from_slice(value.as_bytes());
+    }
+    for (name, value) in [
+        ("Use 2D for Overflow", 0.0_f32),
+        ("Gate Groups", 0.0),
+        ("Culvert Groups", 0.0),
+        ("Culverts Flap Gates", 0.0),
+        ("Use Override HW Connectivity", 0.0),
+        ("Use Override TW Connectivity", 0.0),
+        ("Use WS for Weir Reference", 1.0),
+        ("Weir Max Submergence", 0.98),
+        ("Hagers Weir Coef", 1.0),
+        ("Hagers Height", 1.0),
+    ] {
+        fields.push((name, F32));
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    file.datasets.extend([
+        contiguous(
+            "Geometry/Structures/Attributes",
+            compound_type(&fields),
+            &[1],
+            data,
+        ),
+        compound_strings_dataset(
+            "Geometry/Storage Areas/Attributes",
+            &[("Mode", 16)],
+            &[vec!["Simple Area".into()]],
+        ),
+        f32_dataset(
+            "Geometry/Structures/Profile Data",
+            &[2, 2],
+            &[0.0, 3.0, 100.0, 3.0],
+            vec![],
+        ),
+        i32_dataset(
+            "Geometry/Structures/Default Weir Connectivity",
+            &[3],
+            &[1, 2, 3],
+            vec![],
+        ),
+    ]);
+}
+
+#[test]
+fn faer_stage_opt_in_does_not_admit_a_lateral_pool() {
+    let scratch = Scratch::new("fv-stage-pool");
+    let plan = fv_channel::write_with(&scratch.path("plan"), add_lateral_pool);
+    let out = scratch.path("fv.hdf");
+    for output in [None, Some(out.as_path())] {
+        let (code, report) = run(&plan, output, "faer", &[STAGE]);
+        assert_eq!(code, 3, "{report}");
+        assert_eq!(report["verdict"], "refused");
+        let entries = if output.is_some() {
+            "refusals"
+        } else {
+            "features"
+        };
+        let refused: Vec<_> = report[entries]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["support"] == "refused")
+            .collect();
+        assert_eq!(refused.len(), 1, "{report}");
+        assert_eq!(refused[0]["key"], "route.solve_rejected");
+        assert!(
+            refused[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("lateral pool with a prescribed downstream stage")
+        );
+        assert!(!out.exists());
+    }
+}
+
 #[test]
 fn fv_stage_is_an_explicit_faer_choice() {
     let scratch = Scratch::new("fv-stage-faer");

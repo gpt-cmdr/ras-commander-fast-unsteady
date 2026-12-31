@@ -1073,10 +1073,21 @@ fn fv(b: &Bundle, options: Options, features: &mut Vec<Feature>) -> Result<Route
         ));
     }
     let route = Route::Fv1d { crossings };
-    if cfg!(feature = "faer") || cfg!(feature = "mkl-link") {
+    let stage = features.iter().any(|f| f.key == "bc.stage_hydrographs");
+    // WetStep rejects this combination on every backend, even with the faer stage opt-in.
+    if lateral_pool && stage {
+        features.push(refuse(
+            "route.solve_rejected",
+            format!(
+                "{}: Q1D lateral pool with a prescribed downstream stage is unqualified",
+                route.name()
+            ),
+            "unknown",
+        ));
+    } else if cfg!(feature = "faer") || cfg!(feature = "mkl-link") {
         features.extend(fv_backend_feature(
             options,
-            features.iter().any(|f| f.key == "bc.stage_hydrographs"),
+            stage,
             cfg!(feature = "mkl-link"),
             cfg!(feature = "faer"),
             route,
