@@ -2,6 +2,8 @@
 #[path = "common/channel.rs"]
 mod channel;
 mod common;
+#[path = "common/fv_channel.rs"]
+mod fv_channel;
 
 use channel::{PARAMETERS, SWE_KEY, Scratch, plan, set, text_attr, wave, write_plan};
 use serde_json::{Value, json};
@@ -36,6 +38,22 @@ fn compare(hdf: &Path, flags: &[&str]) -> Value {
         let (code, single) = run(hdf, flags, &["--solver", name]);
         assert_eq!(row["solver"], name);
         assert_eq!(row["exit_code"], code, "{row} {single}");
+        // The matrix evaluates resident plan support independently of the
+        // build. A direct request still refuses an unavailable backend.
+        let unbuilt_resident = name == "gpu-amg-vram" && !cfg!(feature = "gpu-amg");
+        if unbuilt_resident && single["features"].is_array() {
+            assert_eq!(row["available_on_host"], false);
+            assert_eq!(code, 3);
+            assert!(
+                single.to_string().contains("route.backend_unavailable"),
+                "{single}"
+            );
+            assert_eq!(row["status"], "supported", "{row}");
+            assert_eq!(row["refusals"], json!([]));
+            assert_eq!(row["qualified"], false);
+            assert_eq!(row["opt_in_keys"], json!([]));
+            continue;
+        }
         assert_eq!(
             row["status"] == "supported",
             single["verdict"] == "supported",
@@ -81,6 +99,34 @@ fn compare(hdf: &Path, flags: &[&str]) -> Value {
         } else {
             single["refusals"].clone()
         };
+        if name == "gpu-amg-vram"
+            && row["status"] == "refused"
+            && single["features"].is_null()
+            && !flags.contains(&"--no-opt-in-hints")
+        {
+            // The matrix follows the consent check through to the plan refusal.
+            assert_eq!(refusals[0]["key"], "solver.vram_resident_unavailable");
+            assert!(
+                row["refusals"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["key"] == row["reason_key"])
+            );
+            assert!(
+                row["refusals"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("6.6 velocity and friction rules")),
+                "{row}"
+            );
+            assert_eq!(row["opt_in_keys"], json!([]));
+            continue;
+        }
         assert_eq!(row["refusals"], refusals, "{name}");
         assert_eq!(row["opt_in"], single["opt_in"], "{name}");
         assert_eq!(row["omitted_outputs"], single["omitted_outputs"], "{name}");
@@ -106,7 +152,15 @@ fn compare(hdf: &Path, flags: &[&str]) -> Value {
                 granted.push(key.as_str().unwrap());
             }
             let (admitted, trial) = run(hdf, &granted, &["--solver", name]);
-            assert!(matches!(admitted, 0 | 4), "{row} {trial}");
+            if unbuilt_resident {
+                assert_eq!(admitted, 3);
+                assert!(
+                    trial.to_string().contains("route.backend_unavailable"),
+                    "{trial}"
+                );
+            } else {
+                assert!(matches!(admitted, 0 | 4), "{row} {trial}");
+            }
         } else {
             assert!(keys.is_empty());
             assert!(matches!(
@@ -198,6 +252,199 @@ fn physical_cells_exit_codes_and_host_availability() {
         granted["solvers"][4]["refusals"][0]["key"],
         "solver.vram_resident_unavailable"
     );
+}
+
+#[test]
+fn model_rejection_survives_multiple_missing_grants() {
+    if fast_unsteady_2d::route::Backend::default_available().is_none() {
+        return;
+    }
+    use fast_unsteady_h5::build::compound_strings_dataset;
+    let tmp = Scratch::new("matrix-rejected");
+    let mut file = plan(&wave(500.0));
+    channel::bridge_without_samples(&mut file);
+    channel::internal_line(&mut file);
+    file.datasets.push(compound_strings_dataset(
+        "Geometry/Land Cover (Manning's n)/Attributes",
+        &[("Name", 16)],
+        &[vec!["Region".into()]],
+    ));
+    let hdf = write_plan(&tmp.path("in"), &file);
+    let solver = ["--solver", "faer"];
+    let (_, granted) = run(
+        &hdf,
+        &[
+            "--allow-unqualified-feature",
+            "geometry.2d_bridges",
+            "--allow-unqualified-feature",
+            channel::INTERNAL_LINE_KEY,
+        ],
+        &solver,
+    );
+    let refused = |report: &Value| {
+        json!(
+            report["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["support"] == "refused")
+                .collect::<Vec<_>>()
+        )
+    };
+    let expected = refused(&granted);
+    assert_eq!(expected.as_array().unwrap().len(), 1, "{expected}");
+    assert_eq!(expected[0]["key"], "route.model_rejected", "{expected}");
+    assert!(
+        expected[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("2DBR US Cells")
+    );
+    for flags in [&[][..], &["--qualified-only"]] {
+        let (code, single) = run(&hdf, flags, &solver);
+        assert_eq!(code, 3);
+        assert_eq!(refused(&single), expected);
+        let (code, matrix) = run(&hdf, flags, &["--all-solvers"]);
+        assert_eq!(code, 3);
+        for row in matrix["solvers"].as_array().unwrap() {
+            assert_eq!(row["status"], "refused");
+            assert_eq!(row["reason_key"], "route.model_rejected", "{row}");
+            assert_eq!(row["refusals"], expected);
+            assert_eq!(row["opt_in_keys"], json!([]));
+        }
+        for report in [&single, &matrix] {
+            assert!(!report.to_string().contains("this route was not built"));
+        }
+    }
+}
+
+#[test]
+fn only_actual_grants_are_reported_for_a_runnable_plan() {
+    if fast_unsteady_2d::route::Backend::default_available().is_none() {
+        return;
+    }
+    let tmp = Scratch::new("matrix-grants");
+    let mut file = plan(&wave(500.0));
+    channel::area_rain(&mut file);
+    channel::internal_line(&mut file);
+    let hdf = write_plan(&tmp.path("in"), &file);
+    let flags = ["--qualified-only"];
+    let (_, matrix) = run(&hdf, &flags, &["--all-solvers"]);
+    let row = &matrix["solvers"][1];
+    assert_eq!(row["status"], "supported_with_opt_in", "{row}");
+    let keys = row["opt_in_keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2, "{row}");
+    assert!(keys.contains(&json!(channel::INTERNAL_LINE_KEY)));
+    assert!(keys.contains(&json!("bc.2d_precipitation_hydrograph")));
+    let (_, single) = run(&hdf, &flags, &["--solver", "faer"]);
+    assert_eq!(single["opt_in"]["verdict_with_keys"], "supported");
+    assert_eq!(single["opt_in"]["keys"], row["opt_in_keys"]);
+    for features in [&row["refusals"], &single["features"]] {
+        for feature in features.as_array().unwrap() {
+            if feature["support"] == "refused" {
+                assert!(!matches!(
+                    feature["key"].as_str().unwrap(),
+                    "plan.2d_only"
+                        | "geometry.2d_flow_areas"
+                        | "geometry.bc_lines"
+                        | "geometry.no_cross_sections"
+                        | "geometry.calibration_region_output"
+                ));
+                assert!(
+                    !feature["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("this route was not built")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn resident_dw_needs_consent_independently_of_host_availability() {
+    let tmp = Scratch::new("matrix-resident");
+    let mut file = plan(&wave(500.0));
+    let key = "solver.gpu_dw_vram";
+    for rain in [false, true] {
+        if rain {
+            channel::area_rain(&mut file);
+        }
+        let hdf = write_plan(&tmp.path(if rain { "rain" } else { "dry" }), &file);
+        let flags: &[&str] = if rain { &["--qualified-only"] } else { &[] };
+        let (_, matrix) = run(&hdf, flags, &["--all-solvers"]);
+        let row = &matrix["solvers"][4];
+        assert_eq!(row["solver"], "gpu-amg-vram");
+        assert_eq!(row["status"], "supported_with_opt_in", "{row}");
+        assert_eq!(row["qualified"], false);
+        assert_eq!(row["reason_key"], key);
+        let expected = if rain {
+            json!([key, "bc.2d_precipitation_hydrograph"])
+        } else {
+            json!([key])
+        };
+        assert_eq!(row["opt_in_keys"], expected);
+        if !cfg!(feature = "gpu-amg") {
+            assert_eq!(row["available_on_host"], false);
+            assert_ne!(matrix["recommended"]["solver"], row["solver"]);
+        }
+    }
+}
+
+#[test]
+fn resident_plan_restrictions_apply_even_in_cpu_only_builds() {
+    let tmp = Scratch::new("matrix-host-seeds");
+    let hdf = write_plan(&tmp.path("in"), &plan(&wave(500.0)));
+    let (_, matrix) = run(
+        &hdf,
+        &[
+            "--allow-unqualified-feature",
+            "dw.native_partial_structure_seeds",
+        ],
+        &["--all-solvers"],
+    );
+    let row = &matrix["solvers"][4];
+    assert_eq!(row["status"], "refused", "{row}");
+    assert_eq!(row["opt_in_keys"], json!([]));
+    assert!(
+        row["refusals"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("local-grid structure seeds"),
+        "{row}"
+    );
+}
+
+#[test]
+fn resident_solver_requires_a_2d_only_plan_before_checking_consent() {
+    let tmp = Scratch::new("matrix-1d");
+    let mut coupled = plan(&wave(500.0));
+    set(&mut coupled, PARAMETERS, text_attr("2D Only", "False"));
+    for (kind, hdf) in [
+        ("1d", fv_channel::write(&tmp.path("one"))),
+        ("coupled", write_plan(&tmp.path("both"), &coupled)),
+    ] {
+        for flags in [
+            &[][..],
+            &["--allow-unqualified-feature", "solver.gpu_dw_vram"],
+            &["--no-opt-in-hints"],
+        ] {
+            let (_, matrix) = run(&hdf, flags, &["--all-solvers"]);
+            assert_eq!(matrix["plan_summary"]["route_kind"], kind);
+            let row = &matrix["solvers"][4];
+            assert_eq!(row["status"], "refused");
+            assert_eq!(row["reason_key"], "solver.amg_route_unqualified", "{row}");
+            assert!(row["plain_reason"].as_str().unwrap().contains("2D-only"));
+            assert_eq!(row["refusals"][0]["key"], row["reason_key"]);
+            assert!(
+                row["refusals"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("2D-only")
+            );
+            assert_eq!(row["opt_in_keys"], json!([]));
+        }
+    }
 }
 
 #[test]

@@ -3317,8 +3317,7 @@ pub fn planned_resident_refusal(
         return Ok(None);
     }
     let rules = crate::assumed_rules::AssumedRules::from_env()?;
-    #[cfg(feature = "gpu-amg")]
-    return Ok(ROUTED_MODEL.with(|m| {
+    Ok(ROUTED_MODEL.with(|m| {
         let mut slot = m.borrow_mut();
         let (instance, model) = slot.as_mut()?;
         if *instance != bundle.instance() {
@@ -3335,12 +3334,7 @@ pub fn planned_resident_refusal(
             area.step = step;
         }
         refusal
-    }));
-    #[cfg(not(feature = "gpu-amg"))]
-    {
-        let _ = (bundle, corrections, dw_opt_ins, rules);
-        Ok(None)
-    }
+    }))
 }
 
 /// The model `build` read for this bundle, if any (taken: each is used once).
