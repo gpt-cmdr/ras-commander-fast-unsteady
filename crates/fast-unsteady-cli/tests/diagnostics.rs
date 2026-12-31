@@ -124,7 +124,7 @@ fn a_rejected_2d_model_reports_the_missing_dataset_once() {
     // input on this deliberately incomplete mesh is the face perimeter table.
     assert_eq!(
         refused[0]["detail"],
-        "2d_diffusion_wave: missing dataset Geometry/2D Flow Areas/Mesh/Faces Perimeter Info"
+        "2d_diffusion_wave: Crossing: missing dataset Geometry/2D Flow Areas/Mesh/Faces Perimeter Info"
     );
     for extra in [&[][..], &flags[..]] {
         let matrix = run(

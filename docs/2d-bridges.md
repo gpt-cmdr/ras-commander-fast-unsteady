@@ -3,14 +3,18 @@
 A same-area SA/2D connection with HDF mode `Bridge Opening` (geometry routing type 32) is a
 bridge inside one 2D flow area, modeled with the preprocessor's 1D rating-curve family
 ([HEC-RAS 7.0 2D User's Manual, 2D Bridge with 1D Rating Curves](https://www.hec.usace.army.mil/confluence/rasdocs/r2dum/7.0/development-of-a-2d-or-combined-1d-2d-model/modeling-bridges-inside-2d-flow-areas/2d-bridge-with-1d-rating-curves)).
-The route precheck refuses each such bridge under `geometry.2d_bridges`. With
-`--allow-unqualified-feature geometry.2d_bridges` the engine runs it and reports the run as
-`unqualified`.
+Under the 6.6 rules, fixed-step diffusion wave needs the explicit opt-in
+`--allow-unqualified-feature geometry.2d_bridges`. This applies even when the plan selects
+6.6 by file version and every bridge is aligned. Under the 7.0 rules diffusion wave runs with
+a warning and SWE-ELM needs the opt-in. The engine reports these runs as unqualified.
+Under 7.0, **no opt-in allows a cell on both sides**. A refusal names all failing bridges
+and gives the reason for each.
 
 ## What runs
 
-- One 2D flow area under the HEC-RAS 7.0 rule set, fixed step, a computed start (no restart),
-  diffusion wave or SWE-ELM. Every structure of the plan is a mode-32 bridge or a same-mesh
+- One 2D flow area, fixed step, a computed start (no restart). Under the HEC-RAS 7.0 rule set:
+  diffusion wave or SWE-ELM. Under the HEC-RAS 6.6 rule set: diffusion wave only, with the
+  [controller of 6.6](#the-hec-ras-66-rules). Every structure of the plan is a mode-32 bridge or a same-mesh
   SA/2D connection of routing type 1 (levees, a gated dam, culverts) that
   [same-mesh connections](same-mesh-connections.md) admits on its own, and there are no storage
   areas. Beside a bridge each such connection needs that route's opt-in
@@ -25,7 +29,7 @@ The route precheck refuses each such bridge under `geometry.2d_bridges`. With
   <bridge>` (`IB Curve Number`, `SSN ID` checked against the structure's `SNN ID`). Files of
   HEC-RAS 6.6 and 6.4.1 lack some or all of the `2DBR *` tables; see
   [Files of HEC-RAS 6.6 and 6.4.1](#files-of-hec-ras-66-and-641).
-- Before each step (area warm-up, the 20 combined warm-up steps and the run) a drag controller
+- Under the 7.0 rules, before each step (area warm-up, the 20 combined warm-up steps and the run) a drag controller
   per bridge reads the step-start state. The flow is the signed sum of the centerline face flows
   (positive from headwater to tailwater). The two approach stages are volume- and
   interval-weighted averages of the sample cells; the higher is the headwater, the lower the
@@ -48,14 +52,92 @@ The route precheck refuses each such bridge under `geometry.2d_bridges`. With
   native hard links under `SA 2D Area Conn` and the area's `Bridges` group.
 
 Two qualification knobs, unset by default, replace the controller rules for a comparison run:
-`FAST_UNSTEADY_BRIDGE_LOOKUP=max|direct|max-direct` (`direct` is the default; `max` takes the
+`FAST_UNSTEADY_BRIDGE_LOOKUP=max|direct|max-direct` (the 7.0 default is `direct`, 6.6 has its own lookup, and `max` takes the
 largest of the free-flow headwater, the tailwater and the in-range submerged headwater) and
 `FAST_UNSTEADY_BRIDGE_PID=kp:ki:kd:smoothing:blend`.
 
+## The HEC-RAS 6.6 rules
+
+We measured the controller against native 6.6 drag and `Error HW` at every step
+on seven bridges, at 5 and 10 seconds. The 6.6 lookup uses single precision for flow,
+tailwater and the rated stage. The error subtracts the measured headwater at full
+precision. Replaying the lookup on the saved flow and tailwater recovered the rated
+stage (headwater plus error, rounded to single precision) on all 19,820 active rows
+in the four 72-hour runs [below](#native-bridge-comparisons).
+
+| | 6.6 | 7.0.2 |
+|---|---|---|
+| Gains (proportional, integral, derivative) | 0.5, 3, 1 | 5, 0.1, 5 |
+| Rate smoothing | 0.1 | 0.1 |
+| Error | as it is | blended half-and-half with the previous one |
+| Change of the drag in one step | at most 10% of the drag, whatever the step | no limit |
+| Headwater below the zero-flow stage of the free-flow curve | no reset | reset |
+| Flow past the end of the upper submerged curve of the pair | that curve's last segment extended | free-flow curve |
+| Tailwater at or below the lowest submerged curve, flow past its end | rated headwater **zero** | free-flow curve |
+| Stages, flow and cell levels in a saved `2D Bridges` row | those at the start of the step that ends at the row's time | those at the row's time |
+| `2DBR Faces` (where the drag acts) | the centerline faces and every face of each cell centered between the deck edges | the band described [below](#files-of-hec-ras-66-and-641) |
+
+The engine preserves the 6.6 zero. For a step or two the error is minus
+the headwater elevation (`Error HW` of -551 ft on Highway 150), the drag drops by 10% a step, and
+the smoothed rate carries the jump for some fifty steps more. A tailwater above the highest curve
+did not occur in the runs; the engine extends the two highest curves there.
+
+### A cell on both sides of a bridge
+
+For the public BaldEagleCrkMulti2D trial we translated both ends of Railroad Bridge
+by (+24.12, -40.48) ft and, separately, by (+25.60, -43.00) ft. The first case shares
+cell 24559 (11 upstream samples, 12 downstream). The second shares 21876, 22747,
+24558, 24559, 24560, 24561, 24563, 24564, 24565 and 24566 (12 samples on each side).
+HEC-RAS 7.0.2 rejects both. The 7.0 rules report every shared ID for each bridge,
+including on a file written by 6.6 or 6.4.1.
+
+HEC-RAS 6.6 keeps each shared cell in both averages. Its weight on each side is the
+cell volume times that section's own interval length. Reconstructing the stages from
+the saved cell states gave maximum headwater and tailwater differences of 0.000047
+and 0.000064 ft with one shared cell, and 0.000043 and 0.000180 ft with ten.
+Dropping the ten cells from both lists missed by up to 1.36 and 0.60 ft.
+Discharge is a single signed sum over the centerline faces. Membership in two
+approach sections adds no second flux. Native 6.6 writes zeros in the bridge
+`Face Flow` arrays here. Its `Structure Variables` record lets us check net flow
+but cannot establish individual face fluxes.
+
+**Realign a bridge with shared cells before relying on its results.** Native 6.6
+peaked at 34,389 cfs on the aligned bridge, 33,800 cfs with one shared cell and
+17,491 cfs with ten. As the two averages approach each other the apparent head
+loss shrinks. Peak drag rose from 50 to 2,484 with ten shared cells. The engine
+warns with the bridge name and cell IDs even with the opt-in.
+
+### Single-face centerlines
+
+On a second derivative three authored lines each snapped to one face. Both native
+versions ran all three. The face chain supplies the discharge and has its own
+stationing. Approach sections span the authored line under the 6.6 rules.
+
+| Bridge | Authored length (ft) | Face ID | Face length (ft) | Samples per side, 6.6 / 6.4.1 | Native peak flow (cfs), 6.6 / 6.4.1 |
+|---|---:|---:|---:|---:|---:|
+| Highway 150 | 81.01 | 41569 | 57.86 | 3 / 1 | 13,061.97 / 260.30 |
+| Highway 150 Lowe | 91.98 | 54593 | 48.41 | 3 / 1 | 7,621.50 / 106.73 |
+| Mountain Rd | 79.63 | 53885 | 49.77 | 3 / 1 | 4,538.85 / 0 |
+
+### HEC-RAS 6.4.1 is another method
+
+HEC-RAS 6.4.1 has no `2DBR *` tables or bridge drag factor. On the two shifted
+Railroad Bridge cases it uses the 13 immediate face neighbours on each side, with
+no overlap. Weighting those stages by absolute face discharge reproduces both
+stages within 0.00005 ft when the sum of absolute flows exceeds 1 cfs. Summing
+the signed face flows reproduces the net within 0.002 cfs. The aligned and two
+shifted peaks were 34,294, 33,694 and 33,696 cfs, respectively.
+
+**There is no native 6.4.1 bridge rule set.** A 6.4.1 file needs a named rule set.
+The engine derives its missing tables for that choice and retains the input's
+rating curves. The [comparisons](#native-bridge-comparisons) quantify the difference
+from the original 6.4.1 computation, including the single-face cases.
+
 ## Files of HEC-RAS 6.6 and 6.4.1
 
-Under `--ruleset 7.0` the engine fills in the `2DBR *` tables an older file lacks, with the rules
-HEC-RAS 7.0.2 follows, and says so on stderr:
+The engine fills in the `2DBR *` tables a file lacks under the rule set of the run, and says so on
+stderr. Under `--ruleset 6.6` the four tables of a 6.6 file are used as they are. Under
+`--ruleset 7.0`:
 
 | Written by | Tables in `Geometry/Structures` | Read | Derived |
 |---|---|---|---|
@@ -63,7 +145,7 @@ HEC-RAS 7.0.2 follows, and says so on stderr:
 | 6.6 | `2DBR US Cells`, `2DBR DS Cells`, `2DBR Cells`, `2DBR Faces` | the three cell tables | the footprint faces |
 | 6.4.1 | none | nothing | approach samples, deck cells and footprint faces |
 
-The `2DBR Faces` of HEC-RAS 6.6 are not used: they are another set of faces than those of 7.0.2
+The `2DBR Faces` of HEC-RAS 6.6 are not used under the 7.0 rules: they are another set of faces than those of 7.0.2
 (6 against 16 on one narrow deck, 90 against 54 on a skewed one), and the drag acts on them.
 `2DBR BU Faces` and `2DBR BD Faces` (deck edges) and the deck chords are not derived, because no
 solver reads them. On a deck wider than its cells the edge faces are not the centerline faces.
@@ -73,28 +155,34 @@ The inputs are the mesh, the structure's centerline, `Weir Width` (the deck widt
 `Mesh Connectivity` lists and the `Connectivity Stationing Maps`. The rules:
 
 - Upstream is right of the centerline.
+- The centerline faces are the chain in the `.x##` file. HEC-RAS takes the faces between the face
+  points nearest to the two ends of the centerline, so the chain can be shorter than the centerline,
+  down to a single face, or lie beside it. The sections and the deck edges always have the full length
+  of the centerline. The stations in the file count along the faces, from the first face point.
 - An approach section is the centerline moved sideways by half the deck width plus the upstream
   distance. At a bend its segments meet on the inside, and a straight cut joins them on the
   outside. It is cut where it crosses the cell boundaries. HEC-RAS also lists some cells the section
   only touches, with an interval of zero length; these are left out, as they have no weight.
 - A deck cell has its center between the deck edges, or touches a centerline face.
-- A footprint face lies between two deck cells, or belongs to one and has its face center within
+  When deriving the 6.6 deck on a straight bridge, the latter cell must extend into the
+  authored span. One end cell of the shifted bridge lay wholly beyond it by 0.0037 ft
+  in the first case and extended 0.0146 ft inside it in the second. Native 6.6 retained
+  the end face in both and listed the cell only in the second.
+- Under 7.0 a footprint face lies between two deck cells, or belongs to one and has its face center within
   1.02 half widths of the centerline. The face center is where the line between the two cell
   centers crosses the face, or the middle of the face where that crossing is within about 5% of a
   face end.
 
 The plan is refused, with the bridge and the reason named, when only some other part of the tables
 is there, when the `.x##` record or its stationing maps are missing or malformed, when the section
-lengths or face stations in the `.x##` file differ from the geometry by more than 0.05 ft (for the
-face stations 2% of the half width, if more), and wherever the rules are not established: a section
+lengths or face stations in the `.x##` file differ from the geometry by more than 0.05 ft, and wherever the rules are not established: a section
 that leaves the mesh, runs along a face or crosses a cell twice, a centerline that turns by more
 than 60 degrees at one point, a cell center on a deck edge, a perimeter face inside the footprint,
 a face at the very edge of the footprint, and SI plans.
 
-A cell on both the upstream and the downstream side of a bridge is refused for every file, with the
-bridge and all such cells named, and never moved to one side or dropped. HEC-RAS 7.0.2 stops on such
-a geometry ("Cell #s found on both the US and DS sides"). How HEC-RAS 6.6 and 6.4.1 compute such a
-bridge is not established, and `--ruleset 6.6` refuses every 2D bridge.
+Under the 7.0 rules a cell on both the upstream and the downstream side of a bridge is refused for
+every file and never moved to one side or dropped. For the 6.6 rules see
+[above](#a-cell-on-both-sides-of-a-bridge).
 
 A HEC-RAS 6.4.1 file with a land-cover calibration region is still refused for another reason: its
 `Land Cover (Manning's n)/Attributes` has no `2D Area Name`.
@@ -108,8 +196,15 @@ official HEC-RAS on Windows through RAS Commander.
   by 7.0.2 give 84 bridges. The derived cells, footprint faces and centerlines equal the stored
   tables, and the stations agree within 3.3e-9 ft. HEC-RAS lists 66 more cells with a zero-length
   interval. (`derived_layouts_match_the_native_tables`)
-- Other versions: two of the geometries preprocessed by 6.4.1 and by 6.6 give the layout of 7.0.2 on
-  all 28 bridges. (`older_geometries_give_the_native_layout`)
+- Chains that do not span the centerline: four more geometries (single faces, short chains, lines
+  shorter than their faces, and faces up to 40 ft beside the line) give 28 bridges, all equal to the
+  7.0.2 tables. HEC-RAS 6.6 and 6.4.1 take the same geometries.
+- On five pairs of 6.4.1 and 6.6 files, the 6.6 reconstruction matched the centerline,
+  deck cells, footprint face set and positive-length approach samples on 35 bridges.
+  Stations agreed within 0.0005 ft (`older_geometries_give_the_66_layout`).
+  The 7.0 check passed on 42 bridges from six file pairs, including
+  the three single faces (`older_geometries_give_the_native_layout`). The earlier
+  7.0 trial also matched 28 bridges from two geometries prepared by both older releases.
 - Solves: 72 h of diffusion wave at 5 s on the bridges alone (as `dwbr` below, with this engine's
   faer build), each compared with the solve on the complete 7.0.2 file by `harness/compare.py`. These
   compare the engine with itself, not with HEC-RAS.
@@ -120,6 +215,122 @@ official HEC-RAS on Windows through RAS Commander.
 | 6.6 | 0 | every series bitwise, except for the order of the cells in some `2D Bridges` lists; the file's 1D placeholder groups (`GeomPreprocess`, `Cross Sections`) are those of 7.0.2, because HEC-RAS 6.6 stopped on this derivative before it kept them |
 | 6.4.1 | 0.0066 ft | flows within 8e-5 relative; the rating family of one bridge differs between the versions; the land-cover table is that of 7.0.2 |
 | 7.0.2 with the `2DBR Faces` of 6.6 | 0.33 ft | why the engine does not use them |
+
+## Native bridge comparisons
+
+**The 6.6 route remains experimental.** The single-face and both shifted cases
+passed L2 over 72 hours. The aligned case missed L2 on 13 of 24,718 cells with
+both Intel and Rust math. Its shorter 52-hour controls passed at both step sizes.
+The same four 72-hour grades hold when deriving layouts from 6.4.1 files and
+comparing against 6.6. All four comparisons against 6.4.1 itself missed L2.
+
+These runs use the public BaldEagleCrkMulti2D p05/g03/u02 example on Windows,
+in US survey feet (NAD83 Pennsylvania North) and cfs. We retained the seven mode-32
+bridges, removed the four other connections and the land-cover calibration region,
+and disabled breaches. Each main case ran 72 hours of diffusion wave at 5 seconds
+with 10-minute Base Output and 1-minute hydrographs. Native HEC-RAS ran through
+RAS Commander with geometry preprocessing on one core unless specified. The engine ran with
+`--solver faer --ruleset 6.6 --allow-unqualified-feature geometry.2d_bridges`
+on one thread, using the release build and Intel math library.
+
+`harness/compare.py` graded the result HDFs without changing its tolerances.
+The first four rows compare 6.6 files against 6.6. The next four show how the
+6.6 rules differ from native 6.4.1 on its own files. Rows 9 to 12 compare the
+same 6.4.1-input solves with the corresponding 6.6 references. Four additional 6.6 controls follow.
+One repeats the full aligned case with Rust math. Three use the 52-hour runs
+with bridge output at every 5 or 10 s step and Intel math, retaining the native
+10-minute Base Output. A miss means the strict L2 gate failed. The denominator
+for bitwise matches is the number of native result datasets.
+The 6.4.1 references have two fewer datasets and a three-column bridge record
+where 6.6 writes six. No native dataset is missing.
+
+All differences are absolute maxima unless marked relative. **Flow** is the
+harness metric. It includes `Face Flow`, populated by 6.4.1 and zero in 6.6.
+**Bridge Q** separately compares the first `Structure Variables` column on all
+seven bridges at all 4,321 one-minute rows (37,441 or 18,721 rows in the 52-hour controls). **Selected Q** restricts that maximum
+to the three single faces in the short-span case or to Railroad Bridge otherwise.
+An L2 grade does not certify those extra columns.
+
+| Input / native | Case | Grade | Bitwise | Max WSE (ft) | Max flow (cfs) | Max bridge Q (cfs) | Selected Q (cfs) |
+|---|---|---|---:|---:|---:|---:|---:|
+| 6.6 / 6.6 | Aligned | miss | 106/216 | 0.01568603515625 | 0.025390625 | 1075.85546875 | 0.572265625 |
+| 6.6 / 6.6 | Short spans | L2 | 112/216 | 0.000732421875 | 0.005859375 | 4.271484375 | 4.271484375 |
+| 6.6 / 6.6 | One shared | L2 | 105/216 | 0.006103515625 | 0.0546875 | 336.2734375 | 0.66796875 |
+| 6.6 / 6.6 | Ten shared | L2 | 108/216 | 0.00372314453125 | 0.0283203125 | 229.828125 | 0.1064453125 |
+| 6.4.1 / 6.4.1 | Aligned | miss | 41/214 | 9.26922607421875 | 13036.78515625 | 543.25 | 322.8515625 |
+| 6.4.1 / 6.4.1 | Short spans | miss | 25/214 | 12.18212890625 | 13489.3603515625 | 12820.619247436523 | 12820.619247436523 |
+| 6.4.1 / 6.4.1 | One shared | miss | 37/214 | 9.26922607421875 | 13037.73828125 | 537.44140625 | 330.953125 |
+| 6.4.1 / 6.4.1 | Ten shared | miss | 32/214 | 11.6910400390625 | 13037.642578125 | 17799.7783203125 | 17799.7783203125 |
+| 6.4.1 / 6.6 | Aligned | miss | 73/216 | 0.01568603515625 | 0.025390625 | 1075.85546875 | 0.572265625 |
+| 6.4.1 / 6.6 | Short spans | L2 | 106/216 | 0.000732421875 | 0.005859375 | 4.271484375 | 4.271484375 |
+| 6.4.1 / 6.6 | One shared | L2 | 78/216 | 0.006103515625 | 0.0546875 | 336.2734375 | 0.66796875 |
+| 6.4.1 / 6.6 | Ten shared | L2 | 87/216 | 0.00372314453125 | 0.029296875 | 229.828125 | 0.1064453125 |
+| 6.6 / 6.6 | Aligned, Rust math | miss | 106/216 | 0.01568603515625 | 0.025390625 | 1075.85546875 | 0.572265625 |
+| 6.6 / 6.6 | Aligned, 52 h, 5 s | L2 | 125/216 | 0.00018310546875 | 0.0 | 0.743896484375 | 0.12060546875 |
+| 6.6 / 6.6 | Aligned, 52 h, 10 s | L2 | 136/216 | 0.00018310546875 | 0.0 | 0.71875 | 0.1025390625 |
+| 6.6 / 6.6 | Ten shared, 52 h, 5 s | L2 | 123/216 | 0.00018310546875 | 0.0 | 1.7584228515625 | 0.017333984375 |
+
+On the aligned 72-hour case with Intel math, the largest bridge discharge
+difference occurred at Highway 150 at 56 h 24 min. The two discharges differed
+by 1,075.85546875 cfs at that instant, while the peaks were 31,582.68945 cfs
+native and 31,582.77148 cfs in the engine. The signed headwater errors at that instant were
++0.38037 ft in native and -0.41481 ft in the engine. The 52-hour controls end before this difference appears.
+On the shifted bridges the largest overall discharge differences also occurred
+at Highway 150. On Railroad Bridge itself they were below 0.67 cfs in both cases.
+
+A native 6.6 control with two cores took 1,205 s against 2,335 s on one core.
+It graded L2 (129/216 datasets bitwise). All 24,718 cells were within 0.01 ft,
+with zero over, maximum and p99.99 both 0.00006103515625 ft, volume gap
+2.24182e-7% and maximum flow difference 0.001953125 cfs. The largest net bridge
+discharge difference was 0.57421875 cfs. The engine's larger difference remains
+unresolved.
+
+The bulk statistics take each physical cell's worst Base Output difference over
+433 rows (313 in the 52-hour controls). The volume gap compares volume-accounting errors as a percentage of
+inflow. Times are native unsteady computation and engine `total_s` on a shared
+workstation with other jobs running.
+
+| Input / native | Case | Within 0.01 ft | Over / cells | p99.99 (ft) | Volume gap (%) | Wet/dry disagreements | Time (s), native / engine |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 6.6 / 6.6 | Aligned | 99.94741% | 13/24718 | 0.0009765625 | 2.0846904e-06 | 0 | 2335 / 1292.26 |
+| 6.6 / 6.6 | Short spans | 100.00000% | 0/24718 | 6.1035156e-05 | 5.823472e-07 | 0 | 2632 / 1316.63 |
+| 6.6 / 6.6 | One shared | 100.00000% | 0/24718 | 0.00036621094 | 1.5598273e-06 | 0 | 2186 / 1208.40 |
+| 6.6 / 6.6 | Ten shared | 100.00000% | 0/24718 | 0.00036621094 | 1.8716426e-06 | 1 | 2336 / 1323.19 |
+| 6.4.1 / 6.4.1 | Aligned | 67.01189% | 8154/24718 | 0.20202637 | 0.00069208037 | 997 | 1967 / 1212.78 |
+| 6.4.1 / 6.4.1 | Short spans | 64.06263% | 8883/24718 | 0.85021013 | 0.00056878446 | 4082 | 2148 / 1236.86 |
+| 6.4.1 / 6.4.1 | One shared | 67.10090% | 8132/24718 | 0.21525334 | 0.0006804323 | 1025 | 1970 / 1145.54 |
+| 6.4.1 / 6.4.1 | Ten shared | 63.31014% | 9069/24718 | 4.1312866 | 0.00065766215 | 27116 | 1991 / 1220.58 |
+| 6.4.1 / 6.6 | Aligned | 99.94741% | 13/24718 | 0.0009765625 | 2.0636108e-06 | 0 | 2335 / 1212.78 |
+| 6.4.1 / 6.6 | Short spans | 100.00000% | 0/24718 | 6.1035156e-05 | 5.823472e-07 | 0 | 2632 / 1236.86 |
+| 6.4.1 / 6.6 | One shared | 100.00000% | 0/24718 | 0.00036621094 | 1.5466291e-06 | 0 | 2186 / 1145.54 |
+| 6.4.1 / 6.6 | Ten shared | 100.00000% | 0/24718 | 0.00042724609 | 1.7115128e-06 | 1 | 2336 / 1220.58 |
+| 6.6 / 6.6 | Aligned, Rust math | 99.94741% | 13/24718 | 0.0009765625 | 2.037277e-06 | 0 | 2335 / 933.80 |
+| 6.6 / 6.6 | Aligned, 52 h, 5 s | 100.00000% | 0/24718 | 6.1035156e-05 | 2.6407468e-08 | 0 | 1171 / 679.23 |
+| 6.6 / 6.6 | Aligned, 52 h, 10 s | 100.00000% | 0/24718 | 6.1035156e-05 | 1.5816571e-07 | 0 | 611 / 437.39 |
+| 6.6 / 6.6 | Ten shared, 52 h, 5 s | 100.00000% | 0/24718 | 6.1035156e-05 | 5.3551033e-08 | 0 | 1118 / 676.53 |
+
+The stage maxima below use the two remaining common columns of `Structure Variables`.
+The release build reported omitted external DSS, detailed and connection output
+requests (exit 4). All comparisons use completed HDF results.
+
+| Input / native | Case | Max relative flow | Max HW (ft) | Max TW (ft) | Shape or type differences |
+|---|---|---:|---:|---:|---:|
+| 6.6 / 6.6 | Aligned | 3.9249722e-06 | 0.014648438 | 0.024536133 | 0 |
+| 6.6 / 6.6 | Short spans | 3.5325381e-06 | 0.0013427734 | 0.00042724609 | 0 |
+| 6.6 / 6.6 | One shared | 2.4633049e-06 | 0.0078735352 | 0.013671875 | 0 |
+| 6.6 / 6.6 | Ten shared | 1.1171294e-06 | 0.0044555664 | 0.0076293945 | 0 |
+| 6.4.1 / 6.4.1 | Aligned | 1 | 2.0321045 | 1.0646362 | 51 |
+| 6.4.1 / 6.4.1 | Short spans | 1 | 3.5344238 | 3.3922729 | 105 |
+| 6.4.1 / 6.4.1 | One shared | 1 | 2.029541 | 1.0638428 | 63 |
+| 6.4.1 / 6.4.1 | Ten shared | 1 | 3.3671875 | 4.4606323 | 75 |
+| 6.4.1 / 6.6 | Aligned | 3.9249722e-06 | 0.014648438 | 0.024536133 | 66 |
+| 6.4.1 / 6.6 | Short spans | 3.5325381e-06 | 0.0013427734 | 0.00042724609 | 12 |
+| 6.4.1 / 6.6 | One shared | 2.5050558e-06 | 0.0078735352 | 0.013671875 | 54 |
+| 6.4.1 / 6.6 | Ten shared | 1.2030624e-06 | 0.0044555664 | 0.0076293945 | 42 |
+| 6.6 / 6.6 | Aligned, Rust math | 3.7728415e-06 | 0.014648438 | 0.024536133 | 0 |
+| 6.6 / 6.6 | Aligned, 52 h, 5 s | 0 | 0.00012207031 | 0.00012207031 | 0 |
+| 6.6 / 6.6 | Aligned, 52 h, 10 s | 0 | 6.1035156e-05 | 0.00018310547 | 0 |
+| 6.6 / 6.6 | Ten shared, 52 h, 5 s | 0 | 0.00048828125 | 0.00024414062 | 0 |
 
 ## Evidence
 

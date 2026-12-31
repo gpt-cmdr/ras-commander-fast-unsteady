@@ -1,5 +1,8 @@
 use super::*;
 
+const HECRAS_7: RuleSet = RuleSet::Hecras70;
+const HECRAS_6: RuleSet = RuleSet::Hecras66;
+
 /// A `columns` x `rows` grid of square cells of `size` feet, lower left corner at the origin.
 /// Vertical faces come first. Outside neighbours are ghost cells past the physical ones.
 struct Grid {
@@ -145,7 +148,7 @@ fn derive_on(
         width,
         upstream_distance: distance,
     };
-    derive(&GRID.mesh(), &deck, &GRID.chain(6, 3..6), maps)
+    derive(&GRID.mesh(), &deck, &GRID.chain(6, 3..6), maps, HECRAS_7)
 }
 
 fn error(result: Result<Layout, String>) -> String {
@@ -159,6 +162,16 @@ fn sections(row: usize) -> Vec<Section> {
             station: [50.0 * i as f32, 50.0 * (i + 1) as f32],
         })
         .collect()
+}
+
+#[test]
+fn a_cell_beyond_a_snapped_end_must_extend_into_the_authored_span() {
+    let cell = GRID.mesh().outline(GRID.cell(6, 5));
+    for (end, expected) in [(299.996, false), (300.0, false), (300.015, true)] {
+        let end = [end, 300.0];
+        assert_eq!(overlaps_span(&cell, LINE[0], end), expected);
+        assert_eq!(overlaps_span(&cell, end, LINE[0]), expected);
+    }
 }
 
 #[test]
@@ -211,19 +224,77 @@ fn footprint_of_stored_deck_cells_is_the_derived_one() {
         upstream_distance: 40.0,
     };
     let (mesh, chain) = (GRID.mesh(), GRID.chain(6, 3..6));
-    let derived = derive(&mesh, &deck, &chain, &straight_maps()).unwrap();
+    let derived = derive(&mesh, &deck, &chain, &straight_maps(), HECRAS_7).unwrap();
     let mut members: BTreeSet<usize> = derived.deck.iter().copied().collect();
-    let faces = footprint(&mesh, &deck, &chain, &straight_maps(), &members);
+    let faces = footprint(&mesh, &deck, &chain, &straight_maps(), &members, HECRAS_7);
     assert_eq!(faces, Ok(derived.faces));
     // A table without one of the centerline cells, a width that is no number, and other stations.
     let mut maps = straight_maps();
     maps.faces[1] = 55.0;
-    assert!(footprint(&mesh, &deck, &chain, &maps, &members).is_err());
+    assert!(footprint(&mesh, &deck, &chain, &maps, &members, HECRAS_7).is_err());
     let flat = Deck { width: 0.0, ..deck };
-    assert!(footprint(&mesh, &flat, &chain, &straight_maps(), &members).is_err());
+    assert!(footprint(&mesh, &flat, &chain, &straight_maps(), &members, HECRAS_7).is_err());
     members.remove(&chain[1].tailwater_cell);
-    let message = footprint(&mesh, &deck, &chain, &straight_maps(), &members).unwrap_err();
+    let message =
+        footprint(&mesh, &deck, &chain, &straight_maps(), &members, HECRAS_7).unwrap_err();
     assert!(message.contains("is not a deck cell"), "{message}");
+}
+
+#[test]
+fn the_66_footprint_is_the_centerline_and_the_faces_of_the_cells_centered_in_the_deck() {
+    let (mesh, chain) = (GRID.mesh(), GRID.chain(6, 3..6));
+    let centerline: Vec<usize> = (3..6).map(|c| GRID.horizontal(c, 6)).collect();
+    // Half width 10: no cell center is in the deck. Half width 30: those of the rows on either
+    // side are. Half width 80: two rows on either side.
+    for (width, distance, rows) in [(20.0, 25.0, 6..6), (60.0, 10.0, 5..7), (160.0, 40.0, 4..8)] {
+        let deck = Deck {
+            centerline: &LINE,
+            width,
+            upstream_distance: distance,
+        };
+        let layout = derive(&mesh, &deck, &chain, &straight_maps(), HECRAS_6).unwrap();
+        let mut faces: Vec<usize> = rows
+            .clone()
+            .flat_map(|row| (3..7).map(move |column| GRID.vertical(column, row)))
+            .chain(
+                (rows.start..rows.end + 1)
+                    .flat_map(|row| (3..6).map(move |column| GRID.horizontal(column, row))),
+            )
+            .collect();
+        faces.extend(&centerline);
+        faces.sort_unstable();
+        faces.dedup();
+        assert_eq!(layout.faces, faces, "width {width}");
+        // Everything else is as under the 7.0 rules, and the stored deck cells give the same faces.
+        let other = derive(&mesh, &deck, &chain, &straight_maps(), HECRAS_7).unwrap();
+        assert_ne!(other.faces, faces, "width {width}");
+        assert_eq!(
+            (&layout.upstream, &layout.downstream, &layout.deck),
+            (&other.upstream, &other.downstream, &other.deck)
+        );
+        let members = layout.deck.iter().copied().collect();
+        let stored = footprint(&mesh, &deck, &chain, &straight_maps(), &members, HECRAS_6);
+        assert_eq!(stored, Ok(faces));
+    }
+}
+
+#[test]
+fn a_66_footprint_at_the_perimeter_is_refused() {
+    // Half width 276: the rows down to the first, whose lower faces are the perimeter.
+    let deck = Deck {
+        centerline: &LINE,
+        width: 552.0,
+        upstream_distance: 10.0,
+    };
+    let chain = GRID.chain(6, 3..6);
+    let message = error(derive(
+        &GRID.mesh(),
+        &deck,
+        &chain,
+        &straight_maps(),
+        HECRAS_6,
+    ));
+    assert!(message.contains("perimeter face"), "{message}");
 }
 
 #[test]
@@ -291,14 +362,59 @@ fn geometry_that_disagrees_with_the_sidecar_is_refused() {
     let mut maps = straight_maps();
     maps.faces.pop();
     assert!(error(derive_on(&LINE, 20.0, 25.0, &maps)).contains("face stations"));
-    // A longer centerline than the face chain covers.
-    let long = [[150.0, 300.0], [350.0, 300.0]];
-    assert!(error(derive_on(&long, 20.0, 25.0, &straight_maps())).contains("do not span"));
-    // A centerline drawn the other way, and one off the face chain.
+    let unrelated = [[150.0, 400.0], [300.0, 400.0]];
+    assert!(error(derive_on(&unrelated, 20.0, 25.0, &straight_maps())).contains("not nearest"));
+    // A centerline drawn the other way.
     let reversed = [LINE[1], LINE[0]];
-    assert!(derive_on(&reversed, 20.0, 25.0, &straight_maps()).is_err());
-    let shifted = [[150.0, 303.0], [300.0, 303.0]];
-    assert!(derive_on(&shifted, 20.0, 25.0, &straight_maps()).is_err());
+    assert!(error(derive_on(&reversed, 20.0, 25.0, &straight_maps())).contains("do not follow"));
+}
+
+/// A centerline of `line` whose sidecar chain is the single face below cell (4, 6).
+fn on_one_face(line: &[Point], rules: RuleSet) -> Layout {
+    let length = path_length(line);
+    let maps = StationMaps {
+        faces: vec![0.0, 50.0],
+        lengths: [length; 4],
+    };
+    let deck = Deck {
+        centerline: line,
+        width: 20.0,
+        upstream_distance: 25.0,
+    };
+    derive(&GRID.mesh(), &deck, &GRID.chain(6, 4..5), &maps, rules).unwrap()
+}
+
+#[test]
+fn a_centerline_longer_than_its_single_face_keeps_its_own_sections() {
+    // HEC-RAS 7.0.2, 6.6 and 6.4.1 all take this: the face runs from 200 to 250 ft, the centerline
+    // from 190 to 265 ft. The approach sections have the length of the centerline.
+    for rules in [HECRAS_7, HECRAS_6] {
+        let layout = on_one_face(&[[190.0, 300.0], [265.0, 300.0]], rules);
+        let section = |row: usize| -> Vec<Section> {
+            [(3, [0.0, 10.0]), (4, [10.0, 60.0]), (5, [60.0, 75.0])]
+                .map(|(column, station)| Section {
+                    cell: GRID.cell(column, row),
+                    station,
+                })
+                .to_vec()
+        };
+        assert_eq!(layout.upstream, section(5), "{rules:?}");
+        assert_eq!(layout.downstream, section(6), "{rules:?}");
+        assert_eq!(layout.deck, [GRID.cell(4, 5), GRID.cell(4, 6)], "{rules:?}");
+        assert_eq!(layout.faces, [GRID.horizontal(4, 6)], "{rules:?}");
+    }
+}
+
+#[test]
+fn a_centerline_shorter_than_its_single_face_or_beside_it_is_derived() {
+    let face = [GRID.horizontal(4, 6)];
+    let short = on_one_face(&[[210.0, 300.0], [240.0, 300.0]], HECRAS_7);
+    assert_eq!(short.faces, face);
+    assert_eq!(short.upstream.len(), 1);
+    assert_eq!(short.upstream[0].station, [0.0, 30.0]);
+    let beside = on_one_face(&[[200.5, 303.0], [249.5, 303.0]], HECRAS_7);
+    assert_eq!(beside.faces, face);
+    assert_eq!(beside.upstream[0].cell, GRID.cell(4, 5));
 }
 
 #[test]
@@ -325,7 +441,7 @@ fn bent_faces_cut_the_section_where_they_are() {
     };
     let faces = GRID.chain(6, 3..6);
     let upstream = |mesh: &MeshArrays| {
-        derive(mesh, &deck, &faces, &straight_maps()).map(|layout| layout.upstream)
+        derive(mesh, &deck, &faces, &straight_maps(), HECRAS_7).map(|layout| layout.upstream)
     };
     assert_eq!(upstream(&mesh), Ok(sections(0)));
     // A face between two of its cells that bends 10 ft into the second one.
@@ -373,18 +489,18 @@ fn cells_on_both_sides_are_refused_by_number() {
     faces[1].tailwater_cell = first;
     let expected = format!("cells on both the upstream and the downstream side: {first}, {last}");
     let mesh = GRID.mesh();
-    let layout = derive(&mesh, &deck, &faces, &straight_maps());
+    let layout = derive(&mesh, &deck, &faces, &straight_maps(), HECRAS_7);
     assert_eq!(error(layout), expected);
     let members = GRID.cells(5..7, 3..6).into_iter().collect();
-    let footprint = footprint(&mesh, &deck, &faces, &straight_maps(), &members);
+    let footprint = footprint(&mesh, &deck, &faces, &straight_maps(), &members, HECRAS_7);
     assert_eq!(footprint, Err(expected));
 }
 
 #[test]
-fn a_cell_that_reaches_both_approach_sections_is_refused() {
+fn a_cell_that_reaches_both_approach_sections_is_refused_under_the_70_rules_only() {
     // One cell of the row below the centerline reaches into the row above it, where the
     // downstream section runs 35 ft above the centerline.
-    let answer = |reach: &[Point]| {
+    let answer = |reach: &[Point], rules: RuleSet| {
         let mut mesh = GRID.mesh();
         let ends = [[200.0, 300.0], [250.0, 300.0]];
         let face = [&ends[..1], reach, &ends[1..]].concat();
@@ -394,14 +510,19 @@ fn a_cell_that_reaches_both_approach_sections_is_refused() {
             width: 20.0,
             upstream_distance: 25.0,
         };
-        derive(&mesh, &deck, &GRID.chain(6, 3..6), &straight_maps())
+        derive(&mesh, &deck, &GRID.chain(6, 3..6), &straight_maps(), rules)
     };
     let shared = GRID.cell(4, 5);
-    assert!(answer(&[[230.0, 330.0]]).is_ok());
+    assert!(answer(&[[230.0, 330.0]], HECRAS_7).is_ok());
     // Touched at one point, and crossed.
     for reach in [&[[230.0, 335.0]][..], &[[200.0, 340.0], [250.0, 340.0]]] {
-        let message = error(answer(reach));
+        let message = error(answer(reach, HECRAS_7));
         assert!(message.ends_with(&format!("side: {shared}")), "{message}");
+    }
+    // HEC-RAS 6.6 keeps the crossing cell in both lists, each with its own interval.
+    let layout = answer(&[[200.0, 340.0], [250.0, 340.0]], HECRAS_6).unwrap();
+    for section in [&layout.upstream, &layout.downstream] {
+        assert!(section.iter().any(|s| s.cell == shared), "{section:?}");
     }
 }
 
@@ -416,7 +537,13 @@ fn a_headwater_cell_left_of_the_centerline_is_refused() {
     for face in &mut faces {
         std::mem::swap(&mut face.headwater_cell, &mut face.tailwater_cell);
     }
-    let message = error(derive(&GRID.mesh(), &deck, &faces, &straight_maps()));
+    let message = error(derive(
+        &GRID.mesh(),
+        &deck,
+        &faces,
+        &straight_maps(),
+        HECRAS_7,
+    ));
     assert!(message.contains("not right of the centerline"));
 }
 

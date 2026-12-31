@@ -1,17 +1,22 @@
 //! Bridge layout for a geometry without the `2DBR *` tables (HEC-RAS 6.4.1 writes none), and the
-//! footprint faces for one with the HEC-RAS 6.6 tables, whose `2DBR Faces` follow another rule.
+//! footprint faces for one with the tables of the other rule set, whose `2DBR Faces` follow
+//! another rule.
 //!
-//! The rules below reproduce the tables HEC-RAS 7.0.2 writes; `docs/2d-bridges.md` has the
+//! The rules below reproduce the tables HEC-RAS 7.0.2 and 6.6 write; `docs/2d-bridges.md` has the
 //! evidence. Every case outside that evidence is an error, never a guess.
 //!
 //! - An approach section is the structure centerline offset by half the deck width plus the
 //!   upstream distance, cut where it crosses cell boundaries.
 //! - A deck cell has its center between the two deck edges (the centerline offset by half the
-//!   deck width), or touches a centerline face.
-//! - A footprint face separates two deck cells, or bounds one deck cell and has its face center
-//!   within 1.02 half widths of the centerline.
+//!   deck width), or touches a centerline face. In 6.6 the latter must also extend into the
+//!   authored span on a straight bridge.
+//! - A 7.0 footprint face separates two deck cells, or bounds one deck cell and has its face
+//!   center within 1.02 half widths of the centerline.
+//! - The 6.6 footprint is the centerline faces and every face of each cell whose center is between
+//!   the two deck edges.
 
 use super::CenterlineFace;
+use fast_unsteady_bundle::ruleset::RuleSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Point = [f64; 2];
@@ -36,7 +41,7 @@ const ALONG: f64 = 1e-8;
 /// The `Connectivity Stationing Maps` of one `Conn  32` execution record.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StationMaps {
-    /// Station of each centerline face point along the centerline.
+    /// Station along the chain, measured from its first face point.
     pub faces: Vec<f64>,
     /// Lengths of the upstream approach section, the two deck edges and the downstream section.
     pub lengths: [f64; 4],
@@ -55,6 +60,11 @@ pub(super) struct MeshArrays {
 }
 
 impl MeshArrays {
+    /// Distance between the two face points of a face.
+    fn face_length(&self, face: usize) -> f64 {
+        path_length(&self.face_points[face].map(|point| self.points[point]))
+    }
+
     /// Corners of a cell in ring order.
     fn outline(&self, cell: usize) -> Vec<Point> {
         let mut outline = Vec::new();
@@ -100,6 +110,7 @@ pub(super) fn derive(
     deck: &Deck<'_>,
     faces: &[CenterlineFace],
     maps: &StationMaps,
+    rules: RuleSet,
 ) -> Result<Layout, String> {
     let line = deck.centerline;
     let half = half_width(deck)?;
@@ -109,7 +120,7 @@ pub(super) fn derive(
             deck.upstream_distance
         ));
     }
-    check_centerline(mesh, line, half, faces, maps)?;
+    check_centerline(mesh, line, faces, maps)?;
 
     let approach = half + deck.upstream_distance;
     let [us_section, us_edge, ds_edge, ds_section] =
@@ -131,43 +142,104 @@ pub(super) fn derive(
 
     let upstream = sample(mesh, &us_section, "upstream")?;
     let downstream = sample(mesh, &ds_section, "downstream")?;
-    // The cells a section only touches are not in its list, but count as cells of its side here.
-    let side = |section: &[Section], other: &[Section], path: &[Point]| -> Vec<usize> {
-        let touched = other.iter().filter(|s| touches(mesh, s.cell, path));
-        section.iter().chain(touched).map(|s| s.cell).collect()
-    };
-    check_sides(
-        side(&upstream, &downstream, &us_section),
-        side(&downstream, &upstream, &ds_section),
-    )?;
+    if rules == RuleSet::Hecras70 {
+        // The cells a section only touches are not in its list, but count as cells of its side here.
+        let side = |section: &[Section], other: &[Section], path: &[Point]| -> Vec<usize> {
+            let touched = other.iter().filter(|s| touches(mesh, s.cell, path));
+            section.iter().chain(touched).map(|s| s.cell).collect()
+        };
+        check_sides(
+            side(&upstream, &downstream, &us_section),
+            side(&downstream, &upstream, &ds_section),
+        )?;
+    }
 
-    let mut outline = us_edge;
-    outline.extend(ds_edge.into_iter().rev());
     let mut members: BTreeSet<usize> = faces
         .iter()
         .flat_map(|face| [face.headwater_cell, face.tailwater_cell])
         .collect();
-    let bounds = Bounds::of(&outline);
-    for cell in 0..mesh.cell_faces.len() {
-        let center = mesh.centers[cell];
-        if members.contains(&cell) || !bounds.contains(center, EDGE_TIE) {
-            continue;
+    let faces = match rules {
+        RuleSet::Hecras70 => {
+            members.extend(centered_cells(mesh, us_edge, ds_edge, &members)?);
+            band_faces(mesh, line, half, &members)?
         }
-        if boundary_distance(&outline, center) < EDGE_TIE {
-            return Err(format!("the center of cell {cell} is on a deck edge"));
+        RuleSet::Hecras66 => {
+            let centered = centered_cells(mesh, us_edge, ds_edge, &BTreeSet::new())?;
+            let footprint = centered_faces(mesh, faces, &centered)?;
+            // A snapped end face can have a neighbour wholly beyond the authored span.
+            // Native 6.6 keeps that face for drag and discharge but omits the cell from
+            // 2DBR Cells. The test is longitudinal, independent of the deck width.
+            if let &[start, end] = line {
+                members.retain(|&cell| overlaps_span(&mesh.outline(cell), start, end));
+            }
+            members.extend(centered);
+            footprint
         }
-        if inside(&outline, center) {
-            members.insert(cell);
-        }
-    }
-
-    let faces = band_faces(mesh, line, half, &members)?;
+    };
     Ok(Layout {
         upstream,
         downstream,
         deck: members.into_iter().collect(),
         faces,
     })
+}
+
+fn overlaps_span(outline: &[Point], start: Point, end: Point) -> bool {
+    let axis = sub(end, start);
+    outline.iter().any(|&p| dot(sub(p, start), axis) > 0.0)
+        && outline.iter().any(|&p| dot(sub(p, end), axis) < 0.0)
+}
+
+/// The cells with their center between the two deck edges. Those of `known` are left out: they are
+/// deck cells wherever their center is.
+fn centered_cells(
+    mesh: &MeshArrays,
+    us_edge: Vec<Point>,
+    ds_edge: Vec<Point>,
+    known: &BTreeSet<usize>,
+) -> Result<BTreeSet<usize>, String> {
+    let mut outline = us_edge;
+    outline.extend(ds_edge.into_iter().rev());
+    let mut centered = BTreeSet::new();
+    let bounds = Bounds::of(&outline);
+    for cell in 0..mesh.cell_faces.len() {
+        let center = mesh.centers[cell];
+        if known.contains(&cell) || !bounds.contains(center, EDGE_TIE) {
+            continue;
+        }
+        if boundary_distance(&outline, center) < EDGE_TIE {
+            return Err(format!("the center of cell {cell} is on a deck edge"));
+        }
+        if inside(&outline, center) {
+            centered.insert(cell);
+        }
+    }
+    Ok(centered)
+}
+
+/// The HEC-RAS 6.6 footprint: the centerline faces and every face of the `centered` cells.
+fn centered_faces(
+    mesh: &MeshArrays,
+    centerline: &[CenterlineFace],
+    centered: &BTreeSet<usize>,
+) -> Result<Vec<usize>, String> {
+    let mut footprint: BTreeSet<usize> = centerline.iter().map(|face| face.face).collect();
+    for &cell in centered {
+        for &(face, _) in &mesh.cell_faces[cell] {
+            if mesh.face_cells[face]
+                .iter()
+                .any(|&c| c >= mesh.cell_faces.len())
+            {
+                return Err(perimeter_face(face, cell));
+            }
+            footprint.insert(face);
+        }
+    }
+    Ok(footprint.into_iter().collect())
+}
+
+fn perimeter_face(face: usize, cell: usize) -> String {
+    format!("perimeter face {face} of cell {cell} is in the bridge footprint")
 }
 
 /// No cell may be on both sides of a bridge: HEC-RAS 7.0.2 stops on such a geometry.
@@ -197,9 +269,10 @@ pub(super) fn footprint(
     faces: &[CenterlineFace],
     maps: &StationMaps,
     members: &BTreeSet<usize>,
+    rules: RuleSet,
 ) -> Result<Vec<usize>, String> {
     let half = half_width(deck)?;
-    check_centerline(mesh, deck.centerline, half, faces, maps)?;
+    check_centerline(mesh, deck.centerline, faces, maps)?;
     if let Some(cell) = faces
         .iter()
         .flat_map(|face| [face.headwater_cell, face.tailwater_cell])
@@ -207,7 +280,14 @@ pub(super) fn footprint(
     {
         return Err(format!("centerline cell {cell} is not a deck cell"));
     }
-    band_faces(mesh, deck.centerline, half, members)
+    match rules {
+        RuleSet::Hecras70 => band_faces(mesh, deck.centerline, half, members),
+        RuleSet::Hecras66 => {
+            let edge = |distance| offset(deck.centerline, distance);
+            let centered = centered_cells(mesh, edge(-half)?, edge(half)?, &BTreeSet::new())?;
+            centered_faces(mesh, faces, &centered)
+        }
+    }
 }
 
 fn half_width(deck: &Deck<'_>) -> Result<f64, String> {
@@ -232,9 +312,7 @@ fn band_faces(
             let within =
                 sides.iter().all(|c| members.contains(c)) || in_band(mesh, line, half, face)?;
             if within && sides.iter().any(|&c| c >= mesh.cell_faces.len()) {
-                return Err(format!(
-                    "perimeter face {face} of cell {cell} is in the bridge footprint"
-                ));
+                return Err(perimeter_face(face, cell));
             }
             if within {
                 footprint.insert(face);
@@ -244,12 +322,11 @@ fn band_faces(
     Ok(footprint.into_iter().collect())
 }
 
-/// The sidecar's face chain must follow the stored centerline from its start to its end, with the
-/// headwater cells on the right.
+/// The sidecar's face chain must have the lengths of the mesh and run in the direction of the
+/// stored centerline, with the headwater cells on the right.
 fn check_centerline(
     mesh: &MeshArrays,
     line: &[Point],
-    half: f64,
     faces: &[CenterlineFace],
     maps: &StationMaps,
 ) -> Result<(), String> {
@@ -272,22 +349,46 @@ fn check_centerline(
             chain.len()
         ));
     }
-    let tolerance = STATION_TOLERANCE.max(0.02 * half);
-    for (&point, &stored) in chain.iter().zip(&maps.faces) {
-        let (distance, station) = project(line, mesh.points[point]);
-        if distance > tolerance || (station - stored).abs() > tolerance {
+    // The sidecar counts stations along the faces from the first face point. HEC-RAS takes the
+    // faces between the face points nearest to the two ends of the centerline, so the chain can be
+    // shorter than the centerline (down to a single face), start inside it and lie beside it.
+    let mut station = 0.0;
+    for (i, &stored) in maps.faces.iter().enumerate() {
+        if i > 0 {
+            station += mesh.face_length(faces[i - 1].face);
+        }
+        if (station - stored).abs() > STATION_TOLERANCE {
             return Err(format!(
-                "face point {point} is at station {station:.3} and {distance:.3} ft from the \
-                 centerline, but at station {stored} in the execution sidecar"
+                "face point {} is at station {station:.3} along the centerline faces, but at \
+                 station {stored} in the execution sidecar",
+                chain[i]
             ));
         }
     }
-    let total = path_length(line);
-    if maps.faces[0].abs() > tolerance || (maps.faces[faces.len()] - total).abs() > tolerance {
+    let ends = [chain[0], chain[faces.len()]].map(|point| project(line, mesh.points[point]).1);
+    if ends[0] >= ends[1] {
         return Err(format!(
-            "the centerline faces {} to {} do not span the {total:.3} ft centerline",
+            "the centerline faces {} to {} do not follow the centerline",
             first.face, last.face
         ));
+    }
+    // A short chain must still belong to this line. A distant parallel sidecar would also
+    // have consistent face lengths and direction, but would put the drag on unrelated cells.
+    for (end, point) in [
+        (line[0], first.points[0]),
+        (line[line.len() - 1], last.points[1]),
+    ] {
+        let distance = length(sub(mesh.points[point], end));
+        if distance > STATION_TOLERANCE
+            && mesh
+                .points
+                .iter()
+                .any(|&other| length(sub(other, end)) + STATION_TOLERANCE < distance)
+        {
+            return Err(format!(
+                "face point {point} is not nearest to the centerline end"
+            ));
+        }
     }
     check_sides(
         faces.iter().map(|face| face.headwater_cell),

@@ -3447,13 +3447,15 @@ fn two_d_route(
                 same_mesh,
                 ..RouteCounts::default()
             },
-            detail: if same_mesh != 0 {
-                format!(
-                    "one 2D flow area with {bridges} mode-32 SA/2D bridge(s) and {same_mesh} \
-                     same-mesh SA/2D connection(s)"
-                )
-            } else {
-                format!("one 2D flow area with {bridges} mode-32 SA/2D bridge(s)")
+            detail: {
+                let mut detail = format!("one 2D flow area with {bridges} mode-32 SA/2D bridge(s)");
+                if same_mesh != 0 {
+                    detail += &format!(" and {same_mesh} same-mesh SA/2D connection(s)");
+                }
+                for note in model.shared_bridge_cells() {
+                    detail += &format!("; {note}");
+                }
+                detail
             },
         }));
     }
