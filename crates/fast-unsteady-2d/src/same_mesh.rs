@@ -1149,7 +1149,12 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
         if !gated {
             let at_perimeter = row.use_2d_for_overflow == Some(0.0)
                 && reasons.is_empty()
-                && ends_on_perimeter(bundle, i, &row.name, &item[3])?;
+                && ends_on_perimeter(bundle, i, &row.name, &item[3]).unwrap_or_else(|error| {
+                    // A bad sidecar disqualifies this connection even with the opt-in.
+                    // Keep the refusal in the capability report with the other reasons.
+                    reasons.push(error);
+                    false
+                });
             opt_in_reason = opt_in_reason.or(ungated_reason(
                 &row,
                 plan_gap,

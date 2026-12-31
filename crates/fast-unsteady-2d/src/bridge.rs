@@ -7,8 +7,8 @@
 
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage;
-use fast_unsteady_bundle::{Bundle, hdf::H5};
-use fast_unsteady_fd1d::structure_rating::{RatingFamily, read_families};
+use fast_unsteady_bundle::{Bundle, hdf::H5, ruleset::RuleSet};
+use fast_unsteady_fd1d::structure_rating::{RatingFamily, read_family_tables};
 use fast_unsteady_results::twod::{BridgeSample, BridgeSeries};
 use std::collections::BTreeSet;
 
@@ -54,6 +54,16 @@ pub fn refusal_details(bundle: &Bundle) -> Result<Vec<String>, String> {
             )
         })
         .collect())
+}
+
+/// The bridges with cells on both of their sides, each with those cells, in a plan that runs under
+/// the HEC-RAS 6.6 rules. Empty where the bridges cannot be read: the model names the reason.
+pub fn shared_cells_66(bundle: &Bundle) -> Vec<String> {
+    if bundle.summary.ruleset != Some(RuleSet::Hecras66) {
+        return Vec::new();
+    }
+    let bridges = Bridge::read_all(bundle).unwrap_or_default();
+    bridges.iter().filter_map(Bridge::shared_cells).collect()
 }
 
 /// One stage sample interval along an outside bridge cross section.
@@ -110,8 +120,8 @@ pub struct Bridge {
 enum LayoutTables {
     /// All six, as HEC-RAS 7.0 writes them.
     Complete,
-    /// Without the deck edge faces, as HEC-RAS 6.6 writes them. Its `2DBR Faces` are not the
-    /// footprint of the 7.0 rule set, which is derived instead.
+    /// Without the deck edge faces, as HEC-RAS 6.6 writes them. Its `2DBR Faces` are the
+    /// footprint of the 6.6 rule set; that of the 7.0 rule set is derived instead.
     WithoutEdges,
     /// None, as HEC-RAS 6.4.1 writes them.
     Absent,
@@ -134,6 +144,12 @@ struct BridgeRow {
     name: String,
     area_name: String,
     node: i64,
+}
+
+impl BridgeRow {
+    fn named(&self) -> impl Fn(String) -> String + Copy + '_ {
+        move |why| format!("{}: {why}", self.name)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +190,15 @@ impl Gains {
         blend: 0.5,
     };
 
+    /// The gains of HEC-RAS 6.6: 0.5, 3 and 1, rate smoothing 0.1 and no error blend.
+    const HECRAS_66: Self = Self {
+        proportional: 0.5,
+        integral: 3.0,
+        derivative: 1.0,
+        smoothing: 0.1,
+        blend: 1.0,
+    };
+
     /// `FAST_UNSTEADY_BRIDGE_PID=kp:ki:kd:smoothing:blend` (qualification knob, unset by
     /// default; `,` also separates) replaces the gains; any other value keeps `default` and
     /// says so.
@@ -208,13 +233,31 @@ impl Controller {
         self.advance_with(Gains::DIFFUSION_WAVE, discharge, error, seconds);
     }
 
+    #[cfg(test)]
     fn advance_with(&mut self, gains: Gains, discharge: f32, error: f64, seconds: f64) {
+        self.advance_within(gains, f64::INFINITY, discharge, error, seconds);
+    }
+
+    /// As [`Self::advance_with`], with the drag changed by at most `share` of itself.
+    fn advance_within(
+        &mut self,
+        gains: Gains,
+        share: f64,
+        discharge: f32,
+        error: f64,
+        seconds: f64,
+    ) {
         let error = (1.0 - gains.blend) * self.error + gains.blend * error;
         let rate = ((error - self.error) / seconds) * gains.smoothing
             + (1.0 - gains.smoothing) * self.rate;
         let proportional = gains.proportional * rate;
         let derivative = ((rate - self.rate) * gains.derivative) / seconds;
         let drag = self.drag + ((proportional + gains.integral * error) + derivative) * seconds;
+        let drag = if share.is_finite() {
+            drag.clamp(self.drag * (1.0 - share), self.drag * (1.0 + share))
+        } else {
+            drag
+        };
         *self = if drag < 1.0 || discharge.abs() < 1e-6_f32 {
             Self::default()
         } else {
@@ -223,18 +266,16 @@ impl Controller {
     }
 }
 
-/// The headwater the drag controller aims at: the largest of the free-flow headwater, the
-/// tailwater and the in-range submerged headwater. With `direct` (opt-in, assumption) it is the
-/// rating lookup's value as it is.
+/// The target stage is read from the single-precision family in both releases.
 fn rated_headwater(rating: &RatingFamily, flow: f32, tailwater: f32, lookup: Lookup) -> f32 {
-    let direct = || rating.direct_headwater(flow, tailwater);
-    let rated = rating.free_headwater(flow).0.max(tailwater);
+    let rated = || rating.free_headwater(flow).0.max(tailwater);
     match lookup {
-        Lookup::Direct => direct(),
-        Lookup::MaxDirect => rated.max(direct()),
+        Lookup::Hecras66 => rating.hecras66_bridge_headwater(flow, tailwater),
+        Lookup::Direct => rating.direct_headwater(flow, tailwater),
+        Lookup::MaxDirect => rated().max(rating.direct_headwater(flow, tailwater)),
         Lookup::Max => rating
             .submerged_headwater(flow, tailwater)
-            .map_or(rated, |submerged| rated.max(submerged.elevation)),
+            .map_or_else(rated, |submerged| rated().max(submerged.elevation)),
     }
 }
 
@@ -248,6 +289,8 @@ enum Lookup {
     /// The largest of the free-flow headwater, the tailwater and the lookup's value, which
     /// extrapolates the outer curve pairs outside the tailwater range.
     MaxDirect,
+    /// The lookup of HEC-RAS 6.6 ([`RatingFamily::hecras66_bridge_headwater`]).
+    Hecras66,
 }
 
 impl Lookup {
@@ -267,41 +310,88 @@ impl Lookup {
     }
 }
 
+/// How a HEC-RAS release runs the drag controller. The figures are measured on the drag and error
+/// native writes at every step (docs/2d-bridges.md).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Rules {
+    gains: Gains,
+    lookup: Lookup,
+    /// The largest change of the drag in one step, as a share of the drag.
+    share: f64,
+    /// The controller stays reset while the headwater is below the free-flow curve's zero-flow
+    /// stage (on the 7.0.2 p05 bridge fixture no native row has a live controller there).
+    resets_below_curve: bool,
+    /// A saved row has the stages and flow at the start of the step that ends at its time, as the
+    /// controller read them. Otherwise it has those at its own time.
+    saves_step_start: bool,
+    /// Under 7.0 the measured headwater is rounded to single precision before subtraction.
+    /// In 6.6 the sum of the saved headwater and Error HW rounds to the single-precision
+    /// rating, but the error itself retains the low bits of the measured stage.
+    round_headwater: bool,
+}
+
+impl Rules {
+    fn of(rules: RuleSet) -> Self {
+        match rules {
+            RuleSet::Hecras70 => Self {
+                gains: Gains::from_env(Gains::DIFFUSION_WAVE),
+                lookup: Lookup::from_env(Lookup::Direct),
+                share: f64::INFINITY,
+                resets_below_curve: true,
+                saves_step_start: false,
+                round_headwater: true,
+            },
+            RuleSet::Hecras66 => Self {
+                gains: Gains::from_env(Gains::HECRAS_66),
+                lookup: Lookup::from_env(Lookup::Hecras66),
+                share: 0.1,
+                resets_below_curve: false,
+                saves_step_start: true,
+                round_headwater: false,
+            },
+        }
+    }
+
+    fn advance(self, state: &mut Controller, bridge: &Bridge, now: &Measured, seconds: f64) {
+        let flow = now.flow as f32;
+        let headwater = if self.round_headwater {
+            f64::from(now.headwater as f32)
+        } else {
+            now.headwater
+        };
+        let start = bridge.rating.free_flow().first();
+        if self.resets_below_curve
+            && start.is_some_and(|point| headwater < f64::from(point.headwater))
+        {
+            *state = Controller::default();
+            return;
+        }
+        let rated = rated_headwater(
+            &bridge.rating,
+            flow.abs(),
+            now.tailwater as f32,
+            self.lookup,
+        );
+        let error = f64::from(rated) - headwater;
+        state.advance_within(self.gains, self.share, flow, error, seconds);
+    }
+}
+
 /// One independently initialized bridge set for a DW run.
 pub(crate) struct DwBridges<'a> {
     bridges: &'a [Bridge],
     controllers: Vec<Controller>,
     drag: Vec<(usize, f64)>,
-    lookup: Lookup,
-    gains: Gains,
+    rules: Rules,
+    /// The rows of the last step's start, under the rules that save them.
+    step_start: Vec<BridgeSample>,
 }
 
 impl<'a> DwBridges<'a> {
-    pub(crate) fn validate(area: &FlowArea, bridges: &[Bridge]) -> Result<(), String> {
-        let mut seen = BTreeSet::new();
-        for bridge in bridges {
-            if bridge.area != 0 || bridge.upstream.is_empty() || bridge.downstream.is_empty() {
-                return Err(format!(
-                    "{}: expected two nonempty bridge approach sections",
-                    bridge.name
-                ));
-            }
-            for &face in &bridge.faces {
-                if area.mesh.boundary_cell(face).is_some() || !seen.insert(face) {
-                    return Err(format!(
-                        "{}: bridge face {face} must be a unique interior face",
-                        bridge.name
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn new(bridges: &'a [Bridge]) -> Self {
+    pub(crate) fn new(bridges: &'a [Bridge], rules: RuleSet) -> Self {
         Self {
-            lookup: Lookup::from_env(Lookup::Direct),
-            gains: Gains::from_env(Gains::DIFFUSION_WAVE),
+            rules: Rules::of(rules),
+            step_start: Vec::new(),
             bridges,
             controllers: bridges.iter().map(|_| Controller::default()).collect(),
             drag: Vec::with_capacity(bridges.iter().map(|bridge| bridge.faces.len()).sum()),
@@ -316,25 +406,12 @@ impl<'a> DwBridges<'a> {
         seconds: f64,
     ) -> &[(usize, f64)] {
         self.drag.clear();
+        self.step_start.clear();
         for (bridge, state) in self.bridges.iter().zip(&mut self.controllers) {
-            let Measured {
-                flow: q,
-                headwater,
-                tailwater,
-            } = measure(area, bridge, stages, discharges);
-            // Below the free-flow curve's zero-flow stage the controller stays reset (on the
-            // 7.0.2 p05 bridge fixture no native row has a live controller there).
-            let below_curve = bridge
-                .rating
-                .free_flow()
-                .first()
-                .is_some_and(|point| headwater < point.headwater);
-            if below_curve {
-                *state = Controller::default();
-            } else {
-                let rated = rated_headwater(&bridge.rating, q.abs(), tailwater, self.lookup);
-                let error = f64::from(rated) - f64::from(headwater);
-                state.advance_with(self.gains, q, error, seconds);
+            let now = measure(area, bridge, stages, discharges);
+            self.rules.advance(state, bridge, &now, seconds);
+            if self.rules.saves_step_start {
+                self.step_start.push(sample(bridge, state, &now, stages));
             }
             if state.drag > 1.0 {
                 let roughness_factor = state.drag.sqrt();
@@ -371,53 +448,60 @@ impl<'a> DwBridges<'a> {
     }
 
     /// One saved row per bridge: the sampling-cell water surfaces, the measured flow and
-    /// stages of the current state, and the controller's drag factor and filtered error.
+    /// stages, and the controller's drag factor and error. The state is the current one, or that at
+    /// the start of the last step under the rules that save it.
     pub(crate) fn samples(
         &self,
         area: &FlowArea,
         stages: &[f64],
         discharges: &[f64],
     ) -> Vec<BridgeSample> {
-        let cells = |section: &[SampleCell]| -> Vec<f32> {
-            section.iter().map(|s| stages[s.cell] as f32).collect()
-        };
+        if !self.step_start.is_empty() {
+            return self.step_start.clone();
+        }
         self.bridges
             .iter()
             .zip(&self.controllers)
             .map(|(bridge, state)| {
-                let Measured {
-                    flow,
-                    headwater,
-                    tailwater,
-                } = measure(area, bridge, stages, discharges);
-                // Native reports no head loss at a near-zero flow (SWE-ELM swebr row 279:
-                // 1.5e-9 cfs, head loss 0).
-                let head_loss = if flow.abs() < 1e-6 {
-                    0.0
-                } else {
-                    headwater - tailwater
-                };
-                BridgeSample {
-                    upstream: cells(&bridge.upstream),
-                    downstream: cells(&bridge.downstream),
-                    variables: [
-                        flow,
-                        headwater,
-                        tailwater,
-                        head_loss,
-                        state.drag as f32,
-                        state.error as f32,
-                    ],
-                }
+                let now = measure(area, bridge, stages, discharges);
+                sample(bridge, state, &now, stages)
             })
             .collect()
     }
 }
 
+/// The saved row of one bridge.
+fn sample(bridge: &Bridge, state: &Controller, now: &Measured, stages: &[f64]) -> BridgeSample {
+    let cells = |section: &[SampleCell]| -> Vec<f32> {
+        section.iter().map(|s| stages[s.cell] as f32).collect()
+    };
+    let [flow, headwater, tailwater] =
+        [now.flow, now.headwater, now.tailwater].map(|value| value as f32);
+    // Native reports no head loss at a near-zero flow (SWE-ELM swebr row 279:
+    // 1.5e-9 cfs, head loss 0).
+    let head_loss = if flow.abs() < 1e-6 {
+        0.0
+    } else {
+        headwater - tailwater
+    };
+    BridgeSample {
+        upstream: cells(&bridge.upstream),
+        downstream: cells(&bridge.downstream),
+        variables: [
+            flow,
+            headwater,
+            tailwater,
+            head_loss,
+            state.drag as f32,
+            state.error as f32,
+        ],
+    }
+}
+
 struct Measured {
-    flow: f32,
-    headwater: f32,
-    tailwater: f32,
+    flow: f64,
+    headwater: f64,
+    tailwater: f64,
 }
 
 /// Bridge flow (positive from headwater to tailwater across the centerline) and the higher and
@@ -431,7 +515,7 @@ fn measure(area: &FlowArea, bridge: &Bridge, stages: &[f64], discharges: &[f64])
         } else {
             sum - flow
         }
-    }) as f32;
+    });
     let upstream = approach_stage(area, &bridge.upstream, stages);
     let downstream = approach_stage(area, &bridge.downstream, stages);
     Measured {
@@ -441,7 +525,7 @@ fn measure(area: &FlowArea, bridge: &Bridge, stages: &[f64], discharges: &[f64])
     }
 }
 
-fn approach_stage(area: &FlowArea, section: &[SampleCell], stages: &[f64]) -> f32 {
+fn approach_stage(area: &FlowArea, section: &[SampleCell], stages: &[f64]) -> f64 {
     let mut minimum = f64::INFINITY;
     let mut weighted = 0.0;
     let mut total = 0.0;
@@ -458,15 +542,21 @@ fn approach_stage(area: &FlowArea, section: &[SampleCell], stages: &[f64]) -> f3
         total += weight;
         minimum = minimum.min(stage);
     }
-    (if total < 1e-6 {
+    if total < 1e-6 {
         minimum
     } else {
         weighted / total
-    }) as f32
+    }
 }
 
 impl Bridge {
-    /// Read the native rating-curve form, in structure-table order.
+    /// The bridge and its cells on both the upstream and the downstream side, or `None`.
+    pub(crate) fn shared_cells(&self) -> Option<String> {
+        shared_cells(&self.name, &self.upstream, &self.downstream)
+    }
+
+    /// Read the native rating-curve form, in structure-table order. Every bridge is read before
+    /// an error is returned, and the error names each bridge that cannot run.
     pub fn read_all(bundle: &Bundle) -> Result<Vec<Self>, String> {
         let h = &bundle.h5;
         if !h.exists(ATTRIBUTES)? {
@@ -491,14 +581,47 @@ impl Bridge {
             return Ok(Vec::new());
         }
 
-        let areas = h.compound_strings(AREAS, &["Name"])?;
-        let cell_counts = h.compound_number(AREAS, "Cell Count")?;
-        let nodes = h.compound_number(ATTRIBUTES, "SNN ID")?;
-        let mut rows = Vec::with_capacity(selected.len());
-        for (id, fields) in selected {
+        // A shared input can fail before any one layout is read.
+        let all = |why: String| {
+            let names: Vec<_> = selected
+                .iter()
+                .map(|(_, fields)| fields[6].as_str())
+                .collect();
+            format!("{}: {why}", names.join(", "))
+        };
+        let areas = h.compound_strings(AREAS, &["Name"]).map_err(all)?;
+        let cell_counts = h.compound_number(AREAS, "Cell Count").map_err(all)?;
+        let nodes = h.compound_number(ATTRIBUTES, "SNN ID").map_err(all)?;
+        let total = selected.len();
+        let mut families = read_family_tables(bundle).map_err(|e| all(e.detail))?;
+        let sidecar = &bundle.summary.execution_sidecar.path;
+        let text = std::fs::read(sidecar).map_err(|e| all(format!("execution sidecar: {e}")))?;
+        let text = String::from_utf8_lossy(&text);
+        let tables = layout_tables(|table| h.exists(&format!("{ROOT}/{table}")));
+        let rules = bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70);
+        static NOTE: std::sync::Once = std::sync::Once::new();
+        let derived = match tables {
+            Err(_) => None,
+            Ok(tables) if stored_layout(tables, rules) => None,
+            Ok(LayoutTables::Absent) => Some("layout"),
+            Ok(LayoutTables::Complete | LayoutTables::WithoutEdges) => Some("footprint faces"),
+        };
+        if let Some(part) = derived {
+            NOTE.call_once(|| {
+                eprintln!(
+                    "fast-unsteady: the geometry lacks 2DBR tables of {}: deriving the {part} \
+                     of its 2D bridges from the mesh and the execution sidecar",
+                    rules.label()
+                );
+            });
+        }
+        let mut meshes = derived::Meshes::default();
+        let bridges = selected.into_iter().map(|(id, fields)| {
             let [_, _, us_type, area_name, ds_type, ds_area, name]: [String; 7] = fields
                 .try_into()
                 .map_err(|_| "incomplete bridge attribute row")?;
+            let path = format!("{ROOT}/Property Tables/{area_name}, {name}");
+            let family = families.remove(&path);
             if us_type != "2D" || ds_type != "2D" || area_name != ds_area {
                 return Err(format!(
                     "{name}: rating-curve bridge must be internal to one mesh"
@@ -512,81 +635,116 @@ impl Bridge {
             if node <= 0 || node as f64 != nodes[id] {
                 return Err(format!("{name}: invalid SNN ID {}", nodes[id]));
             }
-            rows.push(BridgeRow {
+            let row = BridgeRow {
                 id,
                 mesh,
                 name,
                 area_name,
                 node,
-            });
-        }
-
-        let mut families = read_families(bundle).map_err(|e| e.detail)?;
-        let sidecar = &bundle.summary.execution_sidecar.path;
-        let text = std::fs::read(sidecar).map_err(|e| format!("{}: {e}", sidecar.display()))?;
-        let text = String::from_utf8_lossy(&text);
-        let tables = layout_tables(|table| h.exists(&format!("{ROOT}/{table}")))?;
-        static NOTE: std::sync::Once = std::sync::Once::new();
-        let derived = match tables {
-            LayoutTables::Complete => None,
-            LayoutTables::WithoutEdges => Some("footprint faces"),
-            LayoutTables::Absent => Some("layout"),
-        };
-        if let Some(part) = derived {
-            NOTE.call_once(|| {
-                eprintln!(
-                    "fast-unsteady: the geometry lacks 2DBR tables of HEC-RAS 7.0: deriving the {part} \
-                     of its 2D bridges from the mesh and the execution sidecar"
-                );
-            });
-        }
-        let mut meshes = derived::Meshes::default();
-        rows.into_iter()
-            .map(|row| {
-                let path = format!("{ROOT}/Property Tables/{}, {}", row.area_name, row.name);
-                let attributes = h.attrs(&path)?;
-                let number = attributes.get("IB Curve Number").and_then(|v| v.as_i64());
-                if attributes.get("SSN ID").and_then(|v| v.as_i64()) != Some(row.node) {
-                    return Err(format!(
-                        "{path}: SSN ID does not match bridge schematic node"
-                    ));
-                }
-                let rating = number
-                    .and_then(|key| families.remove(&key))
-                    .ok_or_else(|| format!("{path}: missing or shared IB Curve Number"))?;
-                let mesh_path = format!("Geometry/2D Flow Areas/{}", row.area_name);
-                let faces = row_count(h, &format!("{mesh_path}/Faces FacePoint Indexes"))?;
-                let points = row_count(h, &format!("{mesh_path}/FacePoints Coordinate"))?;
-                let cells = index(cell_counts[row.mesh], usize::MAX)
-                    .ok_or_else(|| format!("{}: invalid physical cell count", row.name))?;
-                let layout = if tables == LayoutTables::Complete {
-                    read_layout(h, &row, &text, cells, faces, points)?
-                } else {
-                    let mesh = meshes.get(h, &mesh_path, cells)?;
-                    derive_layout(h, &row, &text, mesh, tables)?
-                };
-                derived::check_sides(
-                    layout.upstream.iter().map(|sample| sample.cell),
-                    layout.downstream.iter().map(|sample| sample.cell),
-                )
-                .map_err(|why| format!("{}: {why}", row.name))?;
-                validate_centerline(h, &mesh_path, &row, &layout.centerline)?;
-                Ok(Self {
-                    name: row.name,
-                    structure: row.id,
-                    area: row.mesh,
-                    node_pointer: row.node,
-                    upstream: layout.upstream,
-                    downstream: layout.downstream,
-                    deck: layout.deck,
-                    centerline: layout.centerline,
-                    faces: layout.faces,
-                    upstream_edges: layout.upstream_edges,
-                    downstream_edges: layout.downstream_edges,
-                    rating,
-                })
+            };
+            let named = row.named();
+            let (number, rating) = family
+                .ok_or_else(|| named(format!("missing or shared rating table {path}")))?
+                .map_err(|e| named(e.detail))?;
+            let attributes = h.attrs(&path).map_err(named)?;
+            if attributes.get("SSN ID").and_then(|v| v.as_i64()) != Some(row.node) {
+                return Err(named(format!(
+                    "{path}: SSN ID does not match bridge schematic node"
+                )));
+            }
+            if attributes.get("IB Curve Number").and_then(|v| v.as_i64()) != Some(number) {
+                return Err(named(format!("{path}: inconsistent IB Curve Number")));
+            }
+            let tables = *tables.as_ref().map_err(|why| named(why.clone()))?;
+            let mesh_path = format!("Geometry/2D Flow Areas/{}", row.area_name);
+            let faces =
+                row_count(h, &format!("{mesh_path}/Faces FacePoint Indexes")).map_err(named)?;
+            let points =
+                row_count(h, &format!("{mesh_path}/FacePoints Coordinate")).map_err(named)?;
+            let cells = index(cell_counts[row.mesh], usize::MAX)
+                .ok_or_else(|| named("invalid physical cell count".to_owned()))?;
+            let layout = if stored_layout(tables, rules) {
+                let layout =
+                    read_layout(h, &row, &text, [cells, faces, points], rules, &mut meshes)?;
+                check_shared_cells(&row.name, &layout.upstream, &layout.downstream, rules)?;
+                layout
+            } else {
+                let mesh = meshes.get(h, &mesh_path, cells).map_err(named)?;
+                derive_layout(h, &row, &text, mesh, tables, rules)?
+            };
+            validate_faces(h, &mesh_path, &row, &layout, cells)?;
+            Ok(Self {
+                name: row.name,
+                structure: row.id,
+                area: row.mesh,
+                node_pointer: row.node,
+                upstream: layout.upstream,
+                downstream: layout.downstream,
+                deck: layout.deck,
+                centerline: layout.centerline,
+                faces: layout.faces,
+                upstream_edges: layout.upstream_edges,
+                downstream_edges: layout.downstream_edges,
+                rating,
             })
-            .collect()
+        });
+        // Keep good layouts until we have checked for face collisions, even if another
+        // bridge could not be read. Each owner of a repeated face must be named.
+        let mut read = Vec::with_capacity(total);
+        let mut failures = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        for bridge in bridges {
+            match bridge {
+                Ok(bridge) => {
+                    for &face in &bridge.faces {
+                        if !seen.insert((bridge.area, face)) {
+                            duplicates.insert((bridge.area, face));
+                        }
+                    }
+                    read.push(bridge);
+                }
+                Err(why) => failures.push(why),
+            }
+        }
+        for bridge in &read {
+            if let Some(face) = bridge
+                .faces
+                .iter()
+                .find(|&&face| duplicates.contains(&(bridge.area, face)))
+            {
+                failures.push(format!(
+                    "{}: bridge face {face} must be a unique interior face",
+                    bridge.name
+                ));
+            }
+        }
+        // A malformed property table outside the selected bridges is still a bundle error.
+        let other = families
+            .into_values()
+            .filter_map(Result::err)
+            .map(|e| e.detail);
+        let mut errors = other.collect::<Vec<_>>();
+        if let Some(why) = bridge_failures(failures, total) {
+            errors.push(why);
+        }
+        if errors.is_empty() {
+            Ok(read)
+        } else {
+            Err(errors.join("\n"))
+        }
+    }
+}
+
+/// Keep the one-bridge diagnostic intact for existing callers.
+fn bridge_failures(mut failures: Vec<String>, total: usize) -> Option<String> {
+    match failures.len() {
+        0 => None,
+        1 => failures.pop(),
+        count => Some(format!(
+            "{count} of {total} 2D bridges cannot run:\n- {}",
+            failures.join("\n- ")
+        )),
     }
 }
 
@@ -612,49 +770,160 @@ fn layout_tables(exists: impl Fn(&str) -> Result<bool, String>) -> Result<Layout
     }
 }
 
-/// The layout HEC-RAS stored in the `2DBR *` tables.
+/// Whether the stored tables are the layout of the rule set, so that nothing is derived. The
+/// `2DBR Faces` of HEC-RAS 6.6 and 7.0 are different sets.
+fn stored_layout(tables: LayoutTables, rules: RuleSet) -> bool {
+    matches!(
+        (tables, rules),
+        (LayoutTables::Complete, RuleSet::Hecras70)
+            | (LayoutTables::WithoutEdges, RuleSet::Hecras66)
+    )
+}
+
+/// A cell on both sides of a bridge. HEC-RAS 7.0.2 stops on such a geometry, and so do its rules
+/// here. HEC-RAS 6.6 computes it: the cell keeps its own interval in each approach section, so it
+/// enters both stage averages.
+fn check_shared_cells(
+    bridge: &str,
+    upstream: &[SampleCell],
+    downstream: &[SampleCell],
+    rules: RuleSet,
+) -> Result<(), String> {
+    match shared_cells(bridge, upstream, downstream) {
+        Some(why) if rules == RuleSet::Hecras70 => Err(why),
+        _ => Ok(()),
+    }
+}
+
+/// The bridge and its cells on both sides, or `None` without any.
+fn shared_cells(
+    bridge: &str,
+    upstream: &[SampleCell],
+    downstream: &[SampleCell],
+) -> Option<String> {
+    let cells = |section: &[SampleCell]| section.iter().map(|s| s.cell).collect::<Vec<_>>();
+    derived::check_sides(cells(upstream), cells(downstream))
+        .err()
+        .map(|why| format!("{bridge}: {why}"))
+}
+
+fn read_footprint(h: &H5, row: &BridgeRow, faces: usize) -> Result<Vec<usize>, String> {
+    Ok(read_members(h, row, "2DBR Faces", "Face Index", faces)?
+        .into_iter()
+        .map(|(_, face)| face)
+        .collect())
+}
+
+/// Return whether the chain also needs a geometry and stationing check.
+/// A wide deck can have more drag faces than centerline faces. The reverse was measured only
+/// for one terminal turn in 6.6. Its repeated headwater cell belongs to the deck and the new
+/// tailwater cell does not. Keep the full chain for discharge and output, including that turn.
+fn check_footprint(
+    footprint: &[usize],
+    centerline: &[CenterlineFace],
+    deck: &[DeckCell],
+    rules: RuleSet,
+) -> Result<bool, String> {
+    let stored: BTreeSet<_> = footprint.iter().copied().collect();
+    if stored.len() != footprint.len() {
+        return Err("duplicate face in 2DBR Faces".into());
+    }
+    let mut outside = centerline
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !stored.contains(&f.face));
+    let Some((i, extra)) = outside.next() else {
+        // In 6.6 a strict subset can be either a genuine wide deck or a truncated
+        // sidecar. Only the full chain can use the stored layout without checking
+        // its stationing and endpoints against the authored line.
+        return Ok(rules == RuleSet::Hecras66 && centerline.len() < stored.len());
+    };
+    let mismatch = || {
+        format!(
+            "centerline face {} in the execution sidecar is outside the 2DBR Faces footprint ({} centerline faces, {} footprint faces)",
+            extra.face,
+            centerline.len(),
+            footprint.len()
+        )
+    };
+    if rules != RuleSet::Hecras66
+        || outside.next().is_some()
+        || centerline.len() != stored.len() + 1
+        || stored.is_empty()
+        || (i != 0 && i + 1 != centerline.len())
+    {
+        return Err(mismatch());
+    }
+    let neighbor = &centerline[if i == 0 { 1 } else { i - 1 }];
+    let members: BTreeSet<_> = deck.iter().map(|d| d.cell).collect();
+    if extra.headwater_cell != neighbor.headwater_cell
+        || members.contains(&extra.tailwater_cell)
+        || centerline
+            .iter()
+            .enumerate()
+            .any(|(j, f)| j != i && f.cells().iter().any(|cell| !members.contains(cell)))
+    {
+        return Err(mismatch());
+    }
+    Ok(true)
+}
+
+/// The layout HEC-RAS stored in the `2DBR *` tables. `limits` are the cell, face and face-point
+/// counts of the mesh.
 fn read_layout(
     h: &H5,
     row: &BridgeRow,
     sidecar: &str,
-    cells: usize,
-    faces: usize,
-    points: usize,
+    limits: [usize; 3],
+    rules: RuleSet,
+    meshes: &mut derived::Meshes,
 ) -> Result<Layout, String> {
-    let footprint: Vec<usize> = read_members(h, row, "2DBR Faces", "Face Index", faces)?
-        .into_iter()
-        .map(|(_, face)| face)
-        .collect();
-    let (centerline, _) = read_centerline(sidecar, row, cells, points, footprint.len())?;
-    if centerline
-        .iter()
-        .any(|face| !footprint.contains(&face.face))
-    {
-        return Err(invalid_centerline(row));
+    let [cells, faces, points] = limits;
+    let footprint = read_footprint(h, row, faces)?;
+    let (centerline, mut rest) = read_centerline(sidecar, row, cells, points, faces)?;
+    let deck = read_deck(h, row, cells, rules)?;
+    if check_footprint(&footprint, &centerline, &deck, rules).map_err(row.named())? {
+        // An adjoining mesh face alone does not prove that the sidecar belongs to this bridge.
+        let path = format!("Geometry/2D Flow Areas/{}", row.area_name);
+        let mesh = meshes.get(h, &path, cells).map_err(row.named())?;
+        let maps = derived::read_maps(&mut rest).ok_or_else(|| {
+            format!(
+                "{}: invalid Connectivity Stationing Maps in the sidecar",
+                row.name
+            )
+        })?;
+        let line = read_structure_line(h, row).map_err(row.named())?;
+        derived::check_centerline(mesh, &line, &centerline, &maps).map_err(row.named())?;
     }
+    let edges = |table: &str| match rules {
+        RuleSet::Hecras70 => read_edges(h, row, table, faces, points),
+        RuleSet::Hecras66 => Ok(Vec::new()),
+    };
     Ok(Layout {
         upstream: read_samples(h, row, "2DBR US Cells", cells)?,
         downstream: read_samples(h, row, "2DBR DS Cells", cells)?,
-        deck: read_deck(h, row, cells)?,
-        upstream_edges: read_edges(h, row, "2DBR BU Faces", faces, points)?,
-        downstream_edges: read_edges(h, row, "2DBR BD Faces", faces, points)?,
+        deck,
+        upstream_edges: edges("2DBR BU Faces")?,
+        downstream_edges: edges("2DBR BD Faces")?,
         faces: footprint,
         centerline,
     })
 }
 
-/// The layout of a geometry without all six `2DBR *` tables ([`derived`]).
+/// The layout of a geometry whose `2DBR *` tables are not those of the rule set ([`derived`]).
 fn derive_layout(
     h: &H5,
     row: &BridgeRow,
     sidecar: &str,
     mesh: &derived::MeshArrays,
     tables: LayoutTables,
+    rules: RuleSet,
 ) -> Result<Layout, String> {
     let refuse = |why: String| {
         format!(
-            "{}: the geometry lacks 2DBR tables and the bridge layout cannot be derived: {why}",
-            row.name
+            "{}: the geometry lacks 2DBR tables of {} and the bridge layout cannot be derived: {why}",
+            row.name,
+            rules.label()
         )
     };
     if h.presents_us_customary_view() {
@@ -681,21 +950,32 @@ fn derive_layout(
         width: number("Weir Width").map_err(refuse)?,
         upstream_distance: number("Upstream Distance").map_err(refuse)?,
     };
-    if tables == LayoutTables::WithoutEdges {
+    if tables != LayoutTables::Absent {
         let cells = mesh.cell_faces.len();
-        let members = read_deck(h, row, cells)?;
+        // Report every overlap before checking whether the stored deck supports a
+        // new footprint. A shifted bridge can fail both tests at the same end face.
+        let upstream = read_samples(h, row, "2DBR US Cells", cells)?;
+        let downstream = read_samples(h, row, "2DBR DS Cells", cells)?;
+        check_shared_cells(&row.name, &upstream, &downstream, rules)?;
+        let members = read_deck(h, row, cells, rules)?;
+        // Deriving a 7.0 band must not hide a sidecar mismatch in the stored 6.6 layout.
+        if rules == RuleSet::Hecras70 {
+            let stored = read_footprint(h, row, mesh.face_points.len())?;
+            check_footprint(&stored, &centerline, &members, rules).map_err(refuse)?;
+        }
         let ids = members.iter().map(|deck| deck.cell).collect();
         return Ok(Layout {
-            upstream: read_samples(h, row, "2DBR US Cells", cells)?,
-            downstream: read_samples(h, row, "2DBR DS Cells", cells)?,
+            upstream,
+            downstream,
             deck: members,
-            faces: derived::footprint(mesh, &deck, &centerline, &maps, &ids).map_err(refuse)?,
+            faces: derived::footprint(mesh, &deck, &centerline, &maps, &ids, rules)
+                .map_err(refuse)?,
             upstream_edges: Vec::new(),
             downstream_edges: Vec::new(),
             centerline,
         });
     }
-    let layout = derived::derive(mesh, &deck, &centerline, &maps).map_err(refuse)?;
+    let layout = derived::derive(mesh, &deck, &centerline, &maps, rules).map_err(refuse)?;
     let samples = |section: Vec<derived::Section>| {
         section
             .into_iter()
@@ -743,11 +1023,12 @@ fn read_structure_line(h: &H5, row: &BridgeRow) -> Result<Vec<[f64; 2]>, String>
         .ok_or_else(invalid)
 }
 
-fn validate_centerline(
+fn validate_faces(
     h: &H5,
     mesh: &str,
     row: &BridgeRow,
-    centerline: &[CenterlineFace],
+    layout: &Layout,
+    cells: usize,
 ) -> Result<(), String> {
     for (dataset, column) in [
         (
@@ -756,12 +1037,30 @@ fn validate_centerline(
         ),
         ("Faces Cell Indexes", CenterlineFace::cells),
     ] {
-        let (shape, values) = h.i32_array(&format!("{mesh}/{dataset}"))?;
+        let (shape, values) = h
+            .i32_array(&format!("{mesh}/{dataset}"))
+            .map_err(|why| format!("{}: {why}", row.name))?;
         if shape.len() != 2 || shape[1] != 2 {
-            return Err(format!("{mesh}/{dataset}: expected index pairs"));
+            return Err(format!(
+                "{}: {mesh}/{dataset}: expected index pairs",
+                row.name
+            ));
         }
         let pairs = values.as_chunks::<2>().0;
-        for face in centerline {
+        if dataset == "Faces Cell Indexes" {
+            for &face in &layout.faces {
+                if !pairs
+                    .get(face)
+                    .is_some_and(|sides| sides.iter().all(|&cell| (cell as usize) < cells))
+                {
+                    return Err(format!(
+                        "{}: bridge face {face} must be an interior face",
+                        row.name
+                    ));
+                }
+            }
+        }
+        for face in &layout.centerline {
             let [first, second] = column(face);
             let expected = pairs.get(face.face);
             let matches = expected.is_some_and(|[a, b]| {
@@ -812,9 +1111,11 @@ fn read_members(
     upper: usize,
 ) -> Result<Vec<(usize, usize)>, String> {
     let path = format!("{ROOT}/{table}");
-    let ids = h.compound_number(&path, "Structure ID")?;
-    let meshes = h.compound_number(&path, "Mesh ID")?;
-    let values = h.compound_number(&path, column)?;
+    let ids = h
+        .compound_number(&path, "Structure ID")
+        .map_err(row.named())?;
+    let meshes = h.compound_number(&path, "Mesh ID").map_err(row.named())?;
+    let values = h.compound_number(&path, column).map_err(row.named())?;
     let members = ids
         .into_iter()
         .enumerate()
@@ -839,8 +1140,10 @@ fn read_samples(
     cells: usize,
 ) -> Result<Vec<SampleCell>, String> {
     let path = format!("{ROOT}/{table}");
-    let start = h.compound_f32(&path, "Station Start")?;
-    let end = h.compound_f32(&path, "Station End")?;
+    let start = h
+        .compound_f32(&path, "Station Start")
+        .map_err(row.named())?;
+    let end = h.compound_f32(&path, "Station End").map_err(row.named())?;
     read_members(h, row, table, "Cell Index", cells)?
         .into_iter()
         .map(|(i, cell)| {
@@ -853,27 +1156,48 @@ fn read_samples(
         .collect()
 }
 
-fn read_deck(h: &H5, row: &BridgeRow, cells: usize) -> Result<Vec<DeckCell>, String> {
+/// On the 6.6 diffusion-wave route only membership seeds the active grid. The low chord may
+/// be undefined or above the high chord. Preserve the input values without substituting a level.
+fn valid_chords(low: f32, high: f32, rules: RuleSet) -> bool {
+    high.is_finite()
+        && match rules {
+            RuleSet::Hecras66 => !low.is_infinite(),
+            RuleSet::Hecras70 => low.is_finite() && low <= high,
+        }
+}
+
+fn read_deck(
+    h: &H5,
+    row: &BridgeRow,
+    cells: usize,
+    rules: RuleSet,
+) -> Result<Vec<DeckCell>, String> {
     let table = "2DBR Cells";
     let path = format!("{ROOT}/{table}");
-    let low = h.compound_f32(&path, "Low Chord")?;
-    let high = h.compound_f32(&path, "High Chord")?;
-    read_members(h, row, table, "Cell Index", cells)?
-        .into_iter()
-        .map(|(i, cell)| {
-            let (low_chord, high_chord) = (low[i], high[i]);
-            if !low_chord.is_finite() || !high_chord.is_finite() || low_chord > high_chord {
-                return Err(format!(
-                    "{}: invalid chord elevations for cell {cell}",
-                    row.name
-                ));
-            }
-            Ok(DeckCell {
-                cell,
-                chords: Some([low_chord, high_chord]),
-            })
-        })
-        .collect()
+    let low = h.compound_f32(&path, "Low Chord").map_err(row.named())?;
+    let high = h.compound_f32(&path, "High Chord").map_err(row.named())?;
+    let mut deck = Vec::new();
+    let mut invalid = Vec::new();
+    for (i, cell) in read_members(h, row, table, "Cell Index", cells)? {
+        if !valid_chords(low[i], high[i], rules) {
+            invalid.push(format!(
+                "cell {cell} (Low Chord {}, High Chord {})",
+                low[i], high[i]
+            ));
+        }
+        deck.push(DeckCell {
+            cell,
+            chords: Some([low[i], high[i]]),
+        });
+    }
+    if !invalid.is_empty() {
+        return Err(format!(
+            "{}: invalid chord elevations for {}",
+            row.name,
+            invalid.join(", ")
+        ));
+    }
+    Ok(deck)
 }
 
 fn read_edges(
@@ -884,8 +1208,12 @@ fn read_edges(
     points: usize,
 ) -> Result<Vec<EdgeFace>, String> {
     let path = format!("{ROOT}/{table}");
-    let start = h.compound_number(&path, "FP Start Index")?;
-    let end = h.compound_number(&path, "FP End Index")?;
+    let start = h
+        .compound_number(&path, "FP Start Index")
+        .map_err(row.named())?;
+    let end = h
+        .compound_number(&path, "FP End Index")
+        .map_err(row.named())?;
     read_members(h, row, table, "Face Index", faces)?
         .into_iter()
         .map(|(i, face)| {
@@ -907,7 +1235,7 @@ fn read_edges(
 
 fn invalid_centerline(row: &BridgeRow) -> String {
     format!(
-        "{}: invalid mode-32 centerline in execution sidecar",
+        "{}: invalid mode-32 centerline in execution sidecar (check the Conn 32 header, counts, and face, point and cell indices)",
         row.name
     )
 }
@@ -956,7 +1284,12 @@ fn read_centerline<'a>(
     let face_points: Vec<usize> = read_list(&mut lines, faces.len() + 1).ok_or_else(invalid)?;
     let hw: Vec<usize> = read_list(&mut lines, faces.len()).ok_or_else(invalid)?;
     let tw: Vec<usize> = read_list(&mut lines, faces.len()).ok_or_else(invalid)?;
-    if face_points.len() != faces.len() + 1 || hw.len() != faces.len() || tw.len() != faces.len() {
+    if face_points.len() != faces.len() + 1
+        || hw.len() != faces.len()
+        || tw.len() != faces.len()
+        || faces.iter().collect::<BTreeSet<_>>().len() != faces.len()
+        || face_points.iter().collect::<BTreeSet<_>>().len() != face_points.len()
+    {
         return Err(invalid());
     }
     let chain = faces
@@ -965,7 +1298,8 @@ fn read_centerline<'a>(
         .map(|(i, &face)| {
             let [a, b] = [face_points[i], face_points[i + 1]];
             let [headwater_cell, tailwater_cell] = [hw[i], tw[i]];
-            if a == b
+            if face >= max_faces
+                || a == b
                 || a >= points
                 || b >= points
                 || headwater_cell == tailwater_cell
@@ -1023,6 +1357,35 @@ mod tests {
     }
 
     #[test]
+    fn the_66_controller_moves_the_drag_by_at_most_a_tenth() {
+        let rules = Rules::of(RuleSet::Hecras66);
+        let step = |state: &mut Controller, error: f64| {
+            state.advance_within(rules.gains, rules.share, 100.0, error, 5.0);
+        };
+        let mut state = Controller::default();
+        for _ in 0..8 {
+            step(&mut state, 0.5);
+        }
+        // Native's first saved minute of Highway 120: 1.1 to the eighth, 2.14359.
+        assert!((state.drag - 1.1_f64.powi(8)).abs() < 1e-12);
+        step(&mut state, -551.0);
+        assert!((state.drag - 0.9 * 1.1_f64.powi(8)).abs() < 1e-12);
+        // Near balance: (0.5 rate + 3 error + 1 d(rate)/dt) dt, with the rate smoothed by 0.1.
+        let mut state = Controller {
+            drag: 10.0,
+            error: 0.0,
+            rate: 0.0,
+        };
+        step(&mut state, 0.01);
+        let rate = 0.1 * 0.01 / 5.0;
+        let change = (0.5 * rate + 3.0 * 0.01 + rate / 5.0) * 5.0;
+        assert!((state.drag - 10.0 - change).abs() < 1e-12);
+        assert_eq!(state.error, 0.01);
+        // The 7.0 rules have no such limit.
+        assert_eq!(Rules::of(RuleSet::Hecras70).share, f64::INFINITY);
+    }
+
+    #[test]
     fn layout_tables_are_those_of_a_hecras_version() {
         let without = |absent: &[&str]| layout_tables(|table| Ok(!absent.contains(&table)));
         assert_eq!(without(&[]), Ok(LayoutTables::Complete));
@@ -1038,6 +1401,115 @@ mod tests {
         assert!(without(&LAYOUT_TABLES[1..]).is_err());
         assert!(without(&LAYOUT_TABLES[3..]).is_err());
         assert!(layout_tables(|_| Err("unreadable".into())).is_err());
+    }
+
+    #[test]
+    fn stored_tables_are_used_only_under_the_rules_of_their_release() {
+        use LayoutTables::{Absent, Complete, WithoutEdges};
+        for (tables, on_66, on_70) in [
+            (Complete, false, true),
+            (WithoutEdges, true, false),
+            (Absent, false, false),
+        ] {
+            assert_eq!(
+                stored_layout(tables, RuleSet::Hecras66),
+                on_66,
+                "{tables:?}"
+            );
+            assert_eq!(
+                stored_layout(tables, RuleSet::Hecras70),
+                on_70,
+                "{tables:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cell_on_both_sides_is_refused_by_name_under_the_70_rules_only() {
+        let section = |cells: &[usize]| -> Vec<SampleCell> {
+            let sample = |&cell| SampleCell {
+                cell,
+                station: [0.0, 10.0],
+            };
+            cells.iter().map(sample).collect()
+        };
+        let (upstream, downstream) = (section(&[5, 9, 7]), section(&[7, 3, 5]));
+        let check = |downstream: &[SampleCell], rules| {
+            check_shared_cells("Mill Road", &upstream, downstream, rules)
+        };
+        let refused = check(&downstream, RuleSet::Hecras70).unwrap_err();
+        assert_eq!(
+            refused,
+            "Mill Road: cells on both the upstream and the downstream side: 5, 7"
+        );
+        assert_eq!(check(&downstream, RuleSet::Hecras66), Ok(()));
+        for rules in [RuleSet::Hecras66, RuleSet::Hecras70] {
+            assert_eq!(check(&section(&[3, 4]), rules), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_single_failure_keeps_its_own_diagnostic() {
+        assert_eq!(bridge_failures(Vec::new(), 4), None);
+        assert_eq!(
+            bridge_failures(vec!["B: no maps".into()], 4).as_deref(),
+            Some("B: no maps")
+        );
+    }
+
+    #[test]
+    fn only_66_accepts_a_missing_or_crossed_low_chord() {
+        for rules in [RuleSet::Hecras66, RuleSet::Hecras70] {
+            for low in [5.0, 6.0] {
+                assert!(valid_chords(low, 6.0, rules));
+            }
+            for low in [7.0, f32::NAN] {
+                assert_eq!(valid_chords(low, 6.0, rules), rules == RuleSet::Hecras66);
+            }
+            for infinity in [f32::NEG_INFINITY, f32::INFINITY] {
+                assert!(!valid_chords(infinity, 6.0, rules));
+                assert!(!valid_chords(5.0, infinity, rules));
+            }
+            assert!(!valid_chords(5.0, f32::NAN, rules));
+            assert!(!valid_chords(f32::NAN, f32::NAN, rules));
+        }
+    }
+
+    #[test]
+    fn only_a_single_terminal_turn_can_lie_outside_the_66_footprint() {
+        let face = |i: usize, hw, tw| CenterlineFace {
+            face: i,
+            points: [i, i + 1],
+            headwater_cell: hw,
+            tailwater_cell: tw,
+        };
+        let chain = [face(0, 4, 0), face(1, 4, 1), face(2, 5, 2), face(3, 5, 3)];
+        let deck = [1, 2, 4, 5].map(|cell| DeckCell { cell, chords: None });
+        for (faces, footprint) in [(&chain[1..], [1, 2]), (&chain[..3], [2, 1])] {
+            assert_eq!(
+                check_footprint(&footprint, faces, &deck, RuleSet::Hecras66),
+                Ok(true)
+            );
+            assert!(check_footprint(&footprint, faces, &deck, RuleSet::Hecras70).is_err());
+        }
+        let check = |stored: &[usize], faces: &[CenterlineFace]| {
+            check_footprint(stored, faces, &deck, RuleSet::Hecras66)
+        };
+        assert_eq!(check(&[1, 2], &chain[1..3]), Ok(false)); // Complete chain.
+        assert_eq!(check(&[1, 2, 9], &chain[1..3]), Ok(true)); // Check a possible wide deck.
+        assert_eq!(
+            check_footprint(&[1, 2, 9], &chain[1..3], &deck, RuleSet::Hecras70),
+            Ok(false)
+        );
+        assert!(check(&[1, 2], &chain).is_err()); // Both ends.
+        assert!(check(&[1, 3], &chain[1..]).is_err()); // Interior.
+        assert!(check(&[1, 9], &chain[1..]).is_err()); // Unrelated face in the footprint.
+        assert!(check(&[1, 1], &chain[1..]).is_err());
+        for wrong in [face(3, 4, 3), face(3, 5, 1)] {
+            let mut bad = chain.clone();
+            bad[3] = wrong;
+            assert!(check(&[1, 2], &bad[1..]).is_err());
+        }
     }
 
     #[test]
@@ -1074,6 +1546,7 @@ mod tests {
         );
         // A list longer than the mesh, a cell or a face point outside it, and another name.
         assert!(read_centerline(&text, &row, 4, 13, 1).is_err());
+        assert!(read_centerline(&text, &row, 4, 13, 8).is_err());
         assert!(read_centerline(&text, &row, 3, 13, 20).is_err());
         assert!(read_centerline(&text, &row, 4, 12, 20).is_err());
         assert!(read_centerline(&text.replace("Crossing", "Other"), &row, 4, 13, 20).is_err());
@@ -1114,7 +1587,8 @@ mod tests {
                 let mesh = meshes
                     .get(h, &mesh_path, counts[native.area] as usize)
                     .unwrap();
-                let layout = derive_layout(h, &row, &sidecar, mesh, LayoutTables::Absent)
+                let rules = RuleSet::Hecras70;
+                let layout = derive_layout(h, &row, &sidecar, mesh, LayoutTables::Absent, rules)
                     .unwrap_or_else(|e| panic!("{path}: {e}"));
                 for (derived, native) in [
                     (&layout.upstream, &native.upstream),
@@ -1144,8 +1618,8 @@ mod tests {
                 assert_eq!(layout.faces, native.faces, "{path}: {}", row.name);
                 assert_eq!(layout.centerline, native.centerline, "{path}: {}", row.name);
                 // Only the footprint is derived beside the other HEC-RAS 6.6 tables.
-                let layout =
-                    derive_layout(h, &row, &sidecar, mesh, LayoutTables::WithoutEdges).unwrap();
+                let without_edges = LayoutTables::WithoutEdges;
+                let layout = derive_layout(h, &row, &sidecar, mesh, without_edges, rules).unwrap();
                 assert_eq!(layout.upstream, native.upstream, "{path}: {}", row.name);
                 assert_eq!(layout.downstream, native.downstream, "{path}: {}", row.name);
                 assert_eq!(layout.deck, native.deck, "{path}: {}", row.name);
@@ -1166,9 +1640,20 @@ mod tests {
     fn older_geometries_give_the_native_layout() {
         let pairs = std::env::var("FAST_UNSTEADY_2D_BRIDGE_VERSIONS")
             .expect("set FAST_UNSTEADY_2D_BRIDGE_VERSIONS to older=7.0 pairs separated by ;");
-        // As `--ruleset 7.0`, for the whole test process: run this test on its own.
-        use fast_unsteady_bundle::ruleset::{RuleSet, request};
-        request(RuleSet::Hecras70).unwrap();
+        compare_layouts(&pairs, RuleSet::Hecras70);
+    }
+
+    #[test]
+    #[ignore = "requires public plan HDFs of one model from HEC-RAS 6.4.1 and 6.6"]
+    fn older_geometries_give_the_66_layout() {
+        let pairs = std::env::var("FAST_UNSTEADY_2D_BRIDGE_66_VERSIONS")
+            .expect("set FAST_UNSTEADY_2D_BRIDGE_66_VERSIONS to 6.4.1=6.6 pairs separated by ;");
+        compare_layouts(&pairs, RuleSet::Hecras66);
+    }
+
+    fn compare_layouts(pairs: &str, rules: RuleSet) {
+        // A rule set is requested for the whole process. Run each test on its own.
+        fast_unsteady_bundle::ruleset::request(rules).unwrap();
         let read = |path: &str| {
             let bundle = Bundle::open(std::path::Path::new(path), None).expect(path);
             Bridge::read_all(&bundle).expect(path)
@@ -1180,7 +1665,14 @@ mod tests {
             for (a, b) in older.iter().zip(&native) {
                 assert_eq!(a.name, b.name, "{pair}");
                 assert_eq!(a.centerline, b.centerline, "{pair}: {}", a.name);
-                assert_eq!(a.faces, b.faces, "{pair}: {}", a.name);
+                if rules == RuleSet::Hecras70 {
+                    assert_eq!(a.faces, b.faces, "{pair}: {}", a.name);
+                } else {
+                    // 6.6 writes these in mesh traversal order. Drag acts on the set.
+                    let faces =
+                        |bridge: &Bridge| bridge.faces.iter().copied().collect::<BTreeSet<_>>();
+                    assert_eq!(faces(a), faces(b), "{pair}: {}", a.name);
+                }
                 let deck = |bridge: &Bridge| {
                     let cells = bridge.deck.iter().map(|deck| deck.cell);
                     cells.collect::<BTreeSet<_>>()

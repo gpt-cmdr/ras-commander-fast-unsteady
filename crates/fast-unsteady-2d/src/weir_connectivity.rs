@@ -174,7 +174,7 @@ fn read_fp_station_pairs(
     Ok(pairs)
 }
 
-/// Parse every `Conn` record inside `Section - Storage Area Connection Data` of a `.x##`
+/// Parse the weir records inside `Section - Storage Area Connection Data` of a `.x##`
 /// execution sidecar, in the fixed-width record layout HEC-RAS 6.6 writes.
 pub(crate) fn parse_execution_sidecar(
     text: &str,
@@ -203,7 +203,8 @@ pub(crate) fn parse_execution_sidecar(
             i += 1;
             continue;
         }
-        if !line.starts_with("Conn") {
+        // The bridge's "Connectivity Stationing Maps" is not another Conn header.
+        if !line.starts_with("Conn") || line.starts_with("Connectivity ") {
             i += 1;
             continue;
         }
@@ -213,7 +214,18 @@ pub(crate) fn parse_execution_sidecar(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("line {}: Conn header missing connection name", i + 1))?
             .to_owned();
+        let kind = line.get(4..8).unwrap_or_default().trim();
+        let kind = kind
+            .parse::<i32>()
+            .map_err(|_| format!("{name}: invalid Conn type {kind:?} on line {}", i + 1))?;
         i += 1;
+        match kind {
+            // bridge::read_centerline reads the mode-32 lists. Keep scanning through
+            // the bridge's nested XS roughness sections until the next record.
+            32 => continue,
+            6 => {}
+            other => return Err(format!("{name}: unsupported Conn type {other}")),
+        }
 
         // Line +1: weir header (10 fixed 8-char fields, plus an optional 2nd line when field 7 is T).
         let wer_line = *lines
@@ -290,6 +302,49 @@ pub(crate) fn parse_execution_sidecar(
 #[cfg(test)]
 mod tests {
     use super::{SideConnectivity, parse_execution_sidecar};
+
+    #[test]
+    fn only_weirs_supply_connectivity_in_a_mixed_section() {
+        let bridge = "\
+Conn  32                                                        Crossing
+       1
+Mesh Connectivity - Faces, FacePoints, Cells US, Cells DS
+Connectivity Stationing Maps - Face Stationing, XSUS Stationing
+Section - XS Manning's/Roughness Data
+Section - XS Manning's/Roughness Data
+";
+        let weir = "\
+Conn   6                                                        Spill
+       F     2.6     .98       F                       F       F       T       F
+     2.6       2       T       4               F       0       F     .02       F       F       F       F                      10               F       T       1
+       T       1       F       0       F       F       F       0       0       F       2       2       F
+       7       0       9     100
+       3
+       7       0       9     100
+       4
+Section - Gate Data
+";
+        for (first, second) in [(bridge, weir), (weir, bridge)] {
+            let text = format!(
+                "Section - Storage Area Connection Data\n{first}{second}Section - Pump Station Data\nConn  99"
+            );
+            let map = parse_execution_sidecar(&text).unwrap();
+            assert_eq!(map.len(), 1);
+            assert_eq!(map["Spill"].headwater, [(7, 0.0), (9, 100.0)]);
+            assert_eq!(map["Spill"].tailwater, map["Spill"].headwater);
+            let unknown = text.replace("Conn   6", "Conn  17");
+            assert_eq!(
+                parse_execution_sidecar(&unknown).unwrap_err(),
+                "Spill: unsupported Conn type 17"
+            );
+            let malformed = text.replace("Conn  32", "Conn  XX");
+            assert!(
+                parse_execution_sidecar(&malformed)
+                    .unwrap_err()
+                    .contains("Crossing: invalid Conn type")
+            );
+        }
+    }
 
     #[test]
     fn parses_two_mesh_connection_from_66_execution_sidecar() {

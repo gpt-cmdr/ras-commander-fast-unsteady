@@ -736,8 +736,8 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     let mut regions = model.calibration.as_ref().map(RegionRun::start);
     let mut overflow = OverflowRows::new(&model.same_mesh_links, &area.mesh);
     engine.set_weirs(&model.same_mesh_links, model.gate_flow_tolerance)?;
-    let mut bridges =
-        (!model.bridges.is_empty()).then(|| crate::bridge::DwBridges::new(&model.bridges));
+    let mut bridges = (!model.bridges.is_empty())
+        .then(|| crate::bridge::DwBridges::new(&model.bridges, model.ruleset));
     if let Some(bridges) = &bridges {
         output.bridges = bridges.output_series(area);
     }

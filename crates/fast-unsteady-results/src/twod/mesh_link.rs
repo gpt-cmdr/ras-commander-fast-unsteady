@@ -16,6 +16,8 @@ pub struct MeshLinkGeometry {
     /// The connection's culvert groups, if any: each group's name and the headwater and
     /// tailwater cell of each of its barrels.
     pub culvert: Option<Vec<(String, [Vec<i32>; 2])>>,
+    /// The 6.6 same-mesh rows end at the two stages. Later rows add two velocities.
+    pub culvert_velocities: bool,
     pub equation_weir: bool,
     /// The connection has an outlet rating curve beside its gate group: `Structure Variables`
     /// then ends with its flow.
@@ -304,17 +306,23 @@ fn add_connection(
             );
         }
         for (group, (name, _)) in g.culvert.iter().flatten().enumerate() {
+            let columns = [
+                ("Culvert Flow", "cfs"),
+                ("Stage HW", "ft"),
+                ("Stage TW", "ft"),
+                ("Velocity HW", "ft/s"),
+                ("Velocity TW", "ft/s"),
+            ];
+            let width = if g.culvert_velocities { 5 } else { 3 };
             add(
                 format!("{conn}/Culvert Groups/{name}"),
-                5,
-                values(&|s| s.culvert.as_ref().map_or(&[][..], |rows| &rows[group][..])),
-                vec![variable_unit(&[
-                    ("Culvert Flow", "cfs"),
-                    ("Stage HW", "ft"),
-                    ("Stage TW", "ft"),
-                    ("Velocity HW", "ft/s"),
-                    ("Velocity TW", "ft/s"),
-                ])],
+                width,
+                values(&|s| {
+                    s.culvert
+                        .as_ref()
+                        .map_or(&[][..], |rows| &rows[group][..width])
+                }),
+                vec![variable_unit(&columns[..width])],
             );
         }
         if gated || g.culvert.is_some() || g.equation_weir || g.reference_station.is_finite() {
@@ -423,6 +431,7 @@ mod tests {
             connection_name: "Dam".into(),
             gate_name: "Gate #1".into(),
             culvert: None,
+            culvert_velocities: true,
             equation_weir: false,
             outlet_curve: false,
             node_pointer: 1,
@@ -524,6 +533,7 @@ mod same_mesh_layout_tests {
             connection_name: "Dam".into(),
             gate_name: gate_name.into(),
             culvert: None,
+            culvert_velocities: true,
             equation_weir: false,
             outlet_curve: false,
             node_pointer: 1,
@@ -573,6 +583,34 @@ mod same_mesh_layout_tests {
         add_same_mesh_connection(&mut tree, "Area", &geometry(gate_name), &[row()], ONE, 0)
             .unwrap();
         tree
+    }
+
+    #[test]
+    fn same_mesh_culverts_write_flow_and_stages_with_velocities_only_in_70() {
+        for (velocities, width) in [(false, 3), (true, 5)] {
+            let mut link = geometry("");
+            link.culvert = Some(vec![("Pipes".into(), [vec![100], vec![201]])]);
+            link.culvert_velocities = velocities;
+            let mut sample = row();
+            let group = [11.0_f32, 12.0, 13.0, 14.0, 15.0];
+            sample.culvert = Some(vec![group]);
+            let mut tree = ResultsTree::default();
+            add_same_mesh_connection(&mut tree, "Area", &link, &[sample], ONE, 0).unwrap();
+            let written: Vec<_> = tree
+                .datasets
+                .iter()
+                .filter(|d| d.name.ends_with("/Culvert Groups/Pipes"))
+                .collect();
+            assert_eq!(written.len(), 3);
+            for dataset in written {
+                assert_eq!(dataset.shape.as_deref(), Some(&[1, width as u64][..]));
+                let expected: Vec<_> = group[..width]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                assert_eq!(dataset.data, expected);
+            }
+        }
     }
 
     /// Derived BaldEagle p03, p04 and p18 (HEC-RAS 7.0.2): an armed breach writes ten columns on
