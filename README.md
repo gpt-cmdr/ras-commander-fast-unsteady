@@ -4,7 +4,7 @@
 
 ![status: experimental](https://img.shields.io/badge/status-experimental-orange)
 ![mode: opt-in only](https://img.shields.io/badge/mode-opt--in%20only-blue)
-![version: 0.7.0](https://img.shields.io/badge/version-0.7.0-blue)
+![version: 0.7.1](https://img.shields.io/badge/version-0.7.1-blue)
 ![license: MIT](https://img.shields.io/badge/license-MIT-green)
 
 An **experimental, opt-in** Rust unsteady-flow engine for RAS Commander. Native HEC-RAS remains the
@@ -30,7 +30,7 @@ Commander's `Hdf*` readers open its output like a native run.
 The L1 levels in this README were measured with Windows builds against HEC-RAS 7.0.2 at one core.
 They do not carry over to a Linux build; see [Linear solvers](#linear-solvers).
 
-| Engine | Status in 0.7.0 |
+| Engine | Status in 0.7.1 |
 |---|---|
 | 1D finite difference | Qualified plan classes, whole-file bitwise (L1) on the published examples |
 | 1D finite volume | Qualified plan classes, L1 or L2 (see [equivalence](equivalence/README.md)) |
@@ -321,7 +321,8 @@ corresponding `--rain-scale`, with the same build, settings and CPU budget.
 
 ## Build from source
 
-Rust 1.89 or later. The default build is pure Rust and needs no external library:
+Rust 1.89 or later. The pure Rust build needs no external library.
+Without oneMKL, build with `--features faer` as shown below or the CLI will refuse 2D plans.
 
 ```sh
 cargo build --release -p ras-commander-fast-unsteady-cli --features faer

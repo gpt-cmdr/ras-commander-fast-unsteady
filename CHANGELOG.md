@@ -7,6 +7,102 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 Entries for the next release are one file per pull request in [changelog.d](changelog.d/README.md).
 
+## [0.7.1] - 2026-12-31
+
+### Units in the comparison report
+
+- `harness/compare.py` names metres and m^3/s in the settled-cell part of the report of two SI results. It wrote ft and
+  cfs beside those numbers. Numbers and verdicts are unchanged.
+
+### Weir-equation overflow inside a 2D area, and Courant steps beside SA/2D connections, need no opt-in
+
+- An SA/2D connection without gates inside one 2D area now runs by default when its overflow follows the weir
+  equation (`Use 2D for Overflow = 0`), and, with either kind of overflow, with Courant steps and beside an area
+  precipitation hydrograph with an SCS curve-number and percent-impervious layer. Before, such a plan ran with the
+  warnings `geometry.same_mesh_experimental` and `plan.2d_adaptive_time_step`. The hydrograph's own warning stays
+  ([the form](docs/same-mesh-connections.md#connections-without-gates)).
+- The weir flow follows HEC-RAS's own rules for the stage at the face points, for neighbouring faces of one cell and
+  for the crest line, and its faces no longer count in the Courant number. The BaldEagle dam plan that was up to 0.06 ft
+  off at the flood front is now within 0.0021 ft over 72 h. With Courant steps the complete step record of every compared
+  plan equals HEC-RAS's bit for bit ([figures](docs/same-mesh-connections.md#courant-steps-without-gates)).
+- Not everything passes. A weir-equation crest that the tail water drowns (submergence 0.95 or more under more than 0.01 ft of water) ends the run with a
+  warning and is recorded as unqualified: HEC-RAS does not repeat its own result there, by up to 3 ft for 0.1 cfs more
+  inflow ([drowned crests](docs/same-mesh-connections.md#drowned-crests)). On the stock BaldEagle dam plan two optional
+  `Face Flow` rows in the still pool are 1.3e-3 off, against the 1e-3 limit. With rain on that plan one tail-water value
+  of a levee is 3.4 ft off where no water flows over it
+  ([figures](docs/same-mesh-connections.md#courant-steps-without-gates)).
+- A 2D flow line that withdraws water (a negative hydrograph) under rain now takes the rain of the step too, as HEC-RAS
+  does, on fixed and Courant steps. Before, compared plans were up to 0.34 ft off, and 1.5 ft or more where the line
+  emptied its cells. A line that asks for far more than its cells hold still misses L2 on flow, by 0.4 to 4.9 % on one
+  face ([figures](docs/2d-rain-adaptive.md#flow-lines-that-withdraw-water-under-rain)). `gpu-amg-vram` refuses such a
+  plan.
+- A diffusion-wave plan with a weir-equation crest, without culverts, more than 0.005 ft below a cell bed is now refused. HEC-RAS raises such a crest
+  by a rule that is not known.
+- Still behind `geometry.same_mesh_experimental`: culverts, the energy-grade weir reference, a submergence decay exponent
+  other than 1, a crest that ends on the area's perimeter, SWE-ELM, Courant steps after an initial-condition ramp-up, and
+  gridded rain with Courant steps or a loss layer. A breach with Courant steps still needs `plan.breach`.
+- `gpu-amg-vram` refuses the weir equation inside a mesh with Courant steps, because its Courant number still counts those
+  faces. `gpu-amg` and the CPU solvers run it.
+
+### Reuse a sibling plan's execution sidecar
+
+- `--x-from-sibling-plan` accepts a different plan short ID in a sibling's `.x##` file only after
+  checking the HEC-RAS release, geometry, schematic and boundary conditions. The run records both
+  short IDs and reports `unqualified`. Without the flag, the short IDs must match.
+- `solve-ensemble` honors the flag when comparing meshes, preparing manifest members and writing
+  campaign packs and checkpoints.
+- HEC-RAS 6.6 plans with only out-of-system lateral structures and no storage areas or storage-area
+  connections no longer trigger a false `geometry.pool_network` warning.
+
+### Independent diffusion-wave areas and per-area precipitation
+
+Fixed-step, US customary HEC-RAS 7.0 plans can now solve multiple independent 2D
+diffusion-wave areas on one clock. Each area can have its own regular precipitation
+hydrograph or stay dry. Rain stops after the final interval. No feature opt-in is needed.
+
+Results include per-area and overall volume accounting, shared boundary-condition
+links and the native area order in the computation block. Duplicate and unknown
+rain targets are refused. Courant stepping on independent areas remains outside
+the [qualified form](docs/2d-independent-areas.md).
+
+### Vary inflows and outlet stages on one 2D plan
+
+`solve-ensemble PLAN_HDF --manifest members.json --out-dir runs` accepts named members
+with constant `flows` and `stages` by boundary line in the plan's units. A stage can
+replace normal depth or an existing stage hydrograph. The summary, solve receipt and
+full HDF provenance record each member. A manifest without a positional plan still
+lists separate plans.
+
+### Start an area precipitation hydrograph with inflow already present
+
+- A fresh 2D plan with no ramp or warm-up steps can start with nonzero inflow and
+  an area precipitation hydrograph. This works on fixed and Courant steps for
+  diffusion wave and SWE-ELM, under the existing feature opt-ins.
+- The first output row reports the imposed discharge on the inflow line and its
+  faces. Normal-depth outlets start at zero discharge, including below an initial pool.
+  A withdrawal at time zero requires diffusion wave and an initial pool.
+
+### Look at a 2D plan before HEC-RAS prepares it
+
+- New command `fast-unsteady early-check Model.p01 [--ruleset 6.6|7.0]` for a 2D plan that HEC-RAS has not prepared yet.
+  It reads the text of the plan and flow file and the geometry HDF beside them, and names what no solver runs whatever is
+  opted in to: connections inside a 2D area, mixed equation sets, and infiltration and impervious layers. It takes a
+  fraction of a second, where preparing a large plan can take hours. Exit 3 when something is refused, else 0.
+- Exit 0 does not say that the plan can run. Only `capabilities` on the prepared plan does
+  ([Early check](docs/early-check.md)).
+- `describe` lists the command. Results, `capabilities` and `solve` are unchanged.
+
+### Redo diffusion-wave steps that run out of solves
+
+- A diffusion-wave step whose volumes did not balance within `2D Maximum Iterations` solves stopped the run with
+  `volume balance did not converge`. By default it is now a step that did not converge like any other: it is taken again
+  in halves, down to 1/16 of the step, on the CPU solvers and on `gpu-amg-vram`. If the smallest piece does not balance
+  either, it is accepted as HEC-RAS accepts it and the run warns.
+- eBFE Spring at a one-minute step, prepared by HEC-RAS 6.6, stopped at 1 h 8 min on `gpu-amg-vram`, `gpu-amg` and `faer`.
+  It now finishes with every step converged, closer to a run with a 5 s step than HEC-RAS is
+  ([figures](docs/converged-steps.md#what-it-changes)).
+- Runs with `--follow-ras-exactly`, and plans whose steps all converge, are unchanged. The CUDA plugins are unchanged.
+
 ## [0.7.0] - 2026-12-29
 
 ### Release highlights
