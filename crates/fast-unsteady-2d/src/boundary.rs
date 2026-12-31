@@ -105,7 +105,7 @@ impl Hydrograph {
 
     /// Whether the plan's table holds a negative value. Linked ordinates are not known before the
     /// solve; a line that refuses them must read its table.
-    fn has_negative_ordinate(&self) -> bool {
+    pub(crate) fn has_negative_ordinate(&self) -> bool {
         match &self.values {
             Ordinates::Table(values) => values.iter().any(|&value| value < 0.0),
             Ordinates::Linked(_) => false,

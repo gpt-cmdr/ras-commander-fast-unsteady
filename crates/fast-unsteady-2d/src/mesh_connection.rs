@@ -1817,8 +1817,39 @@ const LEAST_DESIGN_HEAD_FT: f32 = 0.01;
 /// `decay`, the plan's weir submergence decay exponent.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ogee_piece(
+    stations: [f32; 2],
+    crest: [f32; 2],
+    coefficient: f32,
+    law: CrestLaw,
+    native_ties: bool,
+    decay: f32,
+    water: [f32; 2],
+    tail: [f32; 2],
+) -> Option<OgeeFlow> {
+    let line = crest_line(stations, crest);
+    crest_line_flow(
+        stations,
+        line,
+        coefficient,
+        law,
+        native_ties,
+        decay,
+        water,
+        tail,
+    )
+}
+
+/// The line `[slope, intercept]` through the crest elevations at two stations.
+pub(crate) fn crest_line([start, end]: [f32; 2], [left, right]: [f32; 2]) -> [f32; 2] {
+    let slope = (left - right) / (start - end);
+    [slope, left - start * slope]
+}
+
+/// [`ogee_piece`] with the crest given as a line, which may run on past the piece.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn crest_line_flow(
     [start, end]: [f32; 2],
-    [left, right]: [f32; 2],
+    [crest_slope, crest_intercept]: [f32; 2],
     coefficient: f32,
     law: CrestLaw,
     native_ties: bool,
@@ -1829,9 +1860,6 @@ pub(crate) fn ogee_piece(
     if end <= start {
         return None;
     }
-    // The piece's crest is a line, evaluated again at the piece ends.
-    let crest_slope = (left - right) / (start - end);
-    let crest_intercept = left - start * crest_slope;
     let mut x = [start, end];
     let mut water = x.map(|x| water_slope * x + water_intercept);
     let mut sill = x.map(|x| x * crest_slope + crest_intercept);
@@ -1845,7 +1873,7 @@ pub(crate) fn ogee_piece(
         x[dry] = station;
         water[dry] = stage;
         // A level crest keeps its stored value bit for bit.
-        if left != right {
+        if crest_slope != 0.0 {
             sill[dry] = stage;
         }
     }

@@ -226,7 +226,10 @@ on the device.
   iteration the flow follows its tangent, and the slopes join the two diagonals.
 - **A weir equation** also replaces the flow of its faces. Such a face has no conveyance in the
   matrix, and its velocity is reported over the weir's flow area
-  (`fu_gpu_dw_set_face_areas`).
+  (`fu_gpu_dw_set_face_areas`). HEC-RAS gives such a face no Courant number and the device does, so
+  a plan with a weir equation inside the mesh is refused on the Courant clock
+  (`solver.vram_resident_unavailable`); the CPU solvers and `gpu-amg` run it
+  ([rules](same-mesh-connections.md#weir-equation-overflow)).
 
 A plan without outlets makes no host call inside a step. `cuda/test_dw_vram.cpp` (test 1g)
 checks the device side: a flow between cells against the same flow as a source and a sink, the
@@ -712,4 +715,6 @@ For a 292k-cell watershed plan (about 292k cells, gridded rain with curve-number
   read-back rows only. A withdrawing imposed-flow line is split at the last read-back
   stage on the fixed-step path rather than the step-start stage (the device step does
   not limit withdrawals); the Courant path splits it at the step-start stage like the
-  host driver, still without the withdrawal limit.
+  host driver, still without the withdrawal limit. A plan with rain and a flow line that withdraws
+  is refused, because the limit there counts the rain of the step
+  ([the rule](2d-rain-adaptive.md#flow-lines-that-withdraw-water-under-rain)).

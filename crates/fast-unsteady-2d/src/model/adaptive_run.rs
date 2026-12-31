@@ -582,6 +582,10 @@ impl Model {
                 }
                 return Ok(step_courant);
             }
+            // The rows of the step's end record the last piece.
+            for run in runs.iter() {
+                run.record_submergence(span.end as f32);
+            }
         }
     }
 
@@ -670,9 +674,8 @@ impl Model {
                     ..run.controls
                 },
             );
-            // A same-mesh connection without a gate reports the stage its step started from,
-            // as on a fixed step.
-            if run.same_mesh.iter().any(|link| link.reports_step_start()) {
+            // A same-mesh connection reads the stage its step started from, as on a fixed step.
+            if run.same_mesh.iter().any(|link| link.keeps_step_start()) {
                 run.step_start_stage.clone_from(&run.state.stage);
             }
             run.replace_state(state);

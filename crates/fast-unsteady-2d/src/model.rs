@@ -1362,6 +1362,13 @@ impl Model {
                 .any(|link| link.breach_identity().is_some())
     }
 
+    /// The warning of each weir-equation connection the run drowned beyond the compared range.
+    pub fn drowned_weir_warnings(&self) -> Vec<String> {
+        (self.same_mesh_links.iter())
+            .filter_map(SameMeshLink::drowned_warning)
+            .collect()
+    }
+
     /// The same-mesh crest tables read above their last knot over the last run's
     /// accepted steps; `None` without a same-mesh connection.
     pub fn same_mesh_cap_rows(&self) -> Option<crate::same_mesh_link::CapRowReads> {
@@ -2659,7 +2666,7 @@ impl Model {
                             );
                         }
                         if run.restart_loss
-                            || run.same_mesh.iter().any(|link| link.reports_step_start())
+                            || run.same_mesh.iter().any(|link| link.keeps_step_start())
                         {
                             run.step_start_stage.clone_from(&run.state.stage);
                         }
@@ -3029,6 +3036,7 @@ impl Model {
             same_mesh_fraction: 1.0,
             area_ramp: false,
             step_start_stage: Vec::new(),
+            crest_point_stage: Vec::new(),
             restart_loss: self.infiltration[i].is_some() && !self.restart_targets.is_empty(),
             stepped: false,
             initial_faces: self.initial_faces(i),
@@ -3192,7 +3200,7 @@ impl Model {
                 .map_or(&[][..], |step| step.face_flows.as_slice());
             // The first output row is written after the last warmup step, so a connection
             // without a gate reports the stage that step started from (BaldEagle N1, 7.0.2).
-            if run.same_mesh.iter().any(|link| link.reports_step_start()) {
+            if run.same_mesh.iter().any(|link| link.keeps_step_start()) {
                 run.step_start_stage.clone_from(&run.state.stage);
             }
             // An area-wide rain record also falls through the combined warm-up, at its first
@@ -3636,9 +3644,12 @@ struct AreaRun<'a> {
     same_mesh_fraction: f32,
     /// The next step belongs to the area's own initial-conditions ramp ([`RampFlux`]).
     area_ramp: bool,
-    /// The stage at the start of the last accepted or warmup step, kept
-    /// only when a same-mesh connection without a gate reports it; empty before any step.
+    /// The stage at the start of the last accepted or warmup step, kept only when a same-mesh
+    /// connection reads it ([`SameMeshLink::keeps_step_start`]); empty before any step.
     step_start_stage: Vec<f64>,
+    /// The stage the last step's last evaluation of a weir-equation crest took its face points
+    /// from; empty without such a crest and before any step.
+    crest_point_stage: Vec<f64>,
     /// The area has a loss layer and the run writes restart files: keep the stage at the start of
     /// each accepted step, whose average depth the curve-number restart record carries.
     restart_loss: bool,
@@ -3981,10 +3992,17 @@ impl AreaRun<'_> {
             area: self.geometry,
             beds: &beds,
             start: &self.state.stage,
+            before: if self.step_start_stage.is_empty() {
+                &self.state.stage
+            } else {
+                &self.step_start_stage
+            },
             hour: (sample_time / 3600.0) as f32,
             last: Default::default(),
             tolerance: self.gate_flow_tolerance,
             applied: Default::default(),
+            entered: Default::default(),
+            last_read_start: Default::default(),
             fraction: self.same_mesh_fraction,
         };
         let gates = RampFlux::new(gates, &self.ramp_evaluated);
@@ -3998,14 +4016,21 @@ impl AreaRun<'_> {
                 }
             }
         }
-        self.forcing
-            .limit_withdrawals(&self.state.discharge, seconds);
+        let mut limits =
+            self.forcing
+                .limit_withdrawals(&self.state.discharge, seconds, &self.sources);
+        // The drying-cell correction moves water by its own rule and solves with fixed flows.
+        if self.engine.conserves_drying() {
+            limits.clear();
+        }
         if self.storage_connected {
-            let limits = self.forcing.limit_connection_withdrawals(
+            limits.extend(self.forcing.limit_connection_withdrawals(
                 connection_flows,
                 &self.state.discharge,
                 seconds,
-            );
+            ));
+        }
+        if !limits.is_empty() {
             self.engine.set_volume_limits(limits);
         }
         // A device-stepped area solves under the same prepared boundary faces and sources;
@@ -4061,10 +4086,19 @@ impl AreaRun<'_> {
             let (last, applied) = (gates.flux.last.take(), gates.flux.applied.take());
             self.gate_stage = last;
             self.gate_applied = applied;
+            if self
+                .same_mesh
+                .iter()
+                .any(|link| link.has_equation_overflow())
+            {
+                self.crest_point_stage.clear();
+                self.crest_point_stage
+                    .extend_from_slice(gates.flux.last_face_point_stage());
+            }
             self.ramp_evaluated = gates.evaluated.take();
             let water = crate::same_mesh_weir::WeirWater {
                 stage: &self.gate_stage,
-                start: &self.state.stage,
+                start: &self.crest_point_stage,
                 beds: &beds,
             };
             for link in &self.same_mesh {
@@ -4153,14 +4187,14 @@ impl AreaRun<'_> {
                     &self.state.stage
                 };
                 // With no step yet, the initial state is what a step would begin with.
-                let start = if self.step_start_stage.is_empty() {
+                let points = if self.crest_point_stage.is_empty() {
                     &self.state.stage
                 } else {
-                    &self.step_start_stage
+                    &self.crest_point_stage
                 };
                 link.result_sample(
                     (self.geometry, &**self.engine.beds()),
-                    [used, start],
+                    [used, points],
                     &self.state.stage,
                     report,
                     &self.state.discharge,
@@ -4171,6 +4205,21 @@ impl AreaRun<'_> {
                 )
             })
             .collect()
+    }
+
+    /// Join the last evaluation of each weir-equation crest to the record of drowned crests.
+    fn record_submergence(&self, hour: f32) {
+        if self.crest_point_stage.is_empty() {
+            return;
+        }
+        let water = crate::same_mesh_weir::WeirWater {
+            stage: &self.gate_stage,
+            start: &self.crest_point_stage,
+            beds: self.engine.beds(),
+        };
+        for link in &self.same_mesh {
+            link.record_submergence(water, hour);
+        }
     }
 
     fn record_starting_state(&mut self, index: usize, initial: bool) {

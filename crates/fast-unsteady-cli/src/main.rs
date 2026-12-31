@@ -172,8 +172,9 @@ USAGE:
       diffusion-wave plans with one 2D area, no storage areas and no structures other than
       connections inside the area with one prescribed sluice gate group and overflow through
       the mesh. Such a gated connection runs by default without rain or Courant stepping too.
-      So does a connection without gates or culverts that overflows through the mesh, on a
-      fixed-step HEC-RAS 7.0 diffusion-wave plan with one 2D area and no precipitation.
+      So does a connection without gates or culverts that overflows through the mesh or by the
+      weir equation, on a HEC-RAS 7.0 diffusion-wave plan with one 2D area, on a fixed step or
+      with Courant stepping from the start of the run (docs/same-mesh-connections.md).
       --allow-unqualified-feature KEY admits one unqualified 2D-only feature for a
       qualification run (solve --help lists every KEY): event.2d_rainfall, plan.2d_adaptive_time_step,
       geometry.same_mesh_experimental (same-mesh SA/2D routing outside the default form) or

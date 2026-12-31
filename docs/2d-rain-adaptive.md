@@ -14,8 +14,9 @@ by default only inside one form (`route::QUALIFIED_FORM`):
 - a 2D-only plan (no 1D reaches);
 - exactly one 2D flow area;
 - the diffusion-wave equation set;
-- no structures (`Geometry/Structures/Attributes` has no rows) other than gated same-mesh
-  connections admitted by default ([same-mesh-connections.md](same-mesh-connections.md)), and no
+- no structures (`Geometry/Structures/Attributes` has no rows) other than same-mesh
+  connections admitted by default ([same-mesh-connections.md](same-mesh-connections.md); those
+  without gates with gridded rain or with Courant steps, not both), and no
   storage areas. A plan with such a connection also needs no active breach record and no loss
   layer other than the qualified curve number.
 
@@ -263,6 +264,26 @@ flow with and without a one-hour ramp, plus dry and pooled starts at
 500 cfs controls retain earlier differences from HEC-RAS in flow and, for
 the pool, WSE. They are regression checks only.
 
+## Flow lines that withdraw water under rain
+
+A flow hydrograph below zero takes water out of the cells on its line. HEC-RAS 7.0.2 gives each face at most what its
+cell holds at the start of the step, plus the rain (less losses) of the step, plus what flows in through the cell's other
+faces, set again at each outer iteration. The engine left out the rain and used the inflow of the step before, on fixed
+and on Courant steps. In a mesh that starts dry HEC-RAS also divides the flow by an area of 1e-20 ft² for the face
+velocity, so the Courant number of that step is enormous and the clock halves its step.
+
+Thirteen derived Chippewa_2D p02 plans, one core, 4 h, the same by default and with `--follow-ras-exactly`:
+
+| Plans | Result |
+|---|---|
+| 8 under rain, a withdrawal that grows by 0 to 4 cfs an hour, fixed 60 s and Courant steps | L2: 0.000061 ft, relative flow 2.0e-5, step times bitwise equal (0.34 ft before on Courant steps) |
+| 2 without rain, filled and then drawn down by 300 cfs | L2, water surface bitwise |
+| 2 under rain, 40 cfs more each hour, the cells run empty again and again | **misses L2** on flow: 0.4 % and 0.8 % on one face; water surface within 0.0017 ft (1.5 ft before) |
+| 1 under rain, 400 cfs more each hour | **misses L2**: 4.9 % on one face, water surface within 0.0084 ft, another cell in some rows of `Min Water Surface` |
+
+A withdrawal from a mesh that stays dry is described under [native defects](native-defects.md). HEC-RAS takes 3.8 to
+5.0 s for each plan with its start-up, the engine 0.1 to 0.3 s. `gpu-amg-vram` refuses a withdrawal under rain.
+
 ## Rain at the record edges
 
 For a gridded `PER-CUM` record the first period begins one grid interval before the first
@@ -292,7 +313,7 @@ See [the comparison results](rain-tail-parity.md).
 | a2 | Courant-controlled stepping | `plan.2d_adaptive_time_step` | 122/123 without rain (summary Courant envelope open); WSE bitwise on every variant; admitted by default in the qualified form | L2 on Chippewa with the step clock bitwise, with and without rain; admitted by default in the qualified form |
 | a3 | Reference-line output | `geometry.2d_reference_output` | not started | — |
 | b | Rainfall with infiltration (curve number, then deficit and constant) | `geometry.2d_infiltration` | curve number: L2 on Chippewa (WSE, infiltration bitwise; excess within 2e-17 in), [2d-infiltration.md](2d-infiltration.md); curve number under Courant stepping (run shorter than the reset time, no percent impervious): L2 on Chippewa (WSE, flow and loss series bitwise), admitted by default; percent impervious beside curve number: L2 on two Chippewa derivations (excess within 1e-17 in); deficit and constant: engine rules in place, refused until native references | — |
-| c | Connection inside one 2D area | gated same-mesh connections by default (`SAME_MESH_GATED_*` cells); those without gates run by default with gridded rain alone on a fixed step ([rain](same-mesh-connections.md#rain-with-connections-without-gates)), and need `geometry.same_mesh_experimental` with a loss layer or Courant steps (two-mesh and storage-area connections: `route.model_rejected`) | stock BaldEagle p06 and its derivations with rain, loss layers or Courant stepping taken out are L2; derived p03 with Courant stepping after its 20 h initial ramp fails on 6 cycling cells and needs the opt-in, [same-mesh-connections.md](same-mesh-connections.md#courant-stepping) | — |
+| c | Connection inside one 2D area | gated same-mesh connections by default (`SAME_MESH_GATED_*` cells); those without gates run by default with gridded rain alone on a fixed step ([rain](same-mesh-connections.md#rain-with-connections-without-gates)) and with Courant steps without gridded rain ([Courant steps](same-mesh-connections.md#courant-steps-without-gates)), and need `geometry.same_mesh_experimental` with gridded rain and a loss layer or Courant steps (two-mesh and storage-area connections: `route.model_rejected`) | stock BaldEagle p06 and its derivations with rain, loss layers or Courant stepping taken out are L2; derived p03 with Courant stepping after its 20 h initial ramp fails on 6 cycling cells and needs the opt-in, [same-mesh-connections.md](same-mesh-connections.md#courant-stepping) | — |
 | d | Multi-threaded 2D on Linux | — | diffusion wave: graded on two threads against the Linux solver of HEC-RAS; BaldEagle p18 and p06 and Chippewa_2D (fixed and Courant) give the same bytes at 1, 2 and 4 threads, [linux-qualification.md](linux-qualification.md#thread-count). SWE-ELM: not started | — |
 
 ## Public references

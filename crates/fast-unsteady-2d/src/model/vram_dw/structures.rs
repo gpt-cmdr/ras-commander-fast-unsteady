@@ -64,6 +64,8 @@ pub(in crate::model) struct VramConnections<'a> {
     faces: Vec<usize>,
     stage: Vec<f64>,
     start: Vec<f64>,
+    /// The stage the last structure evaluation took the face points of a weir-equation crest from.
+    points: Vec<f64>,
     discharge: Vec<f64>,
     buffers: [Vec<f64>; 3],
     /// Rows of every connection at the start and after each accepted step.
@@ -116,6 +118,7 @@ impl<'a> VramConnections<'a> {
             cells,
             faces,
             start: stage.clone(),
+            points: stage.clone(),
             stage,
             discharge,
             buffers,
@@ -260,10 +263,13 @@ impl<'a> VramConnections<'a> {
             area: self.area,
             beds: &self.step_beds,
             start: &self.stage,
+            before: &self.start,
             hour: (sample_time / 3600.0) as f32,
             last: Default::default(),
             tolerance: self.tolerance,
             applied: Default::default(),
+            entered: Default::default(),
+            last_read_start: Default::default(),
             fraction: self.fraction,
         };
         let (cells, gate_stage) = (&self.cells, &mut self.gate_stage);
@@ -317,6 +323,8 @@ impl<'a> VramConnections<'a> {
         };
         let result = session.step(input, gridded, Some((self.capacity, &mut answer)));
         self.gate_applied = flux.applied.take();
+        self.points.clear();
+        self.points.extend_from_slice(flux.last_face_point_stage());
         // A stop of the structures reports under its own words, not as a device error.
         result.map_err(|error| stop.unwrap_or(error))
     }
@@ -334,7 +342,7 @@ impl<'a> VramConnections<'a> {
         self.weir_areas.clear();
         let water = WeirWater {
             stage: &self.gate_stage,
-            start: &self.start,
+            start: &self.points,
             beds: &self.step_beds,
         };
         for link in &self.links {
@@ -451,7 +459,7 @@ impl<'a> VramConnections<'a> {
                 };
                 link.result_sample(
                     (self.area, &self.beds),
-                    [used, &self.start],
+                    [used, &self.points],
                     &self.stage,
                     report,
                     &self.discharge,

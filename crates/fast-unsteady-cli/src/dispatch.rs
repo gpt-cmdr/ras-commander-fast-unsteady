@@ -1239,7 +1239,8 @@ fn two_d(
         admitted.push(ok(
             same_mesh::OVERFLOW_KEY,
             format!(
-                "{name}: connection without gates inside one 2D area (overflow through the mesh)"
+                "{name}: connection without gates inside one 2D area (overflow through the mesh or \
+                 by the weir equation)"
             ),
         ));
     }

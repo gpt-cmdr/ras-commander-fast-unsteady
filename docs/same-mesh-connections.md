@@ -35,17 +35,28 @@ the experiment's scope.
 A connection without gates needs no opt-in when all of these hold
 (`same_mesh::UNGATED_QUALIFIED`):
 
-- the water passes over the crest through the mesh (`Use 2D for Overflow = 1`), without culverts;
+- the water passes over the crest alone, without culverts: through the mesh (`Use 2D for Overflow = 1`)
+  or by the weir equation (`= 0`). By the weir equation the crest must also be a broad crest that ends
+  inside the area, not on its perimeter, take its heads from the water surface
+  (`Use WS for Weir Reference = 1`), and leave the plan's `1D-2D Weir Flow Submergence Decay Exponent` at 1;
 - the plan is 2D only, with one 2D area, under the HEC-RAS 7.0 rule set and in US Customary units;
-- diffusion wave with a fixed step, starting from computed initial conditions;
+- diffusion wave, starting from computed initial conditions, with a fixed step or with
+  [Courant steps](#courant-steps-without-gates). Courant steps after an initial-condition ramp-up are outside;
 - no 2D bridge, and no connection with gates inside the same area;
-- no precipitation, or gridded rain alone: no precipitation hydrograph, no infiltration or percent-impervious
-  layer, no storage area ([rain](#rain-with-connections-without-gates)). A breach in a plan with rain is outside.
+- no precipitation, or one kind of it: gridded rain on a fixed step, or an area precipitation hydrograph,
+  which keeps its own opt-in (`bc.2d_precipitation_hydrograph`). Beside the hydrograph the area may have an
+  SCS curve-number layer, with or without a percent-impervious layer; beside gridded rain no loss layer. No
+  storage area ([rain](#rain-with-connections-without-gates)). A breach in a plan with rain or with
+  Courant steps is outside.
 
 A storage-area connection may stand beside it, and it may
 [breach](2d-breach.md#breaches-that-run-by-default). `Use RC Family` may be set with no curve behind
 it, as on every BaldEagle levee. The `1D-2D Weir Flow Submergence Decay Exponent` does not act on
-overflow through the mesh, so any value is accepted in a plan whose connections are all of this kind.
+overflow through the mesh, so any value is accepted in a plan whose connections all overflow that way.
+
+A plan of this form whose weir-equation crest lies below a cell bed is refused
+([crests below a cell bed](#crests-below-a-cell-bed)). A run in which the tail water drowns such a crest ends
+with a warning and is recorded as unqualified ([drowned crests](#drowned-crests)).
 
 The capabilities report lists each one as `geometry.same_mesh_overflow`. The run is not listed under
 `unqualified_features_used`, but its report gives no accuracy tier (`accuracy_tier` is
@@ -111,7 +122,7 @@ Each variable defaults to `0`. The capability guard reports unsupported combinat
 | Variable | Admitted form |
 | --- | --- |
 | `FAST_UNSTEADY_SAME_MESH_CULVERT` | No effect. Culvert groups in ungated connections are part of the experimental form above. |
-| `FAST_UNSTEADY_SAME_MESH_WEIR_EQUATION` | No effect on its own. Ungated weir-equation overflow is part of the experimental form above. |
+| `FAST_UNSTEADY_SAME_MESH_WEIR_EQUATION` | No effect on its own. Ungated weir-equation overflow runs by default on diffusion wave ([connections without gates](#connections-without-gates)) and is part of the experimental form elsewhere. |
 | `FAST_UNSTEADY_SAME_MESH_USER_GATE` | One method-4 gate group with head reference 0, a compiled headwater-only curve, and prescribed openings. This form also requires the weir-equation switch. |
 
 For a method-4 gate, the higher water surface supplies the curve's stage. Flow is signed from the
@@ -451,20 +462,26 @@ hour 0 gets the counts of both runs together.
 ## Weir-equation overflow
 
 An ungated connection with `Use 2D for Overflow = 0` passes its overflow by the weir equation
-instead of through the mesh faces. Admitted: a broad crest, either weir reference
-([energy-grade weir reference](#energy-grade-weir-reference)), US customary units, diffusion
-wave, and fixed-step SWE-ELM without culverts ([below](#weir-equation-overflow-on-swe-elm)). A
-gated weir-equation connection is refused under `geometry.same_mesh_connection`.
+instead of through the mesh faces. On diffusion wave it runs by default in the form of
+[connections without gates](#connections-without-gates). The opt-in also admits the energy-grade
+[weir reference](#energy-grade-weir-reference), culverts, and fixed-step SWE-ELM without culverts
+([below](#weir-equation-overflow-on-swe-elm)). A gated weir-equation connection is refused under
+`geometry.same_mesh_connection`.
 
 - **Faces.** Each connection face whose span holds crest replaces its mesh flux with the weir
   flow over its own stretch of the prepared crest profile (`Transfer::ReplaceFace`). The crest
   is raised to the higher bed of the face's two cells.
 - **Heads.** On each side the water surface is two straight lines: from the face point at the start
   of the face to the cell stage at its middle, and on to the face point at its end. This is the rule
-  of a connection between two meshes. The stage at a face point is the water surface of the mesh face
-  between the two cells beside it, at the start of the step. Where a third cell lies between those
-  two, the higher of its two faces counts.
-- **Flow.** The crest is cut at its profile points and at the middle of the face. Where head and
+  of a connection between two meshes. Neighbouring faces that border the same cell share one stretch,
+  and its middle is where the cell stage counts. Each side has its own stage at a face point: the water
+  surface of the other mesh face of that side's cell that meets the point, read with the bed limits of the
+  two cells of that face. The same holds at the ends of the connection. Where that face is on the area's
+  perimeter or dry, the cell stage counts.
+- **Which stage the face points read.** The first evaluation of a step reads the face points at the
+  stage the *previous* step began with, every later one at the stage this step began with.
+- **Flow.** The crest is cut at its profile points and at the middle of the face; a cut keeps the slope
+  and intercept of its profile piece instead of a line through rounded cut points. Where head and
   crest run within 1e-4 ft/ft of each other a piece passes `C L H^1.5` with the head at its start,
   else the exact integral of `C h^1.5` over its wet part. Each piece is reduced by the broad-crested
   submergence curve, raised to the plan's 1D-2D weir submergence decay exponent. Flow runs from the
@@ -475,6 +492,9 @@ gated weir-equation connection is refused under `geometry.same_mesh_connection`.
   minute.
 - **Coupling.** The weir faces are evaluated with the gates, once per outer iteration at the
   stage entering it, and held without a tangent.
+- **Courant number.** The faces of a weir equation have none: HEC-RAS writes `Maximum Face Courant` 0
+  on every overtopped one (derived BaldEagle p05 and Chippewa_2D p02) though their velocities are up to
+  11 ft/s, and with them left out the steps are cut when HEC-RAS cuts them.
 - **Outputs.** `Weir Variables` (nine columns) follows the two-mesh rule. `Structure Variables`
   Stage HW and Stage TW are the accepted stages of the cells of the face interval that holds the
   weir reference station (`Weir Sta for WS HW/TW`). That station is the middle of the first run
@@ -484,15 +504,14 @@ gated weir-equation connection is refused under `geometry.same_mesh_connection`.
   [reference culvert group](#culvert-groups). These stages matched native on all 432 rows of the
   weir-equation reference. `HW TW Cells` and `HW TW Segments` report the stage of the step's last
   evaluation; a segment's stage is the mean of its two cells.
-- **Known differences.** Native's flow differs from face to face even where every headwater cell
-  has one stage: its water surface slopes along each face, as on a two-mesh crest. The diffusion
-  wave keeps the cell levels, which miss native's segment flows by 0.03% to 0.35% per face on the stock
-  Sayers crest at peak; SWE-ELM follows the lines. Inverted from `dwweq`'s own flows and velocities,
-  the section of a face is off by 0.07% in the median with the cell levels and by 0.03% with the
-  lines, so the lines may close part of that plan's gap. The rule is not switched on there because it
-  changes results. Where the pool rises fast, at the first
-  overflow rows, native's flow is also 1% to 2% below the value at the accepted state, so it is
-  evaluated a little behind it; that rule is not reproduced.
+- **`Face Flow` output.** When a plan asks for `Face Flow`, HEC-RAS writes the weir flow of these faces on
+  derived BaldEagle p05 and 0 on every derived Chippewa_2D p02, with the same version and output options.
+  What decides it is not known. The engine writes the flow. The connection's own `HW TW Segments`,
+  `Weir Variables` and `Structure Variables` hold the flow in both, and match. HEC-RAS does not write
+  `Face Flow` unless asked.
+- **First row.** At time zero HEC-RAS evaluates a crest that starts under water with the initial elevation
+  of the flow file. The engine uses the computed start. Such a crest is [drowned](#drowned-crests) from the
+  first step.
 - **Sign of the face velocity.** Native writes the `Face Velocity` of a weir face as positive from
   headwater to tailwater, whichever way the mesh face points: on 100% of the wet rows of `dwweq` (489
   face rows), its SWE-ELM twin (489) and Millstone p08 (51). The diffusion-wave route keeps the
@@ -503,12 +522,48 @@ gated weir-equation connection is refused under `geometry.same_mesh_connection`.
   levees, gated Sayers Dam with mesh overflow) has every cell within 0.0048 ft, flows within
   3.4e-6 relative, 251 of 434 datasets bitwise and the levee `Structure Variables` bitwise, but
   misses L2 on two `Computations/Min Water Surface` rows: the candidate selects a cell at its bed
-  that is wet by less than one float32 step (argmin-threshold condition iii). `dwweq` (Sayers Dam
-  made ungated weir-equation) has 6 of 24,718 cells off by 0.012 to 0.062 ft, each on one output
-  row where the flood front raises it by several feet in 10 minutes. It misses L2 by those (1.3 ft
-  and 29% of cells before the water-line rule above). On zero-flow rows native leaves Weir
+  that is wet by less than one float32 step (argmin-threshold condition iii). Its levees stand beside a
+  gated connection, so it needs the opt-in. `dwweq` (Sayers Dam made ungated weir-equation, 72 h, up to
+  16,053 cfs) is **L2** without an opt-in: 0.0021 ft, flows within 2.7e-5 relative, the same with
+  `--follow-ras-exactly`. Six of its 24,718 cells were 0.012 to 0.062 ft off before the rules of this list were followed. On zero-flow rows native leaves Weir
   Variables Top Width, Max Depth and Flow Area NaN on some rows and 0 on others, the same rows for
-  every levee; the engine writes NaN, 0 and NaN.
+  every levee; the engine writes NaN, 0 and NaN. The runs with Courant steps are
+  [below](#courant-steps-without-gates).
+
+### Drowned crests
+
+Submergence is the lower water over the higher one, both above the crest. Near 1 the weir equation is so
+steep that its flow answers to the last digits of the two stages, and HEC-RAS stops repeating itself: the
+same plan with a slightly larger inflow gives another flow, and with it other water levels. One-core
+HEC-RAS 7.0.2 against itself, on derived Chippewa_2D p02 crests:
+
+| Crest and steps | HEC-RAS against HEC-RAS with 0.1 cfs more inflow | This engine against HEC-RAS | Output rows at HEC-RAS's iteration limit |
+|---|---:|---:|---:|
+| falling crest, Courant | 2.18 ft | 2.76 ft | 139 of 163 |
+| falling crest, 20 s, rain hydrograph | 2.38 ft | 2.44 ft | 112 of 145 |
+| falling crest, inflow that rises twice, Courant | 3.17 ft | 3.10 ft | 163 of 175 |
+| uneven crest, Courant, rain hydrograph | 1.16 ft | 1.47 ft | 32 of 67 |
+| level crest, backwater from downstream, Courant | 0.82 ft | 0.36 ft | 100 of 223 |
+| one notch, 20 s | 0.001 ft (0.12 ft with 0.2 cfs, 0.82 ft with 0.3 cfs) | 0.027 ft | 30 of 55 |
+
+The engine's figures are with `--follow-ras-exactly`. No engine can match a
+result that its own program does not repeat, so these are not counted as parity, and the default form does
+not hide them: when a crest piece under more than 0.01 ft of water reaches a submergence of 0.95 (level water on both
+sides is 1), the run
+ends with a warning that names the connection and the hour, and lists `geometry.same_mesh_experimental`
+under `unqualified_features_used`. In all eight such pairs the warning's hour comes before the first row on
+which HEC-RAS parts from itself. Every run without the warning, below, is L2.
+
+What helps is a shorter computation interval, or overflow through the mesh, whose flow does not depend on a
+submergence curve.
+
+### Crests below a cell bed
+
+HEC-RAS raises a weir-equation crest that lies below the bed of a cell beside it, and says so in its
+computation messages. How far is not established. With a crest up to 11.7 ft too low HEC-RAS stays stable on
+derived BaldEagle p05, and this engine does not; on derived Chippewa_2D p02 HEC-RAS does not converge either.
+A plan with a crest more than 0.005 ft below a bed is refused (`route.model_rejected`), with or without the
+opt-in. Raise the crest in the geometry, or pass the overflow through the mesh.
 
 ### Weir-equation overflow on SWE-ELM
 
@@ -828,13 +883,74 @@ without gridded rain and a qualified curve-number layer (the `SAME_MESH_GATED_*`
 the variable is `0`: without them 50 of stock p06's 246 datasets have another number of rows than
 native. A plan that starts with an initial-condition ramp-up needs
 `--allow-unqualified-feature geometry.same_mesh_experimental` (`same_mesh::COURANT_AFTER_RAMP`;
-derived p03, [Parity](#parity)). A connection without gates under Courant stepping needs that opt-in
-and `plan.2d_adaptive_time_step`. Two-mesh and storage-area connections are still refused under
+derived p03, [Parity](#parity)). A connection without gates needs no opt-in either, in the form
+[below](#courant-steps-without-gates). Two-mesh and storage-area connections are still refused under
 Courant stepping (`route.model_rejected`). The VRAM-resident driver steps same-mesh connections on the
-Courant clock under the same rules ([gpu-dw-vram.md](gpu-dw-vram.md#same-mesh-connections)).
+Courant clock under the same rules ([gpu-dw-vram.md](gpu-dw-vram.md#same-mesh-connections)), except a
+weir equation: the device's Courant number takes in its faces, so `gpu-amg-vram` refuses that plan.
 
 The step clock is bitwise on the graded plans (stock p06: `Time` and `Time Step` of all 7528
 adaptive rows and of the computation block; derived p03: 4321 of 4321 adaptive rows). The grades are in the [Parity](#parity) table.
+
+### Courant steps without gates
+
+Connections without gates under Courant steps, against one-core HEC-RAS 7.0.2, with `faer` on one thread
+(Linux x86_64) and no opt-in but that of the precipitation hydrograph. "Both" is the default convergence and
+`--follow-ras-exactly`. In every row the complete record of steps (up to 7,271 of them, 9.4 to 75 s on
+BaldEagle and 7.5 to 60 s on Chippewa_2D) equals HEC-RAS's bit for bit. The Chippewa_2D grades are of
+natives without the optional `Face Flow` output, which HEC-RAS writes as 0 there ([above](#weir-equation-overflow)).
+Six of the plans, one or more of each overflow with and without the loss layers, were also run with `mkl`: L2 in both
+modes with the same margins.
+
+| Plan | Overflow, largest | Rain | Water surface, max | Flow, max rel | L2 |
+|---|---:|---|---:|---:|---|
+| BaldEagle p05, Sayers Dam as a weir, 14 h, 1 cfs more inflow | weir equation, 117,318 cfs | none | 0.0041 ft | 3.8e-5 | both |
+| same, stock inflow; also 24 h | weir equation, 119,202 cfs | none | 0.0052 ft | 1.3e-3 on two `Face Flow` rows | all but those |
+| Chippewa_2D, uneven high crest, to 2.2 h | weir equation, 160 cfs | hydrograph | 0.000061 ft | 5.4e-8 | both |
+| Chippewa_2D, two plans with a free overfall | weir equation, 28 cfs | none, hydrograph | 0.000061 ft | 8.8e-8 | both |
+| Chippewa_2D, uneven crest | mesh, 21,886 cfs | none | 0 | 1.4e-7 | both |
+| same | mesh, 21,895 cfs | hydrograph | 0.000061 ft | 1.8e-7 | both |
+| Chippewa_2D, falling crest | mesh, 21,316 cfs | hydrograph | 0.000061 ft | 5.8e-7 | both |
+| Chippewa_2D, one notch; falling crest with an inflow that rises twice | mesh | none | 0.000061 ft | 1.8e-6 | both |
+| Chippewa_2D, uneven or falling crest, SCS curve number with and without percent impervious (5 plans) | mesh, 28,717 cfs | hydrograph | 0.000061 ft | 2.0e-7 | both |
+| Chippewa_2D, uneven high crest, the same two layers, to 2.2 h | weir equation, 147 cfs | hydrograph | 0.000061 ft | 1.1e-7 | both |
+| Chippewa_2D, two plans with a free overfall, the same two layers; one also on a fixed 20 s step | weir equation, 28 cfs | hydrograph | 0.000061 ft | 8.8e-8 | both |
+| Chippewa_2D, one notch, to 0.8 h ([drowned](#drowned-crests), so marked) | weir equation, 21,031 cfs | hydrograph | 0.000061 ft | 2.0e-8 | `--follow-ras-exactly` |
+
+The largest undrowned weir-equation flows on Chippewa_2D are small, because its flat river drowns any crest
+that passes more; the large ones are on BaldEagle.
+
+The two `Face Flow` rows are mesh faces in the still pool above the dam. The levels of their cells are one
+float32 step (0.00006 ft) apart, which sets a flow of 150 or 336 cfs where the dam passes 14,246. HEC-RAS with
+1 cfs more inflow gives 148.8 cfs there, as the engine does (148.5), and differs from its own first run by
+2.7e-3. A plan with HEC-RAS's default outputs has no `Face Flow`.
+
+With the loss layers (2.9 to 3.6 in of rain, up to 2.5 in infiltrated) the cumulative precipitation,
+infiltration and excess depths are within 1e-6 in of HEC-RAS's. The rain is continuous, so no cell resets its
+initial loss in these runs.
+
+One BaldEagle plan with a rain hydrograph and Courant steps (dam overflow 196,142 cfs, 9 h) is 0.0149 ft off in
+6 cells at the flood front, with the step times equal. HEC-RAS stops at its iteration limit on 678 of its 862
+steps, so the run is no measure of parity. The same plan for 7 h with a 20 s interval (57,486 cfs) with
+`--follow-ras-exactly` takes the same 6,480 step times bit for bit and has every cell within 0.0074 ft and flows within
+4.5e-4, but **misses L2 on one of the 4,042 tail-water values** of the Upper Levee, by 3.4 ft where that segment carries
+no flow: a segment's stage is the mean of its two cells when both are wet, and one of them wets a row later in the
+engine. By default the engine takes 1,195 steps again that did not converge
+([converged steps](converged-steps.md)). It then warns, and 3,531 of 24,718 cells differ by more than 0.01 ft, up to
+4.14 ft.
+
+Run times, one core, on one Windows workstation that did other work meanwhile, HEC-RAS and then the engine:
+
+| Plans | HEC-RAS | Engine |
+|---|---:|---:|
+| BaldEagle, Courant, 14 h, 1 cfs more inflow / stock inflow | 289 s / 373 s | 130 s / 131 s |
+| BaldEagle, Courant, 24 h, stock inflow | 905 s | 325 s |
+| BaldEagle, Courant, 7 h, rain, exact / default | 2,977 s | 206 to 310 s / 1,465 s |
+| 44 Chippewa_2D plans, each (start-up included) | 4.5 to 23 s | 0.1 to 0.6 s |
+
+Not compared: gridded rain with Courant steps or a loss layer beside a connection without gates, a
+deficit-and-constant or Green-Ampt layer there, Courant steps after an initial-condition ramp-up, a breach under
+Courant steps, HEC-RAS 6.6, and `gpu-amg`. All but the last keep their opt-ins.
 
 ## SWE-ELM
 
@@ -876,7 +992,9 @@ p06 runs by default and grades L2 at 0.00067 ft.
 
 The form without gates runs by default (`same_mesh::UNGATED_QUALIFIED`) in the plans named under
 [connections without gates](#connections-without-gates). Every run below used one core of HEC-RAS
-7.0.2 on one side, and this engine without an opt-in on the other:
+7.0.2 on one side, and this engine without an opt-in on the other. The runs with overflow by the weir
+equation are under [weir-equation overflow](#weir-equation-overflow), those with Courant steps under
+[Courant steps without gates](#courant-steps-without-gates):
 
 | Plans | Runs | Largest water-surface difference |
 |---|---:|---:|
@@ -920,8 +1038,11 @@ Both GPU solvers were compared on the gridded plans. The eight Chippewa_2D plans
 138,005-cell model `gpu-amg` is 0.460 ft and `gpu-amg-vram` 0.562 ft off in the worst cell, 2 cells are over 0.01 ft,
 and the connection flows agree to 1.2e-7.
 
-Not compared: an infiltration layer or Courant steps with rain beside these connections, HEC-RAS 6.6 with rain,
-and a breach in a plan with rain. They stay outside the default form.
+Rain hydrographs with Courant steps, and with overflow by the weir equation, are in the table of
+[Courant steps without gates](#courant-steps-without-gates).
+
+Not compared: gridded rain with a loss layer or with Courant steps beside these connections, HEC-RAS 6.6
+with rain, and a breach in a plan with rain. They stay outside the default form.
 
 The gated form (one sluice gate group) is qualified: `same_mesh::GATED_QUALIFIED` is `true`. A gated
 connection runs without the opt-in except in the four cases named at the top of this page. A plan

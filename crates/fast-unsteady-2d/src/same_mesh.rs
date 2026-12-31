@@ -27,9 +27,8 @@
 //! these connections.
 //!
 //! The form with a gate group runs by default ([`GATED_QUALIFIED`]). So does a connection without
-//! gates and culverts that overflows through the mesh, in the plan form of
-//! `crate::route::plan_fixed_step_gap`, also with gridded rain without a loss layer
-//! ([`UNGATED_QUALIFIED`]). Any other needs the opt-in [`UNQUALIFIED_KEY`].
+//! gates and culverts that overflows through the mesh or by the weir equation, in the plan form of
+//! `crate::route::connection_plan_gap` ([`UNGATED_QUALIFIED`]). Any other needs the opt-in [`UNQUALIFIED_KEY`].
 //!
 //! Default-off switches extend this route to prescribed user gate curves with weir-equation
 //! overflow. Other forms are refused with [`REFUSAL_KEY`] and a detail for each disqualifier.
@@ -74,8 +73,9 @@ pub const STOP_KEYS: [&str; 2] = [CREST_ABOVE_LAST_KNOT_KEY, GATE_RANGE_KEY];
 pub const OVERFLOW_KEY: &str = "geometry.same_mesh_overflow";
 
 /// Whether a connection without gates that fits the experimental form can be admitted without the
-/// opt-in. On for mesh overflow without culverts in the graded plan form ([`ungated_reason`]):
-/// docs/same-mesh-connections.md, "Connections without gates".
+/// opt-in. On without culverts in the graded plan form ([`ungated_reason`]), for overflow through
+/// the mesh and by the weir equation: docs/same-mesh-connections.md, "Connections without gates".
+/// A run that drowns a weir-equation crest is marked with [`UNQUALIFIED_KEY`] when it ends.
 pub const UNGATED_QUALIFIED: bool = true;
 
 /// Whether a connection with one sluice gate group that fits the experimental form is admitted
@@ -671,19 +671,29 @@ fn opt_in_reason(
 }
 
 /// Why a connection without gates needs the opt-in, or `None` for the form that runs without it:
-/// mesh overflow over the crest alone, in a plan without `plan_gap`
-/// (`crate::route::plan_fixed_step_gap`) and without a gated same-mesh connection (`gate_beside`).
+/// overflow over the crest alone, through the mesh or by the weir equation, in a plan without
+/// `plan_gap` (`crate::route::connection_plan_gap`) and without a gated same-mesh connection
+/// (`gate_beside`). `at_perimeter`: a weir-equation crest reaches the area's perimeter, where the
+/// face point at its end has no mesh face beyond it; no comparison has one. `decay_changed`: the
+/// plan's 1D-2D weir submergence decay exponent is not 1, which overflow through the mesh never
+/// reads.
 fn ungated_reason(
     row: &ConnectionRow,
     plan_gap: Option<&'static str>,
     gate_beside: bool,
+    at_perimeter: bool,
+    decay_changed: bool,
 ) -> Option<&'static str> {
-    if row.use_2d_for_overflow != Some(1.0) {
-        Some("overflow by the weir equation")
+    if row.use_2d_for_overflow.is_none() {
+        Some("with an unknown overflow method")
     } else if !row.is_overflow_only() {
         Some("with culverts")
     } else if gate_beside {
         Some("beside a gated connection in the same mesh")
+    } else if at_perimeter {
+        Some("overflow by the weir equation up to the area's perimeter")
+    } else if decay_changed && row.use_2d_for_overflow == Some(0.0) {
+        Some("overflow by the weir equation with a changed submergence decay exponent")
     } else {
         plan_gap
     }
@@ -720,8 +730,6 @@ fn mismatch(
         Some("with culverts, up to 1.9 ft off in a few cells beside the connection")
     } else if weir_equation && swe_elm {
         Some("overflow by the weir equation on SWE-ELM is up to 5.4 ft off")
-    } else if weir_equation {
-        Some("overflow by the weir equation is up to 0.06 ft off in a few cells at the flood front")
     } else if swe_elm && pool_beside {
         Some("beside a storage-area connection on SWE-ELM, up to 7.4 ft off")
     } else {
@@ -746,6 +754,23 @@ fn absent_momentum(written_by: RuleSet) -> Option<f64> {
         RuleSet::Hecras66 => Some(0.0),
         RuleSet::Hecras70 => None,
     }
+}
+
+/// Whether either end of a connection is a face point on the perimeter of its 2D area.
+fn ends_on_perimeter(
+    bundle: &Bundle,
+    structure: usize,
+    name: &str,
+    area: &str,
+) -> Result<bool, String> {
+    let points = crate::weir_connectivity::WeirConnectivityTable::read(bundle)?
+        .side(structure, name, "HW")?;
+    let path = format!("Geometry/2D Flow Areas/{area}/FacePoints Is Perimeter");
+    let (_, perimeter) = bundle.h5.i32_array(&path)?;
+    Ok([points.first(), points.last()]
+        .into_iter()
+        .flatten()
+        .any(|&(point, _)| perimeter.get(point) != Some(&0)))
 }
 
 /// The structure rows of a geometry, as far as the guard reads them.
@@ -1036,7 +1061,7 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
     };
     let courant = crate::adaptive::NativeCourantControls::read(h)?.is_some();
     let ramp = initial_ramp(parameters);
-    let plan_gap = crate::route::plan_fixed_step_gap(bundle, true)?;
+    let plan_gap = crate::route::connection_plan_gap(bundle, ramp)?;
     let swe_elm = plan.equation_sets.iter().any(|set| set == "SWE-ELM");
     let gate_beside = table.fields.iter().enumerate().any(|(i, item)| {
         StructureTable::is_same_mesh(item)
@@ -1044,6 +1069,7 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
                 .number("Gate Groups", i)
                 .is_some_and(|groups| groups > 0.0)
     });
+    let decay_changed = crate::mesh_connection::weir_decay_exponent(bundle)? != 1.0;
     let pool_beside = table
         .fields
         .iter()
@@ -1121,7 +1147,16 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
             && (gated || row.use_2d_for_overflow == Some(0.0));
         let mut opt_in_reason = opt_in_reason(plan.ruleset, gated, energy_reference, ramp, courant);
         if !gated {
-            opt_in_reason = opt_in_reason.or(ungated_reason(&row, plan_gap, gate_beside));
+            let at_perimeter = row.use_2d_for_overflow == Some(0.0)
+                && reasons.is_empty()
+                && ends_on_perimeter(bundle, i, &row.name, &item[3])?;
+            opt_in_reason = opt_in_reason.or(ungated_reason(
+                &row,
+                plan_gap,
+                gate_beside,
+                at_perimeter,
+                decay_changed,
+            ));
         }
         if outlet_curve {
             opt_in_reason = opt_in_reason.or(Some(OUTLET_CURVE));
@@ -1246,7 +1281,7 @@ mod tests {
         says(&gated, false, Some(COURANT_AFTER_RAMP), "Courant");
         says(&gated, false, Some(HECRAS_66_AFTER_RAMP), "6.6");
         says(&culvert, false, None, "culverts");
-        says(&weir, false, None, "0.06 ft");
+        assert_eq!(mismatch(&weir, false, false, false, None), None);
         says(&weir, true, None, "SWE-ELM");
         let beside = mismatch(&levee, true, true, false, None);
         assert!(beside.is_some_and(|what| what.contains("storage-area")));
@@ -1259,11 +1294,11 @@ mod tests {
                 "{reason}"
             );
         }
-        // The energy reference matches, Courant steps were never compared, and SWE-ELM matches
+        // The energy reference matches, 1D elements were never compared, and SWE-ELM matches
         // after time zero.
         for (row, swe, reason) in [
             (&gated, false, Some(ENERGY_REFERENCE)),
-            (&levee, false, Some("with Courant stepping")),
+            (&levee, false, Some("with 1D elements")),
             (&levee, true, None),
         ] {
             assert_eq!(mismatch(row, swe, false, false, reason), None);
@@ -1390,8 +1425,8 @@ mod tests {
         assert!(!connection(false, true).admitted_by_default());
     }
 
-    /// Without gates, only mesh overflow over the crest alone runs by default, in the graded plan
-    /// form and away from a gate.
+    /// Without gates, only overflow over the crest alone runs by default, in the graded plan form,
+    /// away from a gate and, by the weir equation, from the area's perimeter.
     #[test]
     fn an_ungated_connection_runs_by_default_only_in_the_graded_form() {
         let levee = ConnectionRow {
@@ -1399,23 +1434,31 @@ mod tests {
             use_rc_family: Some(1.0),
             ..qualified_row()
         };
-        assert_eq!(ungated_reason(&levee, None, false), None);
         let gap = Some("with precipitation");
-        assert_eq!(ungated_reason(&levee, gap, false), gap);
-        assert!(ungated_reason(&levee, None, true).is_some());
-        for overflow in [Some(0.0), None] {
+        for overflow in [Some(1.0), Some(0.0)] {
             let weir = ConnectionRow {
                 use_2d_for_overflow: overflow,
                 ..levee.clone()
             };
-            assert!(ungated_reason(&weir, None, false).is_some());
+            assert_eq!(ungated_reason(&weir, None, false, false, false), None);
+            assert_eq!(ungated_reason(&weir, gap, false, false, false), gap);
+            assert!(ungated_reason(&weir, None, true, false, false).is_some());
+            assert!(ungated_reason(&weir, None, false, true, false).is_some());
+            // Overflow through the mesh has no submergence factor to raise to the exponent.
+            let changed = ungated_reason(&weir, None, false, false, true);
+            assert_eq!(changed.is_some(), overflow == Some(0.0));
         }
+        let unknown = ConnectionRow {
+            use_2d_for_overflow: None,
+            ..levee.clone()
+        };
+        assert!(ungated_reason(&unknown, None, false, false, false).is_some());
         for culverts in [Some(1.0), None] {
             let culvert = ConnectionRow {
                 culvert_groups: culverts,
                 ..levee.clone()
             };
-            assert!(ungated_reason(&culvert, None, false).is_some());
+            assert!(ungated_reason(&culvert, None, false, false, false).is_some());
         }
     }
 
