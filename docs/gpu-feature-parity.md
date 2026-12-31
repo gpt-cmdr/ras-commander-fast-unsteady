@@ -1,7 +1,7 @@
 # GPU feature parity with the CPU engine
 
 What each GPU solver runs, before and after the change that opened the remaining routes, and how the
-runs compare. All GPU solvers are experimental and need their opt-in keys. "Runs" is not an accuracy
+runs compare. All GPU solvers are experimental. Hybrid diffusion wave needs no solver key. "Runs" is not an accuracy
 claim: the measured tables below say what was compared.
 
 - **Hybrid** (`--solver gpu-amg`): the host computes the physics and the GPU solves the 2D pressure
@@ -34,7 +34,8 @@ fixed step and on the Courant clock, came with separate changes and are not in t
 | Storage-area gate or weir | refused | runs | runs | runs |
 | Storage-area breach | refused | runs | refused | runs |
 | Same-mesh crest that does not change | refused | runs | refused | runs |
-| Same-mesh breach, interior outlets, a face shared by two boundary lines | refused | runs where the CPU does | refused | refused, named |
+| Same-mesh breach, interior outlets | refused | runs where the CPU does | refused | [ordered cut faces](solver-coverage.md#breaches-and-gpu-limits) with the plugin extension |
+| A face shared by two boundary lines | refused | runs where the CPU does | refused | refused, named |
 | 6.6 rules | refused | runs where the CPU does | refused | refused, named |
 | **1D and 2D coupled** | | | | |
 | FD reach with lateral diffusion wave | runs | runs | refused | refused, named |

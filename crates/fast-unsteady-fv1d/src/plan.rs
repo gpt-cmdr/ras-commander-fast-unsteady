@@ -58,12 +58,12 @@ pub fn solve_mesh_lateral(
     solver: &mut dyn LinearSolver,
     coupling: &mut dyn MeshLateral,
 ) -> Result<PlanResult, String> {
-    solve_plan(bundle, solver, false, Some(coupling))
+    solve_plan(bundle, solver, false, Some(coupling), false)
 }
 
 /// Runs the supported finite-volume plan and constructs its HDF results tree.
 pub fn solve(bundle: &Bundle, solver: &mut dyn LinearSolver) -> Result<PlanResult, String> {
-    solve_plan(bundle, solver, false, None)
+    solve_plan(bundle, solver, false, None, false)
 }
 
 /// Runs a native-bundle crossing comparison through the experimental FV coupling.
@@ -71,7 +71,20 @@ pub fn solve_crossings(
     bundle: &Bundle,
     solver: &mut dyn LinearSolver,
 ) -> Result<PlanResult, String> {
-    solve_plan(bundle, solver, true, None)
+    solve_plan(bundle, solver, true, None, false)
+}
+
+/// Explicitly opt in to scalar arithmetic and faer for a standalone downstream stage.
+/// No native accuracy grade applies. Coupled and custom solvers retain their existing guard.
+#[cfg(feature = "faer")]
+pub fn solve_faer_with_stage(bundle: &Bundle, crossings: bool) -> Result<PlanResult, String> {
+    solve_plan(
+        bundle,
+        &mut crate::DefaultSolver::default(),
+        crossings,
+        None,
+        true,
+    )
 }
 
 /// The encroachment feature in `caps`, as a refusal message, whatever its support class.
@@ -93,6 +106,7 @@ fn solve_plan(
     solver: &mut dyn LinearSolver,
     rated: bool,
     mut mesh: Option<&mut dyn MeshLateral>,
+    allow_faer_stage: bool,
 ) -> Result<PlanResult, String> {
     let caps = fast_unsteady_bundle::capability::assess(bundle)?;
     if let Some(refused) = caps.refusals().find(|feature| {
@@ -163,8 +177,11 @@ fn solve_plan(
     let prescribed_stage = boundaries
         .iter()
         .any(|bc| matches!(bc, Some(Boundary::StageHydrograph { .. })));
-    if prescribed_stage && !Arithmetic::for_linked_mkl(true, solver.name()).is_native() {
-        return Err("FV downstream stage hydrographs require the linked oneMKL backend".into());
+    if prescribed_stage
+        && !allow_faer_stage
+        && !Arithmetic::for_linked_mkl(true, solver.name()).is_native()
+    {
+        return Err("FV downstream stage hydrographs require linked oneMKL or the standalone faer stage opt-in".into());
     }
     let schedule = Schedule::read(&bundle.summary)?;
     let weir = lateral.then(|| HagerWeir::read(bundle)).transpose()?;

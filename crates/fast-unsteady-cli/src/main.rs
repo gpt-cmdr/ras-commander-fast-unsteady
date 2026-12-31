@@ -151,8 +151,8 @@ USAGE:
       Output, additional HDF output variables, the unsteady encroachment analysis); the report's
       omitted_outputs record lists them (docs/omitted-outputs.md).
       --solver names the FV 1D backend a later solve will use, so a plan that backend rejects
-      (a stage hydrograph on faer) is refused here as it is by solve. So is a plan whose route,
-      solver or structures do not have a correction flag of solve that is given here.
+      (such as a stage hydrograph on faer without its key) is refused here too. Both commands
+      refuse a plan whose route, solver or structures cannot apply a requested correction.
       The report names the HEC-RAS rule set (ruleset): 7.0 for HEC-RAS 7.0.x bundles, 6.6
       for HEC-RAS 6.6 bundles. --ruleset names the rules instead, for a bundle written by any
       release (7.0.2 and 7.0.1 mean 7.0). The result is then unqualified, and the report says so.
@@ -295,7 +295,8 @@ USAGE:
       geometry.2d_ic_points, plan.2d_adaptive_time_step.short_step,
       bc.2d_precipitation_hydrograph, ic.2d_startup_mode, restart.write_time_name,
       plan.weir_submergence_decay_exponent, geometry.same_mesh_crest_above_last_knot,
-      solver.gpu_dw_vram, solver.gpu_swe, solver.fenchel_gate, solver.strict_volume,
+      solver.gpu_dw_vram, solver.gpu_swe, solver.amg_swe_elm, solver.faer_fv_stage,
+      solver.fenchel_gate, solver.strict_volume,
       run.slab_checkpoint, plan.2d_advanced_convergence, event.wind, physics.swe_hll_tsg,
       physics.swe_sx, physics.ras2025_explicit; what a plan does without its key is in
       docs/known-gaps.md.
@@ -317,8 +318,11 @@ USAGE:
       engine_report.accuracy_tier_cap names with the reason), with
       engine_report.accuracy_tier_evidence citing the evidence by SHA-256. --rust-mode strict
       is the default (turbo is not in this build).
-      --solver amg and --solver gpu-amg are experimental. CPU AMG is restricted to
-      diffusion wave and FD lateral diffusion wave. gpu-amg also runs the 2D systems of
+      FV downstream stage hydrographs on faer require --allow-unqualified-feature
+      solver.faer_fv_stage (scalar arithmetic, no native grade).
+      --solver amg and --solver gpu-amg are experimental. CPU AMG runs on diffusion wave
+      and FD lateral diffusion wave. Standalone SWE-ELM needs --allow-unqualified-feature
+      solver.amg_swe_elm (prior 0.371 ft stage error). gpu-amg also runs the 2D systems of
       direct and FV lateral routes. SWE-ELM, SWE-LIA and coupled SWE-ELM require
       --allow-unqualified-feature solver.gpu_swe with gpu-amg. Their physics and 1D
       solves stay on the host. Pure 1D routes refuse AMG. Hybrid systems of
@@ -341,8 +345,8 @@ USAGE:
       The VRAM-resident SWE-ELM / SWE-LIA engine is experimental too: --solver gpu-amg-vram
       together with --allow-unqualified-feature solver.gpu_swe (or FAST_UNSTEADY_GPU_SWE=1) steps a
       standalone single-area SWE plan on the device. Coriolis, uniform wind, bridge drag
-      and face outputs need the corresponding plugin extensions. Changing mesh crests and
-      prescribed interior outlets require the hybrid solver. Each engine has its own opt-in.
+      and face outputs need the corresponding plugin extensions. Changing mesh crests
+      require fu_gpu_swe_set_cut_faces. The resident SWE engine requires 7.0 rules.
       Without an AMG solver none of these variables is read. engine_report.solver names the
       solver that ran (gpu-amg with no GPU solve reports amg), solver_requested the one asked
       for, and the amg and gpu_amg blocks the settings in force and the solve counts.
@@ -744,6 +748,8 @@ impl Args {
             // The opt-in without the variable changes nothing; the variable without the opt-in is
             // refused before a plan is opened.
             allow_fenchel: has(dispatch::FENCHEL_KEY),
+            allow_amg_swe: has(fast_unsteady_2d::route::UNQUALIFIED_AMG_SWE),
+            allow_faer_fv_stage: has(dispatch::FAER_FV_STAGE),
             strict_volume: has(fast_unsteady_2d::route::UNQUALIFIED_STRICT_VOLUME)
                 && fast_unsteady_2d::dw::strict_volume_from_env() == Ok(true),
         }
@@ -762,6 +768,7 @@ impl Args {
             allow_swe_crest_extension: options.allow_unqualified_crest_extension
                 || options.allow_unqualified_same_mesh,
             gpu_swe: options.allow_unqualified_gpu_swe,
+            amg_swe: options.allow_amg_swe,
             strict_volume: options.strict_volume,
             physics: self.physics,
             ..self.switches
@@ -1571,7 +1578,7 @@ fn select_fd_solver(requested: Option<&str>) -> Result<(), String> {
 
 fn solve_fv(
     b: &Bundle,
-    backend: Option<&str>,
+    args: &Args,
     crossings: bool,
 ) -> Result<(PlanResult, &'static str), String> {
     let solve = if crossings {
@@ -1579,22 +1586,26 @@ fn solve_fv(
     } else {
         fast_unsteady_fv1d::plan::solve
     };
-    // oneMKL PARDISO is the default whenever it is linked; faer is the opt-in.
-    let default = if cfg!(feature = "mkl-link") {
-        "mkl"
-    } else {
-        "faer"
-    };
+    let options = args.dispatch_options();
+    let backend = dispatch::fv_backend(options.solver, cfg!(feature = "mkl-link"));
     let _ = (b, solve);
-    match backend.unwrap_or(default) {
+    match backend {
         #[cfg(feature = "faer")]
-        "faer" => solve(b, &mut fast_unsteady_fv1d::DefaultSolver::default())
+        dispatch::SolverChoice::Faer if options.allow_faer_fv_stage => {
+            fast_unsteady_fv1d::plan::solve_faer_with_stage(b, crossings)
+                .map(|r| (r, "faer-sparse-llt"))
+        }
+        #[cfg(feature = "faer")]
+        dispatch::SolverChoice::Faer => solve(b, &mut fast_unsteady_fv1d::DefaultSolver::default())
             .map(|r| (r, "faer-sparse-llt")),
         #[cfg(feature = "mkl-link")]
-        "mkl" => {
+        dispatch::SolverChoice::Mkl => {
             solve(b, &mut fast_unsteady_fv1d::native_parity_solver()).map(|r| (r, "mkl-pardiso"))
         }
-        name => Err(format!("FV backend {name} is unavailable in this build")),
+        _ => Err(format!(
+            "FV backend {} is unavailable in this build",
+            args.backend.as_deref().unwrap_or("default")
+        )),
     }
 }
 
@@ -2867,7 +2878,7 @@ fn run_command(
             }
             let tree = match route {
                 Route::Fv1d { crossings } => {
-                    let (result, backend) = match solve_fv(&b, args.backend.as_deref(), crossings) {
+                    let (result, backend) = match solve_fv(&b, &args, crossings) {
                         Ok(r) => r,
                         Err(e) => return refused_at_solve(&libm, route, e),
                     };
@@ -3929,7 +3940,7 @@ fn run_command(
                 let (mut solves, mut steps, mut backend) = (0, 0, "");
                 for _ in 0..args.repeat.max(1) {
                     let start = Instant::now();
-                    let (r, name) = match solve_fv(&b, args.backend.as_deref(), crossings) {
+                    let (r, name) = match solve_fv(&b, &args, crossings) {
                         Ok(r) => r,
                         Err(e) => return fail(3, e),
                     };

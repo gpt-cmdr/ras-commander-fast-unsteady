@@ -179,15 +179,13 @@ pub enum Backend {
     Faer,
     Mkl,
     /// CPU pairwise-aggregation AMG-FCG (`--solver amg`). Opt-in and experimental: L2 at most,
-    /// diffusion wave only (see [`admission::solver_refusal`]).
+    /// standalone SWE-ELM requires [`UNQUALIFIED_AMG_SWE`].
     Amg,
     /// CUDA AGMG hybrid (`--solver gpu-amg`). SWE requires a separate opt-in and
     /// remains unqualified. This backend needs a build with the `gpu-amg` feature and the plugin at run time.
     GpuAmg,
-    /// VRAM-resident CUDA diffusion wave (`--solver gpu-amg-vram` with the
-    /// [`UNQUALIFIED_GPU_DW_VRAM`] opt-in). Experimental and unqualified: standalone
-    /// diffusion wave only (fixed step or Courant clock); needs the `gpu-amg` feature
-    /// and a plugin with the resident entry points at run time.
+    /// Experimental resident CUDA engine for standalone DW or SWE with its equation-specific
+    /// opt-in and a plugin with the corresponding device entry points.
     GpuAmgVram,
 }
 
@@ -2228,6 +2226,8 @@ pub const DIAGNOSTIC_KEYS: [&str; 4] = [
 /// the existing physics on the host, including FD lateral exchange. The resident
 /// solver additionally checks its single-area and plugin requirements.
 pub const UNQUALIFIED_GPU_SWE: &str = "solver.gpu_swe";
+/// Experimental CPU AMG pressure solves on standalone SWE-ELM only.
+pub const UNQUALIFIED_AMG_SWE: &str = "solver.amg_swe_elm";
 /// The environment switch that is the same opt-in as [`UNQUALIFIED_GPU_SWE`].
 pub const GPU_SWE_ENV: &str = "FAST_UNSTEADY_GPU_SWE";
 
@@ -3893,6 +3893,8 @@ pub struct Switches {
     pub allow_swe_crest_extension: bool,
     /// Admit experimental hybrid or resident GPU pressure solves ([`UNQUALIFIED_GPU_SWE`]).
     pub gpu_swe: bool,
+    /// Allow CPU AMG on standalone SWE-ELM despite measured differences from HEC-RAS.
+    pub amg_swe: bool,
     /// Test the volume residual of the dry cells too ([`UNQUALIFIED_STRICT_VOLUME`]).
     pub strict_volume: bool,
     /// The physics to solve. In the library the switch is itself the request; the command line
@@ -4251,7 +4253,8 @@ fn run_engine(
     refuse_corrections(bundle, engine, Some(backend), corrections)?;
     // A backend the engine cannot run is refused here as well as by the dispatcher, so a caller
     // that skips the capability report gets the same verdict.
-    if let Some(refused) = admission::solver_refusal(engine, backend) {
+    if let Some(refused) = admission::solver_refusal_with_amg_swe(engine, backend, switches.amg_swe)
+    {
         return Err(format!("{}: {}", refused.key, refused.detail));
     }
     // Callers that skip the capability report must not get results missing the regions' output.
@@ -4656,12 +4659,9 @@ fn run_engine(
                             crate::dw::faer_solver()
                         }
                     }
-                    // The device solves every pressure system; the host engine only analyses
-                    // the pattern when it is built, which the CPU AMG does without a setup.
-                    LinearMethod::Amg if device => crate::dw::amg_solver(),
+                    LinearMethod::Amg => crate::dw::amg_solver(),
                     #[cfg(feature = "gpu-amg")]
                     LinearMethod::GpuAmg => crate::dw::gpu_amg_solver(),
-                    LinearMethod::Amg => unreachable!("CPU AMG is refused before a SWE solve"),
                     #[allow(unreachable_patterns)]
                     _ => unreachable!("backend availability is checked above"),
                 }
@@ -4708,7 +4708,7 @@ fn run_engine(
                     LinearMethod::Faer => "faer-sparse-cholesky",
                     LinearMethod::GpuAmg if device => "gpu-amg-swe-vram",
                     LinearMethod::GpuAmg => "gpu-amg-spd",
-                    LinearMethod::Amg => unreachable!("CPU AMG is refused before a SWE solve"),
+                    LinearMethod::Amg => "amg-spd",
                 },
                 corrections: crate::corrections::Corrections {
                     si_swe_gravity: plan_gravity,
@@ -4726,6 +4726,7 @@ fn run_engine(
                     .then_some(Gate::CoupledSweElm.name())
                     .into_iter()
                     .chain(gpu.then_some(UNQUALIFIED_GPU_SWE))
+                    .chain((backend == Backend::Amg).then_some(UNQUALIFIED_AMG_SWE))
                     .chain(
                         pcg.filter(|options| {
                             engine != Engine::SweElm

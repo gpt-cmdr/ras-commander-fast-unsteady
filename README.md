@@ -137,6 +137,9 @@ Use **full** for SI inputs and in-place updates. Run **fast-unsteady solve --hel
 
 ### Linear solvers
 
+See [Solver coverage](docs/solver-coverage.md) for the five Desktop choices, plan types,
+required opt-ins, accuracy evidence and size thresholds.
+
 | `--solver` | Library | Notes |
 |---|---|---|
 | omitted | Certified Jacobi-PCG for standalone CPU SWE-ELM | The direct solver handles uncertified corrections. Standalone diffusion wave defaults to faer when available. |
@@ -159,7 +162,7 @@ faer levels against Windows HEC-RAS 7.0.2 at one core, from the qualification ma
 | BaldEagle p19 (no breach) | 2D SWE-ELM | L1 | L2 |
 | Chippewa p02 | 2D SWE-ELM | L1 | **not qualified** (0.145 ft) |
 | 3ReachUnsteady p02, HagerLatWeir p06 | 1D FV | L1 | L1 |
-| MixedFlow p02 | 1D FV | L1 | refused (downstream stage hydrographs need oneMKL) |
+| MixedFlow p02 | 1D FV | L1 | unqualified (requires `solver.faer_fv_stage`) |
 | 3ReachUnsteady p01, JunctionHydraulics p01 and p02 (river crossings) | 1D FV | L1 | **not qualified** (beyond 0.01 ft) |
 
 The table is a Windows result. On Linux x86_64 the 2D-only diffusion wave is qualified at L2 with
