@@ -11,7 +11,8 @@ mod common;
 use channel::{LONG, Scratch, WIDE, plan, text, wave, write_plan};
 use fast_unsteady_bundle::hdf::H5;
 use fast_unsteady_h5::build::{
-    F32, I32, attr_i32, attr_str, compound_type, contiguous, f32_dataset, f64_dataset, i32_dataset,
+    F32, I32, attr_f32, attr_i32, attr_str, compound_type, contiguous, f32_dataset, f64_dataset,
+    i32_dataset,
 };
 use fast_unsteady_h5::{Dataset, File, H5Type};
 use serde_json::Value;
@@ -60,12 +61,13 @@ enum Field<'a> {
 }
 
 fn table(name: &str, columns: &[&str], rows: &[Vec<Field>]) -> Dataset {
+    const TEXT_WIDTH: u32 = 24; // Includes "Weir/Gate/Culverts".
     let mut types = Vec::new();
     for (column, field) in columns.iter().zip(&rows[0]) {
         types.push((
             *column,
             match field {
-                Field::Text(_) => H5Type::Str { len: 16 },
+                Field::Text(_) => H5Type::Str { len: TEXT_WIDTH },
                 Field::Int(_) => I32,
                 Field::Float(_) => F32,
             },
@@ -76,7 +78,7 @@ fn table(name: &str, columns: &[&str], rows: &[Vec<Field>]) -> Dataset {
         match field {
             Field::Text(text) => {
                 data.extend(text.as_bytes());
-                data.resize(data.len() + 16 - text.len(), 0);
+                data.resize(data.len() + TEXT_WIDTH as usize - text.len(), 0);
             }
             Field::Int(value) => data.extend(value.to_le_bytes()),
             Field::Float(value) => data.extend(value.to_le_bytes()),
@@ -1040,5 +1042,114 @@ fn a_66_terminal_turn_keeps_both_reporting_faces_and_requires_an_attached_chain(
             std::fs::write(&path, bad).unwrap();
             refused("6.6", reason);
         }
+    }
+}
+
+#[test]
+fn mixed_66_sidecar_routes_the_bridge_and_weir_in_either_order() {
+    let scratch = Scratch::new("mixed-bridge-weir");
+    let dir = scratch.path("mixed");
+    let one = Placed {
+        name: NAME,
+        column: COLUMN,
+        upstream: UPSTREAM,
+        downstream: DOWNSTREAM,
+        ends: [200.0, 0.0],
+        rows: &[1, 0],
+    };
+    let plan = bridges_with(&dir, Written::Hecras66, &[one], |file| {
+        file.group_attrs
+            .iter_mut()
+            .find(|(path, _)| path == channel::PARAMETERS)
+            .unwrap()
+            .1
+            .extend([
+                attr_f32("1D-2D Weir Flow Submergence Decay Exponent", 1.0),
+                attr_f32("1D-2D Flow Tolerance", 1.0),
+                attr_i32("1D-2D Maximum Iterations", 0),
+            ]);
+        let (columns, crossing): (Vec<_>, Vec<_>) = attributes(NAME, 1).into_iter().unzip();
+        let weir = attributes("Spill", 2)
+            .into_iter()
+            .map(|(column, value)| match column {
+                "Mode" => Field::Text("Weir/Gate/Culverts"),
+                _ => value,
+            })
+            .collect();
+        let rows = file
+            .datasets
+            .iter_mut()
+            .find(|d| d.name == format!("{ROOT}/Attributes"))
+            .unwrap();
+        *rows = table("Attributes", &columns, &[crossing, weir]);
+    });
+    let path = dir.join("Channel.x01");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let (prefix, record) = original.split_at(original.find("Conn  32").unwrap());
+    let bridge = format!("{record}Section - XS Manning's/Roughness Data\r\n");
+    // Cross the two rows at column 8. Both sides follow the same three points.
+    let weir = "\
+Conn   6                                                        Spill
+       F     2.6     .98       F                       F       F       F       F
+     2.6       2       T       4               F       0       F     .02       F       F       F       F                      10               F       T       1
+       T       1       F       0       F       F       F       0       0       F       3       3       F
+      30       0      19     100       8     200
+      17       7
+      30       0      19     100       8     200
+      18       8
+       0     101     200     101
+ 3.4E+38
+Section - Gate Data
+";
+    let flags = |rules| {
+        [
+            ALLOW[0],
+            ALLOW[1],
+            ALLOW[0],
+            "geometry.same_mesh_experimental",
+            "--ruleset",
+            rules,
+        ]
+    };
+    for (tag, first, second) in [
+        ("bridge", bridge.as_str(), weir),
+        ("weir", weir, bridge.as_str()),
+    ] {
+        let section = format!(
+            "{prefix}Section - Storage Area Connection Data\n{first}{second}Section - Pump Station Data\n"
+        );
+        std::fs::write(&path, &section).unwrap();
+        for rules in ["6.6", "7.0"] {
+            let out = dir.join(format!("{tag}-{rules}.hdf"));
+            let done = solve(&plan, &out, &flags(rules));
+            assert!(
+                matches!(done.code, Some(0 | 4)),
+                "{} {}",
+                done.report,
+                done.stderr
+            );
+            assert!(!saved(&out).variables.is_empty());
+            let root = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series";
+            assert!(
+                H5::open(&out)
+                    .unwrap()
+                    .exists(&format!(
+                        "{root}/2D Flow Areas/Mesh/2D Hyd Conn/Spill/Structure Variables"
+                    ))
+                    .unwrap()
+            );
+        }
+        std::fs::write(&path, section.replace("Conn   6", "Conn  17")).unwrap();
+        let out = dir.join("bad.hdf");
+        let done = solve(&plan, &out, &flags("6.6"));
+        assert_eq!(done.code, Some(3));
+        assert!(
+            done.report
+                .to_string()
+                .contains("Spill: unsupported Conn type 17"),
+            "{}",
+            done.report
+        );
+        assert!(!out.exists());
     }
 }

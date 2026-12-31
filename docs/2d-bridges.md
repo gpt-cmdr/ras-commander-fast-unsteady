@@ -70,7 +70,7 @@ in the four 72-hour runs [below](#native-bridge-comparisons).
 | Gains (proportional, integral, derivative) | 0.5, 3, 1 | 5, 0.1, 5 |
 | Rate smoothing | 0.1 | 0.1 |
 | Error | as it is | blended half-and-half with the previous one |
-| Change of the drag in one step | at most 10% of the drag, whatever the step | no limit |
+| Change of the drag in one step | at most 10% of the drag, except when the controller resets drag to 1 for flow below 1e-6 cfs | no limit |
 | Headwater below the zero-flow stage of the free-flow curve | no reset | reset |
 | Flow past the end of the upper submerged curve of the pair | that curve's last segment extended | free-flow curve |
 | Tailwater at or below the lowest submerged curve, flow past its end | rated headwater **zero** | free-flow curve |
@@ -121,13 +121,15 @@ only when the other faces match the footprint exactly, both cells of every
 matched face belong to the deck, and the extra face repeats its neighbor's
 headwater cell with a tailwater cell outside the deck. The chain must have
 distinct face points, agree with the mesh, and pass the station, direction,
-endpoint and interior checks [below](#files-of-hec-ras-66-and-641). A wider
-footprint can still contain faces off the chain when it contains the entire
-chain. Under 7.0 an extra sidecar face stops the run.
+endpoint and interior checks [below](#files-of-hec-ras-66-and-641). The same
+checks distinguish a shorter chain on a wide deck from a truncated sidecar.
+For example, native 6.6 used 16 centerline faces and 89 drag faces on
+Hwy 220 Upper in the seven-bridge control. Equal face sets use the stored
+6.6 layout directly. Under 7.0 an extra sidecar face stops the run.
 
 #### Public controls
 
-Each short trial used a fresh copy of the **6.6** BaldEagleCrkMulti2D p05/g03/u02
+Each chord and end-face trial used a fresh copy of the **6.6** BaldEagleCrkMulti2D p05/g03/u02
 example with the original mesh and one bridge, no other connections, gate
 boundary, active breaches or calibration polygon. The Railroad Bridge rating
 tables used 12 free-flow points, 12 submerged curves and 12 points per curve.
@@ -228,6 +230,99 @@ wet/dry disagreements. The percentile covers finite cell-time differences.
 The volume basis here is initial volume plus inflow. In these short tests
 the initial storage dominates. Grades use the existing `harness/compare.py`
 thresholds. The 6.6 bridge route remains experimental.
+
+### Mixed bridge and weir records
+
+In a 6.6 execution sidecar, `Section - Storage Area Connection Data` can
+hold both `Conn  32` (bridge) and `Conn   6` (weir with optional culverts).
+The weir reader takes the integer from columns 5–8. The bridge reader
+handles type 32. An unknown type stops the run with the type and connection
+name. The bridge's `Connectivity Stationing Maps` line and six internal
+`Section - XS Manning's/Roughness Data` headings preceded the next weir
+in the bridge-first files. In both orders `Section - Pump Station Data`
+ended the connection section. Replacing type 6 with 17 in a copy made both
+rulesets refuse the named connection before writing output (exit 3).
+
+These public **BaldEagleCrkMulti2D p05/g03/u02** derivatives used the
+[short control settings](#public-controls) with Railroad Bridge and Lower
+Levee in the same mesh. HEC-RAS 6.6 wrote the weir first in either authored
+order. Renaming the bridge to A Rail Bridge put it first in the sidecar.
+We ran each plan on one core through RAS Commander 0.123.0 on Windows.
+The candidate used one-thread release faer with Intel math, `--ruleset 6.6`
+and both `geometry.2d_bridges` and `geometry.same_mesh_experimental`
+opt-ins. The usual external DSS, detailed and connection output warnings
+remained. We compared completed HDFs at 5 s intervals over 10 minutes.
+
+The two pipes are circular, 3 ft in diameter, 60 ft long, with invert
+564 ft at both ends, Manning's n of 0.014, entrance and exit losses of
+0.5 and 1, chart 1 and scale 1. Both ends of each barrel use the same
+station. The pair at 2,750 and 2,760 ft shares one segment. Moving the
+second barrel to 2,900 ft put it in the next segment. Mesh overflow keeps
+the pair together and changes only the overflow method. All other levee
+runs use the weir equation. The seven-bridge control has all original
+bridges, 12 points and curves as on Railroad Bridge and no other connections.
+
+#### What the HDF reports
+
+All three native output blocks have three columns per culvert group
+(flow and two stages). Under 6.6 the reported segment includes each
+barrel's signed discharge at the last evaluation. The group and structure
+totals retain the flow taken by the step. The mesh-overflow control
+distinguishes those two flows. Adding the group total to the old segment
+left a maximum difference of 0.058517456 cfs. Evaluating the two barrels
+at the reported stages reduced it to 0.002349854 cfs. For separate segments
+the omitted flows peaked at 40.859375 and 40.7603302 cfs in adjacent columns.
+The 7.0 rules retain both velocity columns and the previous segment values.
+
+The first comparisons below used the corrected reader with the earlier
+output code. All four missed L2 with three shape differences. The later
+output correction left water surfaces, structure totals and the first
+three culvert columns unchanged.
+
+| Max segment flow difference | Before (cfs) | After (cfs) | Earlier engine seconds |
+|---|---:|---:|---:|
+| Bridge first, pipes | 81.69198608398438 | 0.0765533447265625 | 10.03054 |
+| Weir first, pipes | 81.69198608398438 | 0.0765533447265625 | 11.72389 |
+| Separate segments | 40.859375 | 0.0765533447265625 | 10.39863 |
+| Mesh overflow | 83.43402862548828 | 0.002349853515625 | 8.88233 |
+
+#### Comparison with one-core 6.6
+
+The following maxima are absolute differences. WSE and flow use the
+unchanged `harness/compare.py` L2 dataset selections. The last three
+columns separately compare discharge in the bridge and levee
+`Structure Variables` and the group `Culvert Flow` across all 121 rows.
+
+| Case | Grade | Bitwise datasets | WSE (ft) | Flow (cfs) | Bridge Q (cfs) | Levee Q (cfs) | Culvert Q (cfs) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Bridge first | L2 | 87/156 | 0.0001220703125 | 0.08087158203125 | 0.0595703125 | 0.656005859375 | - |
+| Weir first | L2 | 87/156 | 0.0001220703125 | 0.08087158203125 | 0.0595703125 | 0.656005859375 | - |
+| Bridge first, pipes | L2 | 100/165 | 0.0001220703125 | 0.078125 | 0.0712890625 | 0.744140625 | 0.005001068115234375 |
+| Weir first, pipes | L2 | 100/165 | 0.0001220703125 | 0.078125 | 0.0712890625 | 0.744140625 | 0.005001068115234375 |
+| Separate segments | L2 | 99/165 | 0.0001220703125 | 0.0765533447265625 | 0.068359375 | 0.71875 | 0.004230499267578125 |
+| Mesh overflow | L2 | 96/162 | 0.00897216796875 | 0.03125 | 0.00390625 | 0.0020751953125 | 0.00212860107421875 |
+| Seven bridges | L2 | 147/216 | 6.103515625e-05 | 0.03125 | 0.115234375 | - | - |
+
+All runs had 100% of physical cells within 0.01 ft (0 of 24,718 over)
+and zero wet/dry disagreements. The physical-cell maximum and p99.99
+exclude the connection tables. The volume basis is initial storage plus
+inflow. Seconds are the native HDF computation time and engine wall time.
+
+| Case | Max relative flow difference | Cell p99.99 (ft) | Cell max (ft) | Volume gap (%) | Seconds, native / engine |
+|---|---:|---:|---:|---:|---:|
+| Bridge first | 0.00015739782 | 6.103515625e-05 | 6.103515625e-05 | 1.5975781e-09 | 18 / 16.37673 |
+| Weir first | 0.00015739782 | 6.103515625e-05 | 6.103515625e-05 | 1.5975781e-09 | 17 / 11.96612 |
+| Bridge first, pipes | 0.00014899335 | 6.103515625e-05 | 6.103515625e-05 | 5.5884438e-10 | 18 / 7.60209 |
+| Weir first, pipes | 0.00014899335 | 6.103515625e-05 | 6.103515625e-05 | 5.5884438e-10 | 23 / 6.29721 |
+| Separate segments | 0.00014899335 | 6.103515625e-05 | 6.103515625e-05 | 9.6964755e-10 | 19 / 5.82968 |
+| Mesh overflow | 4.5736932e-06 | 6.103515625e-05 | 6.103515625e-05 | 3.3677449e-10 | 16 / 6.85424 |
+| Seven bridges | 1.2161359e-07 | 6.103515625e-05 | 6.103515625e-05 | 1.0646031e-09 | 19 / 5.44491 |
+
+Both record orders also ran under `--ruleset 7.0` on these 6.6 files.
+Across those six runs, all 987 datasets under `Results` retained the same
+shapes, types and bytes before and after the reporting correction. This
+checks loading and output compatibility. Only the 6.6 rules are graded
+against the 6.6 references.
 
 ### Single-face centerlines
 

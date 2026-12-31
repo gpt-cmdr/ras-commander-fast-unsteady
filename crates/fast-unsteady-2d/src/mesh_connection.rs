@@ -1252,6 +1252,7 @@ impl MeshConnection {
                 .culverts
                 .as_ref()
                 .map(|culverts| culverts.output_groups(sides)),
+            culvert_velocities: true,
             equation_weir: false,
             outlet_curve: false,
             node_pointer: self.node_pointer,

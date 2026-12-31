@@ -370,6 +370,27 @@ fn geometry_that_disagrees_with_the_sidecar_is_refused() {
 }
 
 #[test]
+fn the_middle_face_alone_cannot_report_a_three_face_66_bridge() {
+    let chain = GRID.chain(6, 3..6);
+    let stored: Vec<_> = chain.iter().map(|f| f.face).collect();
+    let middle = &chain[1..2];
+    // Even with internally consistent stations the shortened chain misses both ends.
+    let maps = StationMaps {
+        faces: vec![0.0, 50.0],
+        ..straight_maps()
+    };
+    assert_eq!(
+        super::super::check_footprint(&stored, middle, &[], HECRAS_6),
+        Ok(true)
+    );
+    assert!(
+        check_centerline(&GRID.mesh(), &LINE, middle, &maps)
+            .unwrap_err()
+            .contains("not nearest to the centerline end")
+    );
+}
+
+#[test]
 fn matching_endpoints_do_not_justify_an_interior_detour() {
     // The sidecar goes north 100 or 50 ft, east 150 ft and back south. Its stations,
     // end snaps, face directions and cell lists all agree with that route.

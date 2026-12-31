@@ -814,6 +814,7 @@ fn read_footprint(h: &H5, row: &BridgeRow, faces: usize) -> Result<Vec<usize>, S
         .collect())
 }
 
+/// Return whether the chain also needs a geometry and stationing check.
 /// A wide deck can have more drag faces than centerline faces. The reverse was measured only
 /// for one terminal turn in 6.6. Its repeated headwater cell belongs to the deck and the new
 /// tailwater cell does not. Keep the full chain for discharge and output, including that turn.
@@ -832,7 +833,10 @@ fn check_footprint(
         .enumerate()
         .filter(|(_, f)| !stored.contains(&f.face));
     let Some((i, extra)) = outside.next() else {
-        return Ok(false);
+        // In 6.6 a strict subset can be either a genuine wide deck or a truncated
+        // sidecar. Only the full chain can use the stored layout without checking
+        // its stationing and endpoints against the authored line.
+        return Ok(rules == RuleSet::Hecras66 && centerline.len() < stored.len());
     };
     let mismatch = || {
         format!(
@@ -1491,7 +1495,12 @@ mod tests {
         let check = |stored: &[usize], faces: &[CenterlineFace]| {
             check_footprint(stored, faces, &deck, RuleSet::Hecras66)
         };
-        assert_eq!(check(&[1, 2, 9], &chain[1..3]), Ok(false)); // A wide deck.
+        assert_eq!(check(&[1, 2], &chain[1..3]), Ok(false)); // Complete chain.
+        assert_eq!(check(&[1, 2, 9], &chain[1..3]), Ok(true)); // Check a possible wide deck.
+        assert_eq!(
+            check_footprint(&[1, 2, 9], &chain[1..3], &deck, RuleSet::Hecras70),
+            Ok(false)
+        );
         assert!(check(&[1, 2], &chain).is_err()); // Both ends.
         assert!(check(&[1, 3], &chain[1..]).is_err()); // Interior.
         assert!(check(&[1, 9], &chain[1..]).is_err()); // Unrelated face in the footprint.

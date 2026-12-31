@@ -619,9 +619,13 @@ flow is evaluated once per outer iteration and held, without a tangent, as HEC-R
   the same groups by default on diffusion wave (`geometry.2d_multiple_areas` in
   [known gaps](known-gaps.md)): each barrel moves water between the two perimeter cells at its
   station, evaluated once per step. Native books barrel flow in no `HW TW Segments` row there.
-- **Outputs.** One `Culvert Groups/<group>` dataset per group (Culvert Flow, Stage HW, Stage TW,
-  Velocity HW, Velocity TW), and the group's barrel cells under
-  `Geometric Info/Gates and Culverts/<group>/Culvert CL Cell HW` and `TW`. A group of several
+- **Outputs.** Each same-mesh `Culvert Groups/<group>` dataset has Culvert Flow, Stage HW
+  and Stage TW. Under the 6.6 rules each `HW TW Segments/Flow` interval includes the
+  signed discharge evaluated at each barrel in it. The group and structure totals use the
+  flow taken by the step. See the [one-core mixed runs](2d-bridges.md#mixed-bridge-and-weir-records).
+  The 7.0 rules leave the barrels out of segment flow and add Velocity HW and Velocity TW
+  to the group dataset. Both versions list the group's barrel cells under
+  `Geometric Info/Gates and Culverts/<group>/Culvert CL Cell HW` and `TW`. Under 7.0 a group of several
   barrels reports as its velocity the group flow over the flow area of one barrel (two 6 ft pipes: 60.36 ft/s for
   1706.6 cfs, twice the barrel velocity). `Structure Variables` adds Total Culvert Flow, and Total
   Flow includes it.
@@ -774,6 +778,9 @@ A diffusion-wave plan compiled by HEC-RAS 6.6 takes the rules above, with these 
   second iteration. `DiffusionWave::set_empty_grid_ends_step`
   turns the rule on under `RuleSet::Hecras66` only.
 - **Weir connectivity** is read from the `.x##` file, because the 6.6 plan HDF has no such table.
+  The reader skips bridge records in either order and checks the type of every connection.
+- **Culvert groups** have flow and two stage columns. Each barrel contributes to its
+  segment at the last evaluation ([mixed runs](2d-bridges.md#mixed-bridge-and-weir-records)).
 - **`Use Momentum`** is not a column of the 6.6 gate table; the option is newer, so it reads as 0.
 - **`Use WS for Weir Reference`** is 0 on every connection a 6.6 compile writes. A gated connection
   needs no opt-in for it.
