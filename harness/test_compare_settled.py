@@ -221,6 +221,35 @@ class Settled(unittest.TestCase):
                     f[path] = np.full((ROWS, 1), 50.0 + i, np.float32)
             self.assertEqual(self.grade(*pair)["verdict"], "not at parity", path)
 
+    def test_the_report_names_the_units_of_the_results(self):
+        flow = np.full((ROWS, 2), 50.0, np.float32)
+        apart = level()
+        apart[10, [100, CYCLER]] += 5
+
+        def report(system, wse, flow_b, correction_a=0.005, correction_b=0.005):
+            files = (self.write("a.hdf", level(), flow=flow, correction=correction_a),
+                     self.write("b.hdf", wse, flow=flow_b, correction=correction_b))
+            for i, path in enumerate(files):
+                with h5py.File(path, "a") as f:
+                    f.attrs["Units System"] = system
+                    # A water level that no cell explains.
+                    f[f"{cmp.TS}/2D Flow Areas/{AREA}/Gate - Stage"] = np.full((ROWS, 1), 12.0 + i, np.float32)
+            return cmp.markdown(cmp.compare(*files, 0.01, 1e-3), "t", None)
+
+        for system, length, volume_flow in ((b"SI Units", "m", "m^3/s"), (b"US Customary", "ft", "cfs")):
+            text = "".join((report(system, apart, flow, correction_a=0.5),
+                            report(system, apart, flow + 1, correction_b=0.5),
+                            report(system, level(), flow)))
+            for part in (f"over its 0.01 {length} tolerance", f"over the 0.01 {length} tolerance",
+                         f"by more than 0.01 {length} (largest 5 {length}, cell 100)",
+                         f"steps accepted over 0.01 {length}:", f"by more than 0.01 {length} at settled cells",
+                         f"Largest difference ({volume_flow}) | Peak ({volume_flow})",
+                         f"tolerance | Largest difference ({length})", f"Kind | Largest difference ({length})",
+                         f"Largest turn ({length})"):
+                self.assertTrue(part in text, part)
+            for unit in ("ft", "cfs") if length == "m" else ("m", "m^3/s"):
+                self.assertFalse(f"({unit})" in text or f" {unit} " in text, unit)
+
     def test_volume_check_stays_strict(self):
         w = level()
         w[10, CYCLER] += np.float32(0.3)
