@@ -1753,26 +1753,35 @@ fn warn_omitted(omitted: &OmittedOutputs) {
     }
 }
 
-/// The user-facing solver name (`mkl` or `faer`) for a backend label.
+/// Expected total simulated hours for `read`/`setup` progress lines before the time loop starts,
+/// matching the route's own `--stop-after-hours` cap (`capped_end_courant` for Courant-controlled
+/// plans; base-step-aligned `capped_end_for_plan` for fixed-step plans).
 fn expected_total_hours(
     plan: &fast_unsteady_bundle::PlanInfo,
     stop_after_hours: Option<f64>,
+    is_courant: bool,
 ) -> Option<f64> {
     let start = fast_unsteady_results::time::parse_datetime(&plan.simulation_start).ok()?;
+    let end = fast_unsteady_results::time::parse_datetime(&plan.simulation_end).ok()?;
     if let Some(hours) = stop_after_hours {
-        if let Ok(end) = fast_unsteady_results::bench_window::capped_end_for_plan(plan, hours) {
-            let duration = end - start;
+        let capped = if is_courant {
+            fast_unsteady_results::bench_window::capped_end_courant(start, end, hours)
+        } else {
+            fast_unsteady_results::bench_window::capped_end_for_plan(plan, hours)
+        };
+        if let Ok(capped_end) = capped {
+            let duration = capped_end - start;
             if duration > 0 {
                 return Some(duration as f64 / 3600.0);
             }
         }
         return (hours.is_finite() && hours > 0.0).then_some(hours);
     }
-    let end = fast_unsteady_results::time::parse_datetime(&plan.simulation_end).ok()?;
     let duration = end - start;
     (duration > 0).then_some(duration as f64 / 3600.0)
 }
 
+/// The user-facing solver name (`mkl` or `faer`) for a backend label.
 fn solver_of(backend: &str) -> &'static str {
     if backend.starts_with("mkl") || backend.starts_with("oneMKL") {
         "mkl"
@@ -2997,7 +3006,12 @@ fn run_command(
                 }
                 return fail(2, e);
             }
-            let plan_total_hours = expected_total_hours(&b.summary.plan, stop_after_hours);
+            let is_courant = fast_unsteady_2d::adaptive::NativeCourantControls::read(&b.h5)
+                .ok()
+                .flatten()
+                .is_some();
+            let plan_total_hours =
+                expected_total_hours(&b.summary.plan, stop_after_hours, is_courant);
             if let (Some(session), Some(hours)) = (&progress_session, plan_total_hours) {
                 session.set_total_hours(hours);
             }
@@ -3382,6 +3396,7 @@ fn run_command(
                             });
                             run.record(&mut receipt);
                             if let Some(session) = progress_session.take() {
+                                session.enter_write();
                                 session.finish();
                             }
                             print(&receipt);
@@ -5390,6 +5405,30 @@ mod tests {
             family(&["x.hdf", "--solver", "gpu-amg"]),
             solver_env::Family::GpuAmg
         );
+    }
+
+    #[test]
+    fn expected_total_hours_uses_courant_cap_for_courant_and_step_alignment_for_fixed() {
+        let plan = fast_unsteady_bundle::PlanInfo {
+            plan_name: "Channel".into(),
+            plan_short_id: "CHANNEL".into(),
+            plan_title: "Channel".into(),
+            project_title: "Channel".into(),
+            project_filename: "Channel.prj".into(),
+            geometry_filename: "Channel.g01".into(),
+            flow_filename: "Channel.u01".into(),
+            simulation_start: "01Jan2020 00:00:00".into(),
+            simulation_end: "01Jan2020 02:00:00".into(),
+            computation_interval: "30SEC".into(),
+            output_interval: "10MIN".into(),
+        };
+        assert_eq!(expected_total_hours(&plan, None, false), Some(2.0));
+        assert_eq!(expected_total_hours(&plan, None, true), Some(2.0));
+        // 0.01 h = 36 s: fixed-step (30 s base) aligns up to 60 s; Courant caps to 36 s.
+        let fixed = expected_total_hours(&plan, Some(0.01), false).unwrap();
+        let courant = expected_total_hours(&plan, Some(0.01), true).unwrap();
+        assert!((fixed - 60.0 / 3600.0).abs() < 1e-12, "fixed={fixed}");
+        assert!((courant - 36.0 / 3600.0).abs() < 1e-12, "courant={courant}");
     }
 
     #[test]

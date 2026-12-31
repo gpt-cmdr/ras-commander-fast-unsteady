@@ -1606,3 +1606,130 @@ fn coupled_1d_2d_emits_phased_progress_in_order() {
     );
     assert_valid_progress_stream(&stderr, "coupled-1d-2d");
 }
+
+#[cfg(feature = "faer")]
+#[test]
+fn courant_stop_after_hours_keeps_total_hours_consistent_across_setup_and_solve() {
+    use channel::{Scratch, courant, plan, text, wave, write_plan};
+
+    let scratch = Scratch::new("courant-total-hours");
+    let fixed_plan = write_plan(&scratch.path("fixed"), &plan(&wave(500.0)));
+    let mut courant_file = plan(&wave(500.0));
+    courant(&mut courant_file);
+    let courant_plan = write_plan(&scratch.path("courant"), &courant_file);
+
+    // 0.01 h = 36 s on a 30 s base step:
+    // - Courant caps to 36 s (0.01 h) in setup, solve, and write.
+    // - Fixed-step aligns up to 60 s (60/3600 h) in setup, solve, and write.
+    for (label, input, expected_hours) in [
+        ("courant-0.01h", &courant_plan, 36.0 / 3600.0),
+        ("fixed-0.01h", &fixed_plan, 60.0 / 3600.0),
+    ] {
+        let out = scratch.path(&format!("{label}.hdf"));
+        let (code, stdout, stderr) = run_cli(
+            &[
+                "solve",
+                text(input),
+                "--out",
+                text(&out),
+                "--solver",
+                "faer",
+                "--stop-after-hours",
+                "0.01",
+                "--progress",
+            ],
+            &[],
+        );
+        assert!(
+            matches!(code, Some(0 | 4)),
+            "{label}: code={code:?}\n{stdout}\n{stderr}"
+        );
+        let _ = parse_single_receipt(&stdout, &stderr);
+        assert_valid_progress_stream(&stderr, label);
+        let lines = parse_progress_lines(&stderr);
+        for line in lines.iter().filter(|l| l["phase"] != "read") {
+            let total = line["total_hours"].as_f64().unwrap();
+            assert!(
+                (total - expected_hours).abs() < 1e-12,
+                "{label}: expected total_hours={expected_hours}, got {total} on line {line}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "faer")]
+#[test]
+fn slab_run_emits_read_setup_solve_and_write_progress_lines() {
+    use channel::{Scratch, courant, plan, text, wave, write_plan};
+
+    let scratch = Scratch::new("slab-progress");
+    let mut stepping = plan(&wave(500.0));
+    courant(&mut stepping);
+    let plan = write_plan(&scratch.path("plan"), &stepping);
+    let state = scratch.path("end.state");
+    let out = scratch.path("unused.hdf");
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "solve",
+            text(&plan),
+            "--out",
+            text(&out),
+            "--solver",
+            "faer",
+            "--allow-unqualified-feature",
+            "run.slab_checkpoint",
+            "--progress",
+        ],
+        &[
+            ("FAST_UNSTEADY_STATE_OUT", text(&state)),
+            ("FAST_UNSTEADY_SLAB_END_HOURS", "1"),
+        ],
+    );
+    assert_eq!(code, Some(0), "slab code={code:?}\n{stdout}\n{stderr}");
+    let receipt = parse_single_receipt(&stdout, &stderr);
+    assert_eq!(receipt["verdict"], "slab_state_written");
+    assert!(
+        receipt["timings"]["solve_s"]
+            .as_f64()
+            .is_some_and(|s| s.is_finite() && s >= 0.0),
+        "expected measured solve_s on slab receipt: {}",
+        receipt["timings"]
+    );
+    assert!(state.exists() && !out.exists());
+
+    let lines = parse_progress_lines(&stderr);
+    assert!(lines.len() >= 5, "expected phased slab lines: {lines:?}");
+    let mut seen = [false; 4];
+    let mut prev_rank = 0usize;
+    let mut prev_wall = -1.0_f64;
+    for (idx, line) in lines.iter().enumerate() {
+        let phase = line["phase"].as_str().expect("phase");
+        let rank = phase_rank(phase);
+        assert!(rank >= prev_rank, "phase regressed at {idx}: {line}");
+        prev_rank = rank;
+        seen[rank] = true;
+        let wall = line["wall_seconds"].as_f64().expect("wall_seconds");
+        assert!(wall >= prev_wall, "wall_seconds regressed at {idx}: {line}");
+        prev_wall = wall;
+        // Slab writes binary checkpoint files rather than HDF5; never fabricate write_fraction.
+        assert!(
+            line.get("write_fraction").is_none(),
+            "slab run must not fabricate write_fraction: {line}"
+        );
+        let is_last = idx + 1 == lines.len();
+        assert_eq!(line["done"], is_last, "line {idx}: {line}");
+    }
+    assert_eq!(seen, [true, true, true, true], "lines={lines:?}");
+    let last = lines.last().unwrap();
+    assert_eq!(last["phase"], "write", "{last}");
+    assert_eq!(last["done"], true, "{last}");
+    assert!(last["steps"].as_u64().is_some_and(|n| n > 0), "{last}");
+    assert!(
+        (last["sim_hours"].as_f64().unwrap() - 1.0).abs() < 1e-6,
+        "{last}"
+    );
+    assert!(
+        (last["total_hours"].as_f64().unwrap() - 2.0).abs() < 1e-12,
+        "{last}"
+    );
+}
