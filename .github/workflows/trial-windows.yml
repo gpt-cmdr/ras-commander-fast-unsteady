@@ -1,0 +1,400 @@
+name: Windows all-solvers trial
+
+on:
+  push:
+    branches: ["trial/v0.7.2-trial3-windows"]
+
+permissions:
+  contents: read
+
+jobs:
+  # Same CUDA inputs, smoke test, release architectures and ABI checks as ci.yml in full mode.
+  gpu-plugin:
+    name: windows / cuda plugin
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      FULL_BUILD: 'true'
+      CUDA_REDIST_BASE: https://developer.download.nvidia.com/compute/cuda/redist/
+      NVCC_DIR: cuda_nvcc/windows-x86_64/
+      NVCC_ZIP: cuda_nvcc-windows-x86_64-12.4.131-archive.zip
+      NVCC_SHA256: 3b14cf8dd9dda4a3b1a9682270d46eef775f018e17650187a8a448a06111f2b8
+      NVCC_BYTES: '63662970'
+      CUDART_DIR: cuda_cudart/windows-x86_64/
+      CUDART_ZIP: cuda_cudart-windows-x86_64-12.4.127-archive.zip
+      CUDART_SHA256: 6a1c32e68ee1a95ca17334691ff9ad1ffe7f352c24a083d55e4c96b8063b2bcb
+      CUDART_BYTES: '2474721'
+      # CUB headers for the SWE block scan and Mode 2 reductions.
+      CCCL_DIR: cuda_cccl/windows-x86_64/
+      CCCL_ZIP: cuda_cccl-windows-x86_64-12.4.127-archive.zip
+      CCCL_SHA256: 908742d8f3c6fdd6d1d6316a7b919b5c506474f9551f491aa7335cb4f50bffbd
+      CCCL_BYTES: '3171223'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Everything the compiler needs is fetched, used and removed inside this step's workspace folder cuda-redist\.
+      # PATH, CUDA_PATH and TEMP are set for this step's process only (no GITHUB_ENV, no GITHUB_PATH, no machine or user
+      # variable, no installer, no cache). The Visual C++ environment is the image's existing MSVC.
+      - name: Fetch the pinned compiler archives, test-compile, build the plugin when asked
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $base = Join-Path $env:GITHUB_WORKSPACE 'cuda-redist'
+          $zips = Join-Path $base 'zips'
+          $cuda = Join-Path $base 'unpack'
+          $smoke = Join-Path $base 'smoke'
+          $tmp = Join-Path $base 'tmp'
+          foreach ($d in $base, $zips, $cuda, $smoke, $tmp) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+
+          # The folder under the redistributable site is the one in NVIDIA's own manifest (redistrib_12.4.1.json, relative_path).
+          function Get-Pinned([string]$Dir, [string]$Name, [string]$Sha, [int64]$Bytes) {
+            $dest = Join-Path $zips $Name
+            $uri = $env:CUDA_REDIST_BASE + $Dir + $Name
+            $ok = $false
+            for ($try = 1; $try -le 3 -and -not $ok; $try++) {
+              try { Invoke-WebRequest -Uri $uri -OutFile $dest -UseBasicParsing -TimeoutSec 900; $ok = $true }
+              catch { Write-Host "download try $try failed: $($_.Exception.Message)"; Start-Sleep -Seconds (5 * $try) }
+            }
+            if (-not $ok) { throw "this runner cannot download $uri" }
+            $len = (Get-Item -LiteralPath $dest).Length
+            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash.ToLower()
+            Write-Host "$Name  $len bytes  sha256 $got  (pinned $Sha, $Bytes bytes)"
+            if ($got -ne $Sha) { throw "SHA-256 of $Name is $got, pinned $Sha" }
+            if ($len -ne $Bytes) { throw "size of $Name is $len, pinned $Bytes" }
+            return $dest
+          }
+
+          # Unpack one archive into $Dest without its top folder. A path that leaves $Dest stops the job. All archives
+          # carry the same LICENSE file; any other name that is already there stops the job.
+          function Expand-Redist([string]$Zip, [string]$Dest) {
+            $root = [IO.Path]::GetFullPath($Dest).TrimEnd('\') + '\'
+            $z = [IO.Compression.ZipFile]::OpenRead($Zip)
+            try {
+              foreach ($e in $z.Entries) {
+                $parts = $e.FullName -split '/', 2
+                if ($parts.Count -lt 2 -or [string]::IsNullOrEmpty($parts[1])) { continue }
+                $target = [IO.Path]::GetFullPath((Join-Path $Dest ($parts[1] -replace '/', '\')))
+                if (-not $target.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw "unsafe path in archive: $($e.FullName)" }
+                if ($e.FullName.EndsWith('/')) { New-Item -ItemType Directory -Force -Path $target | Out-Null; continue }
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+                if (Test-Path -LiteralPath $target) {
+                  if ($parts[1] -ne 'LICENSE' -or (Get-Item -LiteralPath $target).Length -ne $e.Length) { throw "name collision between archives: $($parts[1])" }
+                  continue
+                }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $false)
+              }
+            } finally { $z.Dispose() }
+          }
+
+          Write-Host "=== download and hash check"
+          $nvccZip = Get-Pinned $env:NVCC_DIR $env:NVCC_ZIP $env:NVCC_SHA256 ([int64]$env:NVCC_BYTES)
+          $cudartZip = Get-Pinned $env:CUDART_DIR $env:CUDART_ZIP $env:CUDART_SHA256 ([int64]$env:CUDART_BYTES)
+          $ccclZip = Get-Pinned $env:CCCL_DIR $env:CCCL_ZIP $env:CCCL_SHA256 ([int64]$env:CCCL_BYTES)
+          Expand-Redist $nvccZip $cuda
+          Expand-Redist $cudartZip $cuda
+          Expand-Redist $ccclZip $cuda
+          foreach ($need in 'bin\nvcc.exe', 'bin\nvcc.profile', 'bin\ptxas.exe', 'bin\fatbinary.exe', 'bin\cudafe++.exe', 'nvvm\bin\cicc.exe', 'include\crt\host_config.h', 'include\cuda_runtime.h', 'include\cub\cub.cuh', 'include\cub\block\block_scan.cuh', 'lib\x64\cudart_static.lib') {
+            if (-not (Test-Path -LiteralPath (Join-Path $cuda $need))) { throw "missing after unpacking: $need" }
+          }
+
+          # The Visual C++ environment of the image, imported into this process only.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'no Visual Studio C++ tools found on the image' }
+          $bat = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          # CUDA 12.4 rejects _MSC_VER >= 1950. Use the v143 toolset included on windows-latest.
+          cmd /c "`"$bat`" -vcvars_ver=14.44 >nul 2>&1 && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process') }
+          }
+          $env:CUDA_PATH = $cuda
+          $env:PATH = (Join-Path $cuda 'bin') + ';' + $env:PATH
+          $env:TEMP = $tmp
+          $env:TMP = $tmp
+          $nvcc = Join-Path $cuda 'bin\nvcc.exe'
+
+          Write-Host "=== versions"
+          $nvccVersion = (& $nvcc --version | Out-String).Trim()
+          Write-Host $nvccVersion
+          # cl.exe with no arguments prints its banner on stderr and exits 0; read it with errors not fatal.
+          $ErrorActionPreference = 'Continue'
+          $clText = (& cl.exe 2>&1 | Out-String)
+          $ErrorActionPreference = 'Stop'
+          # stdout and stderr arrive in either order: take the line that carries the compiler version.
+          $cl = (($clText -split "`r?`n") | Where-Object { $_ -match 'Optimizing Compiler Version 19\.' } | Select-Object -First 1)
+          if (-not $cl) { throw "cl.exe did not print a Microsoft C/C++ banner: $clText" }
+          $cl = $cl.Trim()
+          Write-Host "cl: $cl"
+          if ($nvccVersion -notmatch 'release 12\.4,') { throw "nvcc is not CUDA 12.4: $nvccVersion" }
+
+          Write-Host "=== small test: one trivial .cu compiled to a DLL"
+          $src = @(
+            '#include <cuda_runtime.h>',
+            '#include <cub/cub.cuh>',
+            '__global__ void fu_smoke_kernel(int* p) { p[0] = 42; }',
+            'extern "C" __declspec(dllexport) int fu_smoke_runtime_version(void) { int v = 0; cudaRuntimeGetVersion(&v); return v; }',
+            'extern "C" __declspec(dllexport) int fu_smoke_launch(int* d) { fu_smoke_kernel<<<1, 1>>>(d); return (int)cudaGetLastError(); }'
+          )
+          Set-Content -LiteralPath (Join-Path $smoke 'smoke.cu') -Value $src -Encoding ascii
+          Push-Location $smoke
+          try {
+            & $nvcc -O1 -std=c++17 -arch=sm_75 --shared smoke.cu -o smoke.dll
+            if ($LASTEXITCODE -ne 0) { throw "nvcc failed on the small test, exit $LASTEXITCODE" }
+          } finally { Pop-Location }
+          $smokeDll = Join-Path $smoke 'smoke.dll'
+          if (-not (Test-Path -LiteralPath $smokeDll)) { throw 'smoke.dll was not written' }
+          $smokeExports = (& dumpbin.exe /exports $smokeDll | Out-String)
+          foreach ($n in 'fu_smoke_runtime_version', 'fu_smoke_launch') { if ($smokeExports -notmatch $n) { throw "smoke.dll does not export $n" } }
+          $smokeDeps = (& dumpbin.exe /dependents $smokeDll | Out-String)
+          Write-Host $smokeDeps
+          if ($smokeDeps -match '(?i)cudart') { throw 'smoke.dll imports a CUDA runtime DLL (the static runtime was expected)' }
+          Write-Host ("small test OK: smoke.dll {0} bytes sha256 {1}" -f (Get-Item -LiteralPath $smokeDll).Length, (Get-FileHash -Algorithm SHA256 -LiteralPath $smokeDll).Hash.ToLower())
+
+          if ($env:FULL_BUILD -ne 'true') { Write-Host 'gpu_plugin_full is off: the plugin is not built in this run'; exit 0 }
+
+          Write-Host "=== plugin build, card list from release_archs.txt"
+          # The build output is shown and also kept (inside cuda-redist\tmp, removed by the last step) to check the linker's
+          # warnings. Errors are not fatal while it is read; the script itself throws when nvcc fails.
+          $buildLog = Join-Path $tmp 'plugin-build.log'
+          Push-Location crates/fast-unsteady-gpu-dw-cuda/cuda
+          $ErrorActionPreference = 'Continue'
+          try { ./build_plugin.ps1 -Arch release *>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $buildLog } finally { Pop-Location; $ErrorActionPreference = 'Stop' }
+          if (-not (Test-Path -LiteralPath $buildLog)) { throw 'no build log was written' }
+          if (Select-String -LiteralPath $buildLog -Pattern 'LNK4098|LNK2005|LNK4217|LNK4286' -Quiet) { throw 'the link printed LNK4098 or a duplicate-symbol message: two C runtimes in one DLL' }
+          Write-Host 'link check: no LNK4098 and no duplicate-symbol message in the build output'
+          $dll = (Resolve-Path crates/fast-unsteady-gpu-dw-cuda/cuda/fast_unsteady_gpu_agmg.dll).Path
+
+          # The DLL exports exactly the functions agmg_plugin.h declares: the solver, the VRAM-resident DW and SWE engines
+          # and the ensemble solver.
+          $exports = (& dumpbin.exe /exports $dll | Out-String)
+          $names = @([regex]::Matches($exports, '\bfu_gpu_\w+') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+          $header = Get-Content -Raw crates/fast-unsteady-gpu-dw-cuda/cuda/agmg_plugin.h
+          $expected = @([regex]::Matches($header, '\bfu_gpu_\w+(?=\()') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+          Write-Host "exports: $($names -join ' ')"
+          if ($expected.Count -eq 0) { throw 'agmg_plugin.h declares no fu_gpu_* function' }
+          $drift = @(Compare-Object $expected $names | ForEach-Object { "$($_.InputObject) $(if ($_.SideIndicator -eq '=>') { 'is not declared' } else { 'is missing' })" })
+          if ($drift.Count -gt 0) { throw "the exports of the DLL differ from agmg_plugin.h: $($drift -join ', ')" }
+
+          # The CUDA runtime is inside the file (static); no CUDA runtime DLL and no Intel runtime is imported. The C runtime
+          # is the DLL runtime (/MD): KERNEL32, VCRUNTIME140, VCRUNTIME140_1, MSVCP140 and api-ms-win-crt-*, all from the
+          # Visual C++ Redistributable or Windows itself. Any other import stops the job.
+          $deps = (& dumpbin.exe /dependents $dll | Out-String)
+          Write-Host $deps
+          if ($deps -match '(?i)cudart|mkl|iomp|svml|libm(d|msdll)|tbb') { throw 'the DLL imports a CUDA or Intel runtime DLL' }
+          $imports = @(($deps -split "`r?`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '(?i)^[A-Za-z0-9_.\-]+\.dll$' } | Sort-Object -Unique)
+          Write-Host "imports: $($imports -join ' ')"
+          $unexpected = @($imports | Where-Object { $_ -notmatch '(?i)^(KERNEL32|VCRUNTIME140|VCRUNTIME140_1|MSVCP140)\.dll$' -and $_ -notmatch '(?i)^api-ms-win-crt-[a-z0-9\-]+-l\d+-\d+-\d+\.dll$' })
+          if ($unexpected.Count -gt 0) { throw "the DLL imports DLLs outside KERNEL32, VCRUNTIME140(_1), MSVCP140 and api-ms-win-crt-*: $($unexpected -join ' ')" }
+          if (-not ($imports -match '(?i)^(VCRUNTIME140|api-ms-win-crt-)')) { throw 'no VCRUNTIME140 or api-ms-win-crt-* import: the DLL runtime (/MD) did not take effect' }
+
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -LiteralPath $dll dist/fast_unsteady_gpu_agmg.dll
+          $sha = { param($p) (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLower() }
+          $dllHash = & $sha (Join-Path $PWD 'dist/fast_unsteady_gpu_agmg.dll')
+          $dllBytes = (Get-Item -LiteralPath (Join-Path $PWD 'dist/fast_unsteady_gpu_agmg.dll')).Length
+          $cards = (Get-Content crates/fast-unsteady-gpu-dw-cuda/cuda/release_archs.txt | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') }) -join ' '
+          # The record of the build goes to the log and the job summary, not into the artifact.
+          $record = @(
+            '### Windows GPU plugin',
+            "- commit $env:GITHUB_SHA, run $env:GITHUB_RUN_ID/$env:GITHUB_RUN_ATTEMPT, runner $env:RUNNER_NAME",
+            "- fast_unsteady_gpu_agmg.dll $dllBytes bytes, sha256 $dllHash",
+            "- card list: $cards",
+            "- nvcc: $($nvccVersion -replace '\r?\n', ' | ')",
+            "- cl: $cl",
+            "- nvcc archive $env:NVCC_ZIP sha256 $env:NVCC_SHA256 (verified)",
+            "- cudart archive $env:CUDART_ZIP sha256 $env:CUDART_SHA256 (verified)",
+            "- CCCL archive $env:CCCL_ZIP sha256 $env:CCCL_SHA256 (verified)",
+            "- nvcc.exe sha256 $(& $sha $nvcc), cudart_static.lib sha256 $(& $sha (Join-Path $cuda 'lib\x64\cudart_static.lib'))",
+            "- exports: $($names -join ' ')",
+            "- imports (dumpbin /dependents): $($imports -join ' ')",
+            "- link: no LNK4098 and no duplicate-symbol message in the build output"
+          )
+          $record | ForEach-Object { Write-Host $_ }
+          $record | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      # Loads the DLL and reads its C ABI on a runner with no GPU: the exports resolve, and a probe returns the
+      # typed "no device" status with the driver message (it is not an error that this runner has no NVIDIA driver).
+      - name: Load the DLL and probe
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class FuPlugin {
+              [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibraryW(string path);
+              [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Ansi, ExactSpelling = true)] public static extern IntPtr GetProcAddress(IntPtr module, string name);
+              [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int Probe(IntPtr info);
+              [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate IntPtr LastError(IntPtr handle);
+          }
+          '@
+          $dll = (Resolve-Path dist/fast_unsteady_gpu_agmg.dll).Path
+          $m = [FuPlugin]::LoadLibraryW($dll)
+          if ($m -eq [IntPtr]::Zero) { throw "LoadLibrary failed, Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+          $header = Get-Content -Raw crates/fast-unsteady-gpu-dw-cuda/cuda/agmg_plugin.h
+          $declared = @([regex]::Matches($header, '\bfu_gpu_\w+(?=\()') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+          foreach ($n in $declared) {
+            if ([FuPlugin]::GetProcAddress($m, $n) -eq [IntPtr]::Zero) { throw "export not found: $n" }
+          }
+          "LoadLibrary succeeded; all $($declared.Count) exports of agmg_plugin.h resolve (VCRUNTIME140 and the UCRT were found on this runner)"
+          $probe = [Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer([FuPlugin]::GetProcAddress($m, 'fu_gpu_agmg_probe'), [FuPlugin+Probe])
+          $last = [Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer([FuPlugin]::GetProcAddress($m, 'fu_gpu_agmg_last_error'), [FuPlugin+LastError])
+          $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal(312)
+          try {
+            for ($i = 0; $i -lt 312; $i++) { [Runtime.InteropServices.Marshal]::WriteByte($buf, $i, 0) }
+            $rc = $probe.Invoke($buf)
+            $msg = [Runtime.InteropServices.Marshal]::PtrToStringAnsi($last.Invoke([IntPtr]::Zero))
+            "fu_gpu_agmg_probe rc=$rc"
+            "fu_gpu_agmg_last_error: $msg"
+          } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($buf) }
+
+      # Only the built library is uploaded: not the compiler, not the unpacked archives, not the zips.
+      - name: Upload the plugin DLL only
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-gpu-plugin-${{ github.sha }}
+          path: dist/fast_unsteady_gpu_agmg.dll
+          if-no-files-found: error
+          retention-days: 14
+
+      # Runs also when an earlier step failed or the job was cancelled. Each item is named; the three folders are the only
+      # recursive removals, and each is a fixed path under this job's workspace. Nothing is removed by wildcard.
+      - name: Remove the compiler files this job fetched
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ws = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE).TrimEnd('\')
+          $base = "$ws\cuda-redist"
+          $items = @(
+            @{ Path = "$base\zips\cuda_nvcc-windows-x86_64-12.4.131-archive.zip"; Recurse = $false },
+            @{ Path = "$base\zips\cuda_cudart-windows-x86_64-12.4.127-archive.zip"; Recurse = $false },
+            @{ Path = "$base\zips\cuda_cccl-windows-x86_64-12.4.127-archive.zip"; Recurse = $false },
+            @{ Path = "$base\unpack"; Recurse = $true },
+            @{ Path = "$base\smoke"; Recurse = $true },
+            @{ Path = "$base\tmp"; Recurse = $true },
+            @{ Path = "$base\zips"; Recurse = $false },
+            @{ Path = $base; Recurse = $false }
+          )
+          $left = @()
+          foreach ($i in $items) {
+            if (-not $i.Path.StartsWith("$ws\cuda-redist", [StringComparison]::OrdinalIgnoreCase)) { throw "refusing to remove a path outside cuda-redist: $($i.Path)" }
+            if (Test-Path -LiteralPath $i.Path) {
+              try {
+                if ($i.Recurse) { Remove-Item -LiteralPath $i.Path -Recurse -Force -ErrorAction Stop } else { Remove-Item -LiteralPath $i.Path -Force -ErrorAction Stop }
+                Write-Host "removed $($i.Path)"
+              } catch { Write-Host "COULD NOT REMOVE $($i.Path): $($_.Exception.Message)"; $left += $i.Path }
+            } else { Write-Host "not there: $($i.Path)" }
+          }
+          if ($left.Count -gt 0) { throw "left behind: $($left -join ', ')" }
+
+  trial-zip:
+    needs: gpu-plugin
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      ONEMKL_DIR: build/onemkl-2026.1.0
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-gpu-plugin-${{ github.sha }}
+          path: build/plugin
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          # rust-toolchain.toml pins the toolchain. Install it and its components only when missing,
+          # so jobs sharing a rustup home on a runner do not race to update it; no `rustup default`.
+          tc="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          if ! rustup run "$tc" cargo clippy --version >/dev/null 2>&1 \
+             || ! rustup run "$tc" rustfmt --version >/dev/null 2>&1 \
+             || ! rustup component list --toolchain "$tc" --installed 2>/dev/null | grep -q '^llvm-tools'; then
+            rustup toolchain install "$tc" --profile minimal --component clippy,rustfmt,llvm-tools
+          fi
+          echo "toolchain: $tc"; rustup run "$tc" rustc --version
+          cargo_exe="$(rustup which cargo)"
+          cargo_exe="${cargo_exe//\//}"
+          echo "${cargo_exe%/*}" >> "$GITHUB_PATH"
+
+      - name: Stage oneMKL 2026.1.0
+        shell: pwsh
+        run: |
+          python -I scripts/fetch-onemkl.py $env:ONEMKL_DIR --version 2026.1.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "LIB=$((Resolve-Path "$env:ONEMKL_DIR/lib").Path);$env:LIB" | Out-File -Append $env:GITHUB_ENV
+          "$((Resolve-Path "$env:ONEMKL_DIR/runtime").Path)" | Out-File -Append $env:GITHUB_PATH
+
+      - name: Build the CLI with all five solvers and DSS
+        shell: pwsh
+        run: cargo build --locked --release -p ras-commander-fast-unsteady-cli --features release,gpu-amg
+
+      - name: Check the release executable for FMA instructions
+        shell: pwsh
+        run: ./harness/check_no_fma.ps1 -Exe target/release/fast-unsteady.exe
+
+      - name: Package and verify the Windows trial
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stem = "fast-unsteady-trial3-$($env:GITHUB_SHA.Substring(0, 8))-windows-x86_64"
+          $plugin = 'fast_unsteady_gpu_agmg.dll'
+          Copy-Item -LiteralPath "build/plugin/$plugin" -Destination "$env:ONEMKL_DIR/runtime/$plugin"
+          python -I scripts/package-release.py target/release/fast-unsteady.exe $env:ONEMKL_DIR dist $stem
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $stage = "dist/$stem"
+          if (-not (Test-Path -LiteralPath "$stage/$plugin" -PathType Leaf)) { throw "Missing staged $plugin" }
+          if ((Get-FileHash "build/plugin/$plugin").Hash -ne (Get-FileHash "$stage/$plugin").Hash) {
+            throw 'Staged GPU DLL differs from the CUDA build'
+          }
+          if (-not (Test-Path -Path "$stage/mkl_rt.*.dll" -PathType Leaf)) { throw 'Missing oneMKL runtime' }
+
+          # Check compiled solver support. A hosted runner need not have an NVIDIA driver or device.
+          $description = & "./$stage/fast-unsteady.exe" describe
+          if ($LASTEXITCODE -ne 0) { throw "describe failed with exit $LASTEXITCODE" }
+          $description
+          $info = $description | ConvertFrom-Json
+          if ($info.schema -ne 'fast-unsteady-describe/v1') { throw 'Unexpected describe schema' }
+          if ($info.version -cne '0.7.2-trial.d7c53ad3') { throw "Unexpected trial version: $($info.version)" }
+          $version = & "./$stage/fast-unsteady.exe" --version
+          if ($LASTEXITCODE -ne 0 -or $version -cne "fast-unsteady $($info.version)") { throw "Unexpected --version: $version" }
+          if ($info.gpu_plugin.loads -isnot [bool] -or !$info.gpu_plugin.loads) {
+            throw "Staged GPU plugin did not load: $($info.gpu_plugin.detail)"
+          }
+          foreach ($name in 'mkl', 'faer', 'amg', 'gpu-amg', 'gpu-amg-vram') {
+            $rows = @($info.solvers | Where-Object { $_.name -ceq $name })
+            if ($rows.Count -ne 1 -or $rows[0].in_build -isnot [bool] -or !$rows[0].in_build) {
+              throw "Expected one built solver named $name"
+            }
+          }
+
+          $digest = (Get-FileHash -LiteralPath "$stage.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sidecar = (Get-Content -Raw -LiteralPath "$stage.zip.sha256").Trim()
+          if ($sidecar -cne "$digest  $stem.zip") { throw 'Archive SHA-256 or filename mismatch' }
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath "$stage.zip").Path)
+          try {
+            foreach ($file in 'fast-unsteady.exe', $plugin, 'MANIFEST.json') {
+              if (!$zip.GetEntry("$stem/$file")) { throw "Missing $file in archive" }
+            }
+          } finally { $zip.Dispose() }
+          "stem=$stem" >> $env:GITHUB_OUTPUT
+          "Verified $stem.zip (SHA-256 $digest)" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload the trial archive and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.stem }}
+          path: |
+            dist/${{ steps.package.outputs.stem }}.zip
+            dist/${{ steps.package.outputs.stem }}.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
