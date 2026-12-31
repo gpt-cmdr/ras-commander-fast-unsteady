@@ -10,6 +10,7 @@
 //! docs/known-gaps.md ("Run with a warning, stop, or a choice").
 
 use crate::dispatch::{self, SolverChoice};
+use fast_unsteady_2d::bridge;
 use fast_unsteady_2d::route::{self, admission::Gate};
 use fast_unsteady_2d::same_mesh;
 use fast_unsteady_2d::swe_elm::{CoriolisSetting, coriolis_setting};
@@ -60,6 +61,9 @@ pub struct Plan {
     /// What a comparison showed for the plan's connections inside one 2D area
     /// ([`same_mesh::recorded_mismatches`]).
     pub same_mesh_mismatches: Vec<String>,
+    /// The bridges inside a 2D area with cells on both of their sides, in a HEC-RAS 6.6 plan
+    /// ([`bridge::shared_cells_66`]).
+    pub shared_bridge_cells: Vec<String>,
 }
 
 impl Plan {
@@ -114,6 +118,11 @@ impl Plan {
             } else {
                 Vec::new()
             },
+            shared_bridge_cells: if two_d {
+                bridge::shared_cells_66(b)
+            } else {
+                Vec::new()
+            },
         })
     }
 }
@@ -165,6 +174,14 @@ fn gate_stance(gate: Gate, plan: &Plan) -> Stance {
         Gate::Bridges2d if plan.swe_elm => {
             stop("a SWE-ELM area with such bridges is up to 1.76 ft off")
         }
+        Gate::Bridges2d if !plan.shared_bridge_cells.is_empty() => stop(&format!(
+            "HEC-RAS 6.6 counts a cell on both sides of a bridge in both of its stages, which can \
+             distort its drag and flow, and HEC-RAS 7.0.2 refuses the geometry ({})",
+            plan.shared_bridge_cells.join("; ")
+        )),
+        Gate::Bridges2d if plan.hecras66 => stop(
+            "the HEC-RAS 6.6 bridge controller is experimental and requires an explicit opt-in",
+        ),
         Gate::Bridges2d => Run("compared with HEC-RAS on one model (BaldEagle), which matches"),
         Gate::InternalLine2d if plan.swe_elm => {
             stop("on SWE-ELM the first output rows are up to 0.019 ft off")
@@ -405,6 +422,7 @@ mod tests {
                 onemkl: bit(8),
                 drains_into_area: bit(9),
                 same_mesh_mismatches: Vec::new(),
+                shared_bridge_cells: Vec::new(),
             };
             for key in dispatch::UNQUALIFIED_FEATURE_KEYS {
                 let found = stance(key, &plan);
@@ -436,6 +454,20 @@ mod tests {
             ..dw()
         };
         assert_eq!(stance(key, &culvert), stop("Dam: culverts"));
+        let aligned = Plan {
+            hecras66: true,
+            ..dw()
+        };
+        assert!(!runs("geometry.2d_bridges", &aligned));
+        let shared = Plan {
+            hecras66: true,
+            shared_bridge_cells: vec!["Crossing: cells on both sides: 4".into()],
+            ..dw()
+        };
+        assert!(!runs("geometry.2d_bridges", &shared));
+        assert!(
+            matches!(stance("geometry.2d_bridges", &shared), Stance::Stop(why) if why.contains("Crossing"))
+        );
         let drains = Plan {
             two_d_only: false,
             drains_into_area: true,

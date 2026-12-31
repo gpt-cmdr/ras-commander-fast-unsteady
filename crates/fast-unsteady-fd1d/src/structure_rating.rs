@@ -241,6 +241,35 @@ impl RatingFamily {
         lookup.map_or(free, |s| s.elevation)
     }
 
+    /// The headwater HEC-RAS 6.6 compares a 2D bridge with. A flow past the end of the upper curve
+    /// of the pair extends that curve's last segment, where 7.0.2 takes the free-flow curve. At or
+    /// below the lowest curve, a flow past its end has no headwater: HEC-RAS 6.6 then uses zero.
+    pub fn hecras66_bridge_headwater(&self, flow: f32, tailwater: f32) -> f32 {
+        let free = self.free_headwater(flow).0;
+        let curves = &self.submerged;
+        if curves.len() < 2 || !flow.is_finite() || !tailwater.is_finite() {
+            return free;
+        }
+        if self.beyond_the_lowest_curve(flow, tailwater) {
+            return 0.0;
+        }
+        let upper = curves
+            .partition_point(|c| c[0].headwater < tailwater)
+            .clamp(1, curves.len() - 1);
+        let [left, right] = [&curves[upper - 1], &curves[upper]];
+        let low = if left.last().is_some_and(|last| flow <= last.flow) {
+            curve_headwater(left, flow).map(|(head, _)| head)
+        } else {
+            Some(free)
+        };
+        let high = curve_headwater(right, flow).map(|(head, _)| head);
+        let [t1, t2] = [left[0].headwater, right[0].headwater];
+        match (low, high) {
+            (Some(h1), Some(h2)) => ((t2 - tailwater) * (h2 - h1)) / (t1 - t2) + h2,
+            _ => free,
+        }
+    }
+
     fn tailwater_bracket(&self, tailwater: f32) -> Option<[&[RatingPoint]; 2]> {
         let curves = &self.submerged;
         if curves.len() < 2 || !tailwater.is_finite() {
@@ -531,10 +560,18 @@ fn numbers_by_crossing(
 /// Read the native pre-solve family tables keyed by the one-based `IB Curve Number`.
 /// The HDF links that number to the internal boundary through NODE2NRC.
 pub fn read_families(bundle: &Bundle) -> Result<BTreeMap<i64, RatingFamily>, Refusal> {
+    read_family_tables(bundle)?.into_values().collect()
+}
+
+/// One result per property table, keyed by its full HDF path. Keeping errors attached to their
+/// own tables lets the 2D reader diagnose every bridge without parsing error messages.
+pub type FamilyTables = BTreeMap<String, Result<(i64, RatingFamily), Refusal>>;
+
+pub fn read_family_tables(bundle: &Bundle) -> Result<FamilyTables, Refusal> {
     let h = &bundle.h5;
-    let mut out = BTreeMap::new();
+    let mut tables = FamilyTables::new();
     if !h.exists(TABLES)? {
-        return Ok(out);
+        return Ok(tables);
     }
     let (groups, datasets) = h.members(TABLES)?;
     if !datasets.is_empty() {
@@ -543,24 +580,37 @@ pub fn read_families(bundle: &Bundle) -> Result<BTreeMap<i64, RatingFamily>, Ref
         ));
     }
     let numbers = crossing_numbers(h)?;
-    for group in groups {
+    let read = |group: &str| -> Result<(i64, RatingFamily), Refusal> {
         let path = format!("{TABLES}/{group}");
         let attrs = h.attrs(&path)?;
         // Deleting a crossing renumbers the lookup but leaves the other tables' attributes.
         let id = numbers
-            .get(&group)
+            .get(group)
             .copied()
             .or_else(|| attrs.get("IB Curve Number").and_then(|a| a.as_i64()))
             .filter(|&n| n > 0)
             .ok_or_else(|| Refusal::invalid(format!("{path}: missing IB Curve Number")))?;
-        let family = read_family(h, &group)?;
-        if out.insert(id, family).is_some() {
-            return Err(Refusal::invalid(format!(
-                "{path}: duplicate IB Curve Number {id}"
-            )));
+        Ok((id, read_family(h, group)?))
+    };
+    let mut owners = BTreeMap::new();
+    for group in groups {
+        let path = format!("{TABLES}/{group}");
+        let result = read(&group);
+        if let Ok((id, _)) = &result
+            && let Some(first) = owners.insert(*id, path.clone())
+        {
+            let duplicate = |name: &str| {
+                Err(Refusal::invalid(format!(
+                    "{name}: duplicate IB Curve Number {id}"
+                )))
+            };
+            tables.insert(first.clone(), duplicate(&first));
+            tables.insert(path.clone(), duplicate(&path));
+        } else {
+            tables.insert(path, result);
         }
     }
-    Ok(out)
+    Ok(tables)
 }
 
 pub(crate) fn read_family(
@@ -852,6 +902,34 @@ mod tests {
         // Below the lowest curve: the extrapolation.
         let below = family.low_tailwater_headwater(2000.0, 547.0).unwrap();
         assert_eq!(family.direct_headwater(2000.0, 547.0), below.elevation);
+    }
+
+    #[test]
+    fn the_66_bridge_headwater_extends_the_upper_curve_and_is_zero_below_the_lowest() {
+        let family = three_curves();
+        let [lowest, middle] = [&family.submerged[0], &family.submerged[1]];
+        let ends = [lowest, middle].map(|curve| curve.last().unwrap().flow);
+        let tailwater = 0.5 * (lowest[0].headwater + middle[0].headwater);
+        // Within both curves it is the lookup of 7.0.2.
+        let inside = 0.5 * ends[0].min(ends[1]);
+        assert_eq!(
+            family.hecras66_bridge_headwater(inside, tailwater),
+            family.direct_headwater(inside, tailwater)
+        );
+        // Past both: the free-flow curve below, the extended middle curve above.
+        let flow = 1.5 * ends[0].max(ends[1]);
+        let free = family.free_headwater(flow).0;
+        let extended = curve_headwater(middle, flow).unwrap().0;
+        let head = family.hecras66_bridge_headwater(flow, tailwater);
+        assert!((head - 0.5 * (free + extended)).abs() < 1e-3, "{head}");
+        assert_eq!(family.direct_headwater(flow, tailwater), free);
+        // At the lowest curve or below it.
+        let low = lowest[0].headwater;
+        assert_eq!(family.hecras66_bridge_headwater(ends[0], low), 0.0);
+        assert_eq!(
+            family.hecras66_bridge_headwater(inside, low),
+            family.direct_headwater(inside, low)
+        );
     }
 
     #[test]

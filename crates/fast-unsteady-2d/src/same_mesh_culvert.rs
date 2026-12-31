@@ -18,7 +18,7 @@ use crate::gate_coupling::structure_flow;
 use crate::geometry::FlowArea;
 use crate::same_mesh_layout::SameMeshLayout;
 use crate::same_mesh_weir::dw::{EquationOverflow, WeirWater};
-use fast_unsteady_bundle::Bundle;
+use fast_unsteady_bundle::{Bundle, ruleset::RuleSet};
 use fast_unsteady_fd1d::{ConnectionCulvertGroup, LevelCulvertFlow};
 
 /// One end of a barrel: the cells its opening stands in, each with the opening width inside it.
@@ -72,6 +72,7 @@ impl Opening {
 /// its headwater and tailwater opening.
 #[derive(Debug)]
 struct Placed {
+    interval: usize,
     face: usize,
     cells: [usize; 2],
     openings: [Opening; 2],
@@ -79,6 +80,14 @@ struct Placed {
 }
 
 impl Placed {
+    /// The 6.6 segment takes the last evaluation at the barrel station, once even
+    /// for an opening over several cells. The group still reports the relaxed flow.
+    fn report_segment(&self, rules: RuleSet, flow: &LevelCulvertFlow, segments: &mut [f32]) {
+        if rules == RuleSet::Hecras66 {
+            segments[self.interval] += flow.discharge;
+        }
+    }
+
     /// The number of transfers of the barrel: one per pair of a headwater and a tailwater cell.
     fn transfer_count(&self) -> usize {
         self.openings.iter().map(|end| end.cells.len()).product()
@@ -135,6 +144,7 @@ struct PlacedGroup {
 /// Every culvert group of one connection.
 #[derive(Debug)]
 pub(crate) struct Culvert {
+    pub(crate) rules: RuleSet,
     groups: Vec<PlacedGroup>,
     start_overflow: Option<EquationOverflow>,
     pub(crate) reference_station: f32,
@@ -208,6 +218,7 @@ impl Culvert {
                     }
                 }
                 barrels.push(Placed {
+                    interval: index,
                     face,
                     cells,
                     openings,
@@ -223,6 +234,7 @@ impl Culvert {
         let (reference_group, reference_station) =
             reference(groups.iter().map(|placed| &placed.group));
         Ok(Self {
+            rules: bundle.summary.ruleset.unwrap_or(RuleSet::Hecras70),
             groups,
             start_overflow: EquationOverflow::read_culvert_start(bundle, area, layout),
             reference_station,
@@ -292,6 +304,7 @@ impl Culvert {
         &self,
         stage: &[f64],
         taken: &[Transfer],
+        segment_flows: &mut [f32],
     ) -> Result<Vec<[f32; 5]>, String> {
         let mut k = 0;
         let mut out = Vec::with_capacity(self.groups.len());
@@ -302,6 +315,7 @@ impl Culvert {
                 let parts = k..k + barrel.transfer_count();
                 k = parts.end;
                 let q = taken.get(parts).map_or(flow.discharge, structure_flow);
+                barrel.report_segment(self.rules, &flow, segment_flows);
                 barrels.push((q, flow));
             }
             let levels = placed.barrels[0]
@@ -391,10 +405,32 @@ mod tests {
             invert,
         };
         Placed {
+            interval: 0,
             face: 7,
             cells: [3, 4],
             openings: [end(heads, 615.6), end(tails, 602.7)],
             first_cell_is_headwater: true,
+        }
+    }
+
+    #[test]
+    fn only_66_adds_each_barrels_signed_evaluation_to_its_own_segment() {
+        let mut pipe = barrel(&[(3, 2.0), (5, 3.0)], &[(4, 5.0)]);
+        for rules in [RuleSet::Hecras66, RuleSet::Hecras70] {
+            let mut segments = [10.0, 25.0, 0.0];
+            for (interval, discharge) in [(0, 2.0), (0, 4.0), (1, -3.0)] {
+                pipe.interval = interval;
+                let flow = LevelCulvertFlow {
+                    discharge,
+                    ..LevelCulvertFlow::default()
+                };
+                pipe.report_segment(rules, &flow, &mut segments);
+            }
+            let expected = match rules {
+                RuleSet::Hecras66 => [16.0, 22.0, 0.0],
+                RuleSet::Hecras70 => [10.0, 25.0, 0.0],
+            };
+            assert_eq!(segments, expected);
         }
     }
 

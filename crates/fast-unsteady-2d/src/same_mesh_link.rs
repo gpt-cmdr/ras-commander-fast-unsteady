@@ -685,6 +685,10 @@ impl SameMeshLink {
             connection_name: l.name.clone(),
             gate_name,
             culvert: self.culvert.as_ref().map(|culvert| culvert.output_groups()),
+            culvert_velocities: self
+                .culvert
+                .as_ref()
+                .is_none_or(|c| c.rules == RuleSet::Hecras70),
             equation_weir: self.equation_overflow.is_some(),
             outlet_curve: self.outlet.is_some(),
             node_pointer: l.node_pointer,
@@ -984,7 +988,7 @@ impl SameMeshLink {
         let culvert = self
             .culvert
             .as_ref()
-            .map(|culvert| culvert.sample(used, taken_barrels))
+            .map(|culvert| culvert.sample(used, taken_barrels, &mut segment_flows))
             .transpose()?;
         let outlet_flow = match culvert.as_deref() {
             Some(rows @ [first, rest @ ..]) => {

@@ -36,6 +36,12 @@ prepared by HEC-RAS 6.4.1 can be solved as 6.6 or 7.0.2 would solve it, and a 6.
 - Naming the rules of the release that wrote the plan is the same as leaving the option out: the
   label and `ruleset_requested` stay as they were.
 
+For 2D bridges under 6.6 use `--allow-unqualified-feature geometry.2d_bridges` on
+fixed-step diffusion wave, even when the file selects 6.6 automatically. A shared
+upstream/downstream cell participates in both stages under 6.6 and stops the run
+under 7.0. A 6.4.1 file supplies geometry for the requested rules. Its original
+bridge hydraulics differ from both. See the [native comparisons](2d-bridges.md#native-bridge-comparisons).
+
 Measured on 2026-12-29, one thread: three public example plans, each prepared by HEC-RAS 6.4.1, 6.6
 and 7.0.2 and solved under both rule sets, against the HEC-RAS release the rules are named after.
 
@@ -104,6 +110,7 @@ until HEC-RAS results confirm them. The evidence column names the results that c
 | SA/2D connection weir connectivity (input) | The 6.6 plan HDF has no weir connectivity table; the 6.6 execution sidecar does | `WeirConnectivityTable::read` takes the table from the `.x##` sidecar under `RuleSet::Hecras66` (`weir_connectivity.rs`) | BaldEagle p18 and p19: the 6.6 sidecar tables equal the 7.0.2 plan-HDF tables |
 | SA/2D connection gate schedule header count (input) | The 6.6 boundary sidecar gives 0 as the summary ordinate count of a gate series and the length on the per-gate line | `Series::gate` admits 0 in that header field under `RuleSet::Hecras66` (`coupling/series.rs`) | BaldEagle 6.6 `.b18` and `.b19` |
 | SA/2D connection dry weir coefficient (output) | 6.6 results hold 0.0 in the weir-coefficient column of a dry connection row; 7.0.2 results hold NaN | `dry_weir_variables` in `coupling.rs` (pool and two-mesh connections) | BaldEagle 6.6 `be18_dw_nobreach` (346 dry rows) and `be19_dw` (169 dry rows) |
+| 2D bridge drag controller, curve lookup and drag faces (diffusion wave) | 6.6 uses other gains, limits the drag to a 10% change per step, extends the upper submerged curve past its end, returns zero headwater when tailwater is at or below the lowest submerged curve and flow reaches its last point, and puts the drag on another set of faces | `Rules::of` in `bridge.rs`, `RatingFamily::hecras66_bridge_headwater` in `structure_rating.rs`; needs `geometry.2d_bridges` | BaldEagle p05 derivatives: [rules and figures](2d-bridges.md#the-hec-ras-66-rules) |
 | 2D-to-2D connection tailwater cell index length (output) | In 6.6 results the tailwater cell index has the headwater cell count, while the tailwater water-surface table keeps every tailwater column | `MeshLinkGeometry::truncate_tailwater_cells_to_headwater` under `RuleSet::Hecras66` (`mesh_connection.rs`, `twod/mesh_link.rs`) | BaldEagle 6.6 `be18_dw_nobreach` (11 headwater, 11 tailwater index entries, 12 tailwater columns) |
 | Placeholder reach pilot channel card (input) | The 6.6 execution sidecar gives placeholder cross-section nodes a pilot-channel card of zero width and roughness | `placeholder.rs` passes `allow_zero_pilot` under `RuleSet::Hecras66` | BaldEagle 6.6 `be19_dw` and `be19_swe` `.x12` |
 | SWE-ELM face normals (in memory) | 6.6 inverse face separations differ from 7.0.2 in the last bits | `Mesh::swe_normal` uses the stored float32 normal as supplied under `RuleSet::Hecras66` (inverse distances, advection trace, velocity fits); 7.0 rules snap near-axis components and renormalize in double | All 814 Chippewa 6.6 inverse face separations reproduced bitwise |
@@ -288,8 +295,8 @@ HEC-RAS 6.6 writes the same results with and without the layer: 84 of 84 dataset
   per face; the 11 to 16 cells over the limit lie elsewhere in the mesh, and their cause was not traced.
   Its flow passes with faer and oneMKL 2021.3 and just misses with oneMKL 2026 (0.00105 relative).
 - **Still refused:** finite-volume 1D and coupled plans, deficit and constant, Green-Ampt, evapotranspiration, prior
-  water surface, restart files, 2D bridges, breaches of a connection inside the mesh, SWE-LIA, and on
-  SWE-ELM rainfall, losses and connections inside the mesh.
+  water surface, restart files, breaches of a connection inside the mesh, SWE-LIA, and on
+  SWE-ELM rainfall, losses, 2D bridges and connections inside the mesh.
 - **SWE-ELM** was not extended. It stays qualified on the oneMKL 2021.3 runtime only.
 - **eBFE MIDG02 and UPGU3** run by default. The step clock (984 and 1,894 steps), rainfall and
   infiltration are bitwise, and flow, volume and wet/dry extent pass, but the water surface does not.

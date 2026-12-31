@@ -1445,13 +1445,29 @@ impl Model {
                     .into(),
             );
         }
-        let [area] = &model.geometry.areas[..] else {
+        if model.geometry.areas.len() != 1 {
             return Err("bridge trial requires one 2D area".into());
-        };
-        if model.native_courant.is_some() || model.ruleset != RuleSet::Hecras70 {
-            return Err("bridge trial requires fixed stepping and the HEC-RAS 7.0 rules".into());
         }
-        crate::bridge::DwBridges::validate(area, &bridges)?;
+        if model.native_courant.is_some() {
+            return Err("bridge trial requires fixed stepping".into());
+        }
+        if model.ruleset == RuleSet::Hecras66 && equation != "Diffusion Wave" {
+            return Err(
+                "2D bridges under the HEC-RAS 6.6 rules require the diffusion wave equations: \
+                 other equation sets are not compared with HEC-RAS 6.6"
+                    .into(),
+            );
+        }
+        for note in bridges
+            .iter()
+            .filter_map(crate::bridge::Bridge::shared_cells)
+        {
+            eprintln!(
+                "fast-unsteady: warning: 2D bridge {note}. HEC-RAS 6.6 counts them in both stage \
+                 averages, and so does this run, which can distort the drag and the flow; HEC-RAS \
+                 7.0.2 refuses the geometry"
+            );
+        }
         model.bridge_structure_cells = bridges
             .iter()
             .flat_map(|bridge| bridge.deck.iter().map(move |deck| (bridge.area, deck.cell)))
@@ -1465,6 +1481,14 @@ impl Model {
     /// The mode-32 bridges the run applies rating-curve drag on (empty without the opt-in).
     pub fn bridge_count(&self) -> usize {
         self.bridges.len()
+    }
+
+    /// One note per bridge with cells on both of its sides, which only the HEC-RAS 6.6 rules run.
+    pub(crate) fn shared_bridge_cells(&self) -> Vec<String> {
+        self.bridges
+            .iter()
+            .filter_map(crate::bridge::Bridge::shared_cells)
+            .collect()
     }
 
     pub(crate) fn read_admitting(
@@ -2944,7 +2968,7 @@ impl Model {
             device: None,
             forcing: FaceForcing::new(area, bc)?.with_theta(setup.step.theta),
             bridges: (!self.bridges.is_empty())
-                .then(|| crate::bridge::DwBridges::new(&self.bridges)),
+                .then(|| crate::bridge::DwBridges::new(&self.bridges, self.ruleset)),
             state: Step {
                 stage,
                 // The native initial result has zero face velocities on a restart.
