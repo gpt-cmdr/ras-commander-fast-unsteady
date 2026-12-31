@@ -1336,6 +1336,10 @@ impl LateralWeir {
         )
     }
 
+    pub(crate) fn initial_ratio(&self, steps: u32, elapsed: u32) -> f32 {
+        crate::lateral_gate::warmup_initial_ratio(steps, elapsed, self.hecras_6_6)
+    }
+
     pub(crate) fn uses_initial_ratio(&self) -> bool {
         self.blend_initial_flow
     }
@@ -1755,7 +1759,7 @@ impl LateralWeir {
             };
             let (q, derivative, downstream) = if self.uses_initial_ratio() {
                 let scale = 1.0 - initial_ratio;
-                let initial = model.ic.steady_exchange(i);
+                let initial = model.ic.warmup_exchange(i, self.hecras_6_6);
                 (
                     scale * q + initial_ratio * initial,
                     scale * derivative,

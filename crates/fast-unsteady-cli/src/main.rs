@@ -2256,6 +2256,19 @@ fn actual_2d_threads(
     Some(loop_threads.max(solver_threads))
 }
 
+fn htab_warning(entries: &[fast_unsteady_fd1d::engine::RatingExtrapolation]) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let trials: u64 = entries.iter().map(|e| e.counts.trials).sum();
+    let accepted: u64 = entries.iter().map(|e| e.counts.accepted).sum();
+    Some(format!(
+        "Extrapolated beyond bridge/culvert HTAB rating curves at {} crossing(s) \
+         in {trials} trials and {accepted} accepted states. See engine_report.summary.htab_extrapolations.",
+        entries.len()
+    ))
+}
+
 /// Actual CPU solver thread count used for a 1D solve.
 fn actual_1d_threads(solver: &str) -> usize {
     #[cfg(feature = "faer")]
@@ -3663,7 +3676,8 @@ fn run_command(
                         let session_phase = fast_unsteady_results::phases::enter(
                             fast_unsteady_results::phases::Phase::Session,
                         );
-                        let out = match Engine::new(&model).run() {
+                        let mut engine = Engine::new(&model);
+                        let out = match engine.run() {
                             Ok(o) => o,
                             Err(r) => {
                                 drop(session_phase);
@@ -3686,6 +3700,13 @@ fn run_command(
                                 record_direct_rule_switches(&mut receipt, &direct_rule_switches);
                                 record_core_switches(&mut receipt, core_switches);
                                 record_low_tailwater(&mut receipt, low_tailwater_lookup);
+                                let extrapolations = engine.htab_extrapolations();
+                                if let Some(warning) = htab_warning(&extrapolations) {
+                                    receipt["engine_report"]["summary"]["htab_extrapolations"] =
+                                        json!(extrapolations);
+                                    receipt["warnings"] = json!([warning]);
+                                    eprintln!("Warning: {warning}");
+                                }
                                 print(&receipt);
                                 return ExitCode::from(3);
                             }
@@ -3705,6 +3726,8 @@ fn run_command(
                                     )
                                 }),
                         );
+                        drop(engine);
+                        solve_warnings.extend(htab_warning(&out.htab_extrapolations));
                         let v = report::values(&model, &out, t_run);
                         let solver_name = solver_of(model.linear_solver());
                         solve_threads = Some(actual_1d_threads(solver_name));
