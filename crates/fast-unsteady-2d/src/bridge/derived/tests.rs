@@ -369,6 +369,78 @@ fn geometry_that_disagrees_with_the_sidecar_is_refused() {
     assert!(error(derive_on(&reversed, 20.0, 25.0, &straight_maps())).contains("do not follow"));
 }
 
+#[test]
+fn matching_endpoints_do_not_justify_an_interior_detour() {
+    // The sidecar goes north 100 or 50 ft, east 150 ft and back south. Its stations,
+    // end snaps, face directions and cell lists all agree with that route.
+    let vertical = |column, row, north: bool| {
+        let mut points = [GRID.point(column, row), GRID.point(column, row + 1)];
+        let mut cells = [GRID.cell(column, row), GRID.cell(column - 1, row)];
+        if !north {
+            points.reverse();
+            cells.reverse();
+        }
+        CenterlineFace {
+            face: GRID.vertical(column, row),
+            points,
+            headwater_cell: cells[0],
+            tailwater_cell: cells[1],
+        }
+    };
+    let mesh = GRID.mesh();
+    let deck = Deck {
+        centerline: &LINE,
+        width: 20.0,
+        upstream_distance: 25.0,
+    };
+    // On the shorter detour the authored line runs along the *opposite*
+    // edge of the cells bordering the chain.
+    for top in [8, 7] {
+        let mut chain: Vec<_> = (6..top).map(|row| vertical(3, row, true)).collect();
+        chain.extend(GRID.chain(top, 3..6));
+        chain.extend((6..top).rev().map(|row| vertical(6, row, false)));
+        let maps = StationMaps {
+            faces: (0..=chain.len()).map(|i| i as f64 * GRID.size).collect(),
+            ..straight_maps()
+        };
+        let members = chain.iter().flat_map(CenterlineFace::cells).collect();
+        for rules in [HECRAS_7, HECRAS_6] {
+            let message = error(derive(&mesh, &deck, &chain, &maps, rules));
+            assert!(
+                message.contains("interior face point"),
+                "{rules:?}: {message}"
+            );
+            // A file with stored cell tables still needs the same check when
+            // deriving just the footprint for another rule set.
+            assert_eq!(
+                footprint(&mesh, &deck, &chain, &maps, &members, rules),
+                Err(message)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_short_offset_chain_keeps_its_own_stations_through_interior_points() {
+    // The chain snaps to (150, 300) through (300, 300). The authored line is
+    // longer and 20 ft to the north, outside the narrow deck's half width.
+    let deck = Deck {
+        centerline: &[[140.0, 320.0], [315.0, 320.0]],
+        width: 20.0,
+        upstream_distance: 25.0,
+    };
+    let maps = StationMaps {
+        lengths: [175.0; 4],
+        ..straight_maps()
+    };
+    for rules in [HECRAS_7, HECRAS_6] {
+        let chain = GRID.chain(6, 3..6);
+        let layout = derive(&GRID.mesh(), &deck, &chain, &maps, rules).unwrap();
+        assert!(chain.iter().all(|face| layout.faces.contains(&face.face)));
+        assert_eq!(layout.upstream.last().unwrap().station[1], 175.0);
+    }
+}
+
 /// A centerline of `line` whose sidecar chain is the single face below cell (4, 6).
 fn on_one_face(line: &[Point], rules: RuleSet) -> Layout {
     let length = path_length(line);

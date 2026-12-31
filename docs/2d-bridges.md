@@ -159,6 +159,9 @@ The inputs are the mesh, the structure's centerline, `Weir Width` (the deck widt
   points nearest to the two ends of the centerline, so the chain can be shorter than the centerline,
   down to a single face, or lie beside it. The sections and the deck edges always have the full length
   of the centerline. The stations in the file count along the faces, from the first face point.
+  To guard against a sidecar that detours between matching endpoints, the engine checks
+  each interior face point. The authored line must pass within 0.05 ft of that point or
+  cross the interior of a cell beside either adjoining face.
 - An approach section is the centerline moved sideways by half the deck width plus the upstream
   distance. At a bend its segments meet on the inside, and a straight cut joins them on the
   outside. It is cut where it crosses the cell boundaries. HEC-RAS also lists some cells the section
@@ -285,10 +288,13 @@ with zero over, maximum and p99.99 both 0.00006103515625 ft, volume gap
 discharge difference was 0.57421875 cfs. The engine's larger difference remains
 unresolved.
 
-The bulk statistics take each physical cell's worst Base Output difference over
-433 rows (313 in the 52-hour controls). The volume gap compares volume-accounting errors as a percentage of
-inflow. Times are native unsteady computation and engine `total_s` on a shared
-workstation with other jobs running.
+The within-tolerance percentage and outlier count use each physical cell's largest
+absolute WSE difference over 433 Base Output rows (313 in the 52-hour controls).
+A NaN mismatch also counts as an outlier. The p99.99 column gives the 99.99th
+percentile of all finite absolute WSE differences across cells and saved times.
+The volume gap compares volume-accounting errors as a percentage of inflow.
+Times are native unsteady computation and engine `total_s` on a shared workstation
+with other jobs running.
 
 | Input / native | Case | Within 0.01 ft | Over / cells | p99.99 (ft) | Volume gap (%) | Wet/dry disagreements | Time (s), native / engine |
 |---|---|---:|---:|---:|---:|---:|---:|

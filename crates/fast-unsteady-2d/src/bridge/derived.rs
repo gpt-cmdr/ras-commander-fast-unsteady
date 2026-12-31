@@ -390,6 +390,22 @@ fn check_centerline(
             ));
         }
     }
+    // Matching end snaps alone allow a detour through unrelated cells. At each
+    // interior join the line must reach the point or cross a cell beside
+    // either incident face. Running along the opposite edge of a cell would
+    // allow a detour by one whole row. A single face has no interior joins.
+    for pair in faces.windows(2) {
+        let point = pair[0].points[1];
+        if project(line, mesh.points[point]).0 <= STATION_TOLERANCE {
+            continue;
+        }
+        let mut adjacent = pair.iter().flat_map(|face| mesh.face_cells[face.face]);
+        if !adjacent.any(|cell| crosses_interior(mesh, cell, line)) {
+            return Err(format!(
+                "the centerline misses interior face point {point} and the cells beside its faces"
+            ));
+        }
+    }
     check_sides(
         faces.iter().map(|face| face.headwater_cell),
         faces.iter().map(|face| face.tailwater_cell),
@@ -466,7 +482,7 @@ fn sample(mesh: &MeshArrays, path: &[Point], side: &str) -> Result<Vec<Section>,
         }
         let mut origin = 0.0;
         for w in path.windows(2) {
-            for [start, end] in clip(&outline, w[0], w[1]) {
+            for [start, end] in clip(&outline, w[0], w[1], Boundary::Include) {
                 pieces.push((origin + start, origin + end, cell));
             }
             origin += length(sub(w[1], w[0]));
@@ -520,9 +536,26 @@ fn touches(mesh: &MeshArrays, cell: usize, path: &[Point]) -> bool {
             .any(|&point| boundary_distance(&outline, point) < 1e-6)
 }
 
-/// The parts of the segment from `a` to `b` inside a cell. A part along a face is inside the cells
-/// on both sides of it, an overlap the caller refuses.
-fn clip(outline: &[Point], a: Point, b: Point) -> Vec<[f64; 2]> {
+fn crosses_interior(mesh: &MeshArrays, cell: usize, line: &[Point]) -> bool {
+    if cell >= mesh.cell_faces.len() {
+        return false;
+    }
+    let outline = mesh.outline(cell);
+    outline.len() >= 3
+        && line
+            .windows(2)
+            .any(|w| !clip(&outline, w[0], w[1], Boundary::Exclude).is_empty())
+}
+
+/// A section along a face overlaps both cells, which `sample` must detect.
+/// A centerline along that face does not cross the interior of either cell.
+enum Boundary {
+    Include,
+    Exclude,
+}
+
+/// The parts of the segment from `a` to `b` inside a cell.
+fn clip(outline: &[Point], a: Point, b: Point, boundary: Boundary) -> Vec<[f64; 2]> {
     let span = length(sub(b, a));
     let unit = scale(sub(b, a), 1.0 / span);
     let mut cuts = vec![0.0, span];
@@ -541,7 +574,11 @@ fn clip(outline: &[Point], a: Point, b: Point) -> Vec<[f64; 2]> {
         .filter(|w| w[1] - w[0] > TOUCH)
         .filter(|w| {
             let middle = add(a, scale(unit, 0.5 * (w[0] + w[1])));
-            inside(outline, middle) || boundary_distance(outline, middle) < ALONG
+            if boundary_distance(outline, middle) < ALONG {
+                matches!(boundary, Boundary::Include)
+            } else {
+                inside(outline, middle)
+            }
         })
         .map(|w| [w[0], w[1]])
         .collect()

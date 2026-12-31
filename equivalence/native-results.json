@@ -5439,6 +5439,176 @@
     }
    ],
    "note": "Four one-core HEC-RAS 6.6 results, held: with the layer (pi) and without it (no), on the fixed step and on Courant steps."
+  },
+  {
+   "row": 306,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, aligned, 6.6 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 reference via RAS Commander, 72 h at 5 s. The result file and its hash were not retained."
+  },
+  {
+   "row": 307,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, short spans (three single faces), 6.6 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 reference via RAS Commander, 72 h at 5 s. The result file and its hash were not retained."
+  },
+  {
+   "row": 308,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, one shared cell, 6.6 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 reference via RAS Commander, 72 h at 5 s. The result file and its hash were not retained."
+  },
+  {
+   "row": 309,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, ten shared cells, 6.6 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 reference via RAS Commander, 72 h at 5 s. The result file and its hash were not retained."
+  },
+  {
+   "row": 310,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, aligned, 6.4.1 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.4.1",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.4.1 reference via RAS Commander, 72 h at 5 s. The result file and its hash were not retained."
+  },
+  {
+   "row": 311,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, short spans (three single faces), 6.4.1 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.4.1",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.4.1 reference via RAS Commander, 72 h at 5 s. The result file and its hash were not retained."
+  },
+  {
+   "row": 312,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, one shared cell, 6.4.1 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.4.1",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.4.1 reference via RAS Commander, 72 h at 5 s. The result file and its hash were not retained."
+  },
+  {
+   "row": 313,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, ten shared cells, 6.4.1 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.4.1",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.4.1 reference via RAS Commander, 72 h at 5 s. The result file and its hash were not retained."
+  },
+  {
+   "row": 314,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, aligned, 6.4.1 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "The comparison used the same one-core HEC-RAS 6.6 reference as row 306. The result file and its hash were not retained."
+  },
+  {
+   "row": 315,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, short spans (three single faces), 6.4.1 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "The comparison used the same one-core HEC-RAS 6.6 reference as row 307. The result file and its hash were not retained."
+  },
+  {
+   "row": 316,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, one shared cell, 6.4.1 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "The comparison used the same one-core HEC-RAS 6.6 reference as row 308. The result file and its hash were not retained."
+  },
+  {
+   "row": 317,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, ten shared cells, 6.4.1 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "The comparison used the same one-core HEC-RAS 6.6 reference as row 309. The result file and its hash were not retained."
+  },
+  {
+   "row": 318,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, aligned, Rust math, 6.6 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "The comparison used the same one-core HEC-RAS 6.6 reference as row 306. The result file and its hash were not retained."
+  },
+  {
+   "row": 319,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, aligned 5 s, 52 h, 6.6 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 reference via RAS Commander, 52 h at 5 s. The result file and its hash were not retained."
+  },
+  {
+   "row": 320,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, aligned 10 s, 52 h, 6.6 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 reference via RAS Commander, 52 h at 10 s. The result file and its hash were not retained."
+  },
+  {
+   "row": 321,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, ten shared cells 5 s, 52 h, 6.6 input, 6.6 rules)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 reference via RAS Commander, 52 h at 5 s. The result file and its hash were not retained."
+  },
+  {
+   "row": 322,
+   "project": "BaldEagleCrkMulti2D (p05 bridges-only derivative, aligned, native core-count control)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "The comparison used the one-core HEC-RAS 6.6 result from row 306 and a two-core run. Neither result file nor its hash was retained."
   }
  ]
 }
