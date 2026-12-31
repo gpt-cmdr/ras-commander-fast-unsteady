@@ -664,7 +664,8 @@ impl Bridge {
             let cells = index(cell_counts[row.mesh], usize::MAX)
                 .ok_or_else(|| named("invalid physical cell count".to_owned()))?;
             let layout = if stored_layout(tables, rules) {
-                let layout = read_layout(h, &row, &text, [cells, faces, points], tables)?;
+                let layout =
+                    read_layout(h, &row, &text, [cells, faces, points], rules, &mut meshes)?;
                 check_shared_cells(&row.name, &layout.upstream, &layout.downstream, rules)?;
                 layout
             } else {
@@ -806,6 +807,63 @@ fn shared_cells(
         .map(|why| format!("{bridge}: {why}"))
 }
 
+fn read_footprint(h: &H5, row: &BridgeRow, faces: usize) -> Result<Vec<usize>, String> {
+    Ok(read_members(h, row, "2DBR Faces", "Face Index", faces)?
+        .into_iter()
+        .map(|(_, face)| face)
+        .collect())
+}
+
+/// A wide deck can have more drag faces than centerline faces. The reverse was measured only
+/// for one terminal turn in 6.6. Its repeated headwater cell belongs to the deck and the new
+/// tailwater cell does not. Keep the full chain for discharge and output, including that turn.
+fn check_footprint(
+    footprint: &[usize],
+    centerline: &[CenterlineFace],
+    deck: &[DeckCell],
+    rules: RuleSet,
+) -> Result<bool, String> {
+    let stored: BTreeSet<_> = footprint.iter().copied().collect();
+    if stored.len() != footprint.len() {
+        return Err("duplicate face in 2DBR Faces".into());
+    }
+    let mut outside = centerline
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !stored.contains(&f.face));
+    let Some((i, extra)) = outside.next() else {
+        return Ok(false);
+    };
+    let mismatch = || {
+        format!(
+            "centerline face {} in the execution sidecar is outside the 2DBR Faces footprint ({} centerline faces, {} footprint faces)",
+            extra.face,
+            centerline.len(),
+            footprint.len()
+        )
+    };
+    if rules != RuleSet::Hecras66
+        || outside.next().is_some()
+        || centerline.len() != stored.len() + 1
+        || stored.is_empty()
+        || (i != 0 && i + 1 != centerline.len())
+    {
+        return Err(mismatch());
+    }
+    let neighbor = &centerline[if i == 0 { 1 } else { i - 1 }];
+    let members: BTreeSet<_> = deck.iter().map(|d| d.cell).collect();
+    if extra.headwater_cell != neighbor.headwater_cell
+        || members.contains(&extra.tailwater_cell)
+        || centerline
+            .iter()
+            .enumerate()
+            .any(|(j, f)| j != i && f.cells().iter().any(|cell| !members.contains(cell)))
+    {
+        return Err(mismatch());
+    }
+    Ok(true)
+}
+
 /// The layout HEC-RAS stored in the `2DBR *` tables. `limits` are the cell, face and face-point
 /// counts of the mesh.
 fn read_layout(
@@ -813,29 +871,34 @@ fn read_layout(
     row: &BridgeRow,
     sidecar: &str,
     limits: [usize; 3],
-    tables: LayoutTables,
+    rules: RuleSet,
+    meshes: &mut derived::Meshes,
 ) -> Result<Layout, String> {
     let [cells, faces, points] = limits;
-    let footprint: Vec<usize> = read_members(h, row, "2DBR Faces", "Face Index", faces)?
-        .into_iter()
-        .map(|(_, face)| face)
-        .collect();
-    let (centerline, _) = read_centerline(sidecar, row, cells, points, faces)?;
-    if centerline.len() > footprint.len()
-        || centerline
-            .iter()
-            .any(|face| !footprint.contains(&face.face))
-    {
-        return Err(invalid_centerline(row));
+    let footprint = read_footprint(h, row, faces)?;
+    let (centerline, mut rest) = read_centerline(sidecar, row, cells, points, faces)?;
+    let deck = read_deck(h, row, cells, rules)?;
+    if check_footprint(&footprint, &centerline, &deck, rules).map_err(row.named())? {
+        // An adjoining mesh face alone does not prove that the sidecar belongs to this bridge.
+        let path = format!("Geometry/2D Flow Areas/{}", row.area_name);
+        let mesh = meshes.get(h, &path, cells).map_err(row.named())?;
+        let maps = derived::read_maps(&mut rest).ok_or_else(|| {
+            format!(
+                "{}: invalid Connectivity Stationing Maps in the sidecar",
+                row.name
+            )
+        })?;
+        let line = read_structure_line(h, row).map_err(row.named())?;
+        derived::check_centerline(mesh, &line, &centerline, &maps).map_err(row.named())?;
     }
-    let edges = |table: &str| match tables {
-        LayoutTables::Complete => read_edges(h, row, table, faces, points),
-        LayoutTables::WithoutEdges | LayoutTables::Absent => Ok(Vec::new()),
+    let edges = |table: &str| match rules {
+        RuleSet::Hecras70 => read_edges(h, row, table, faces, points),
+        RuleSet::Hecras66 => Ok(Vec::new()),
     };
     Ok(Layout {
         upstream: read_samples(h, row, "2DBR US Cells", cells)?,
         downstream: read_samples(h, row, "2DBR DS Cells", cells)?,
-        deck: read_deck(h, row, cells)?,
+        deck,
         upstream_edges: edges("2DBR BU Faces")?,
         downstream_edges: edges("2DBR BD Faces")?,
         faces: footprint,
@@ -890,7 +953,12 @@ fn derive_layout(
         let upstream = read_samples(h, row, "2DBR US Cells", cells)?;
         let downstream = read_samples(h, row, "2DBR DS Cells", cells)?;
         check_shared_cells(&row.name, &upstream, &downstream, rules)?;
-        let members = read_deck(h, row, cells)?;
+        let members = read_deck(h, row, cells, rules)?;
+        // Deriving a 7.0 band must not hide a sidecar mismatch in the stored 6.6 layout.
+        if rules == RuleSet::Hecras70 {
+            let stored = read_footprint(h, row, mesh.face_points.len())?;
+            check_footprint(&stored, &centerline, &members, rules).map_err(refuse)?;
+        }
         let ids = members.iter().map(|deck| deck.cell).collect();
         return Ok(Layout {
             upstream,
@@ -1084,27 +1152,48 @@ fn read_samples(
         .collect()
 }
 
-fn read_deck(h: &H5, row: &BridgeRow, cells: usize) -> Result<Vec<DeckCell>, String> {
+/// On the 6.6 diffusion-wave route only membership seeds the active grid. The low chord may
+/// be undefined or above the high chord. Preserve the input values without substituting a level.
+fn valid_chords(low: f32, high: f32, rules: RuleSet) -> bool {
+    high.is_finite()
+        && match rules {
+            RuleSet::Hecras66 => !low.is_infinite(),
+            RuleSet::Hecras70 => low.is_finite() && low <= high,
+        }
+}
+
+fn read_deck(
+    h: &H5,
+    row: &BridgeRow,
+    cells: usize,
+    rules: RuleSet,
+) -> Result<Vec<DeckCell>, String> {
     let table = "2DBR Cells";
     let path = format!("{ROOT}/{table}");
     let low = h.compound_f32(&path, "Low Chord").map_err(row.named())?;
     let high = h.compound_f32(&path, "High Chord").map_err(row.named())?;
-    read_members(h, row, table, "Cell Index", cells)?
-        .into_iter()
-        .map(|(i, cell)| {
-            let (low_chord, high_chord) = (low[i], high[i]);
-            if !low_chord.is_finite() || !high_chord.is_finite() || low_chord > high_chord {
-                return Err(format!(
-                    "{}: invalid chord elevations for cell {cell}",
-                    row.name
-                ));
-            }
-            Ok(DeckCell {
-                cell,
-                chords: Some([low_chord, high_chord]),
-            })
-        })
-        .collect()
+    let mut deck = Vec::new();
+    let mut invalid = Vec::new();
+    for (i, cell) in read_members(h, row, table, "Cell Index", cells)? {
+        if !valid_chords(low[i], high[i], rules) {
+            invalid.push(format!(
+                "cell {cell} (Low Chord {}, High Chord {})",
+                low[i], high[i]
+            ));
+        }
+        deck.push(DeckCell {
+            cell,
+            chords: Some([low[i], high[i]]),
+        });
+    }
+    if !invalid.is_empty() {
+        return Err(format!(
+            "{}: invalid chord elevations for {}",
+            row.name,
+            invalid.join(", ")
+        ));
+    }
+    Ok(deck)
 }
 
 fn read_edges(
@@ -1142,7 +1231,7 @@ fn read_edges(
 
 fn invalid_centerline(row: &BridgeRow) -> String {
     format!(
-        "{}: invalid mode-32 centerline in execution sidecar",
+        "{}: invalid mode-32 centerline in execution sidecar (check the Conn 32 header, counts, and face, point and cell indices)",
         row.name
     )
 }
@@ -1191,7 +1280,12 @@ fn read_centerline<'a>(
     let face_points: Vec<usize> = read_list(&mut lines, faces.len() + 1).ok_or_else(invalid)?;
     let hw: Vec<usize> = read_list(&mut lines, faces.len()).ok_or_else(invalid)?;
     let tw: Vec<usize> = read_list(&mut lines, faces.len()).ok_or_else(invalid)?;
-    if face_points.len() != faces.len() + 1 || hw.len() != faces.len() || tw.len() != faces.len() {
+    if face_points.len() != faces.len() + 1
+        || hw.len() != faces.len()
+        || tw.len() != faces.len()
+        || faces.iter().collect::<BTreeSet<_>>().len() != faces.len()
+        || face_points.iter().collect::<BTreeSet<_>>().len() != face_points.len()
+    {
         return Err(invalid());
     }
     let chain = faces
@@ -1357,6 +1451,56 @@ mod tests {
             bridge_failures(vec!["B: no maps".into()], 4).as_deref(),
             Some("B: no maps")
         );
+    }
+
+    #[test]
+    fn only_66_accepts_a_missing_or_crossed_low_chord() {
+        for rules in [RuleSet::Hecras66, RuleSet::Hecras70] {
+            for low in [5.0, 6.0] {
+                assert!(valid_chords(low, 6.0, rules));
+            }
+            for low in [7.0, f32::NAN] {
+                assert_eq!(valid_chords(low, 6.0, rules), rules == RuleSet::Hecras66);
+            }
+            for infinity in [f32::NEG_INFINITY, f32::INFINITY] {
+                assert!(!valid_chords(infinity, 6.0, rules));
+                assert!(!valid_chords(5.0, infinity, rules));
+            }
+            assert!(!valid_chords(5.0, f32::NAN, rules));
+            assert!(!valid_chords(f32::NAN, f32::NAN, rules));
+        }
+    }
+
+    #[test]
+    fn only_a_single_terminal_turn_can_lie_outside_the_66_footprint() {
+        let face = |i: usize, hw, tw| CenterlineFace {
+            face: i,
+            points: [i, i + 1],
+            headwater_cell: hw,
+            tailwater_cell: tw,
+        };
+        let chain = [face(0, 4, 0), face(1, 4, 1), face(2, 5, 2), face(3, 5, 3)];
+        let deck = [1, 2, 4, 5].map(|cell| DeckCell { cell, chords: None });
+        for (faces, footprint) in [(&chain[1..], [1, 2]), (&chain[..3], [2, 1])] {
+            assert_eq!(
+                check_footprint(&footprint, faces, &deck, RuleSet::Hecras66),
+                Ok(true)
+            );
+            assert!(check_footprint(&footprint, faces, &deck, RuleSet::Hecras70).is_err());
+        }
+        let check = |stored: &[usize], faces: &[CenterlineFace]| {
+            check_footprint(stored, faces, &deck, RuleSet::Hecras66)
+        };
+        assert_eq!(check(&[1, 2, 9], &chain[1..3]), Ok(false)); // A wide deck.
+        assert!(check(&[1, 2], &chain).is_err()); // Both ends.
+        assert!(check(&[1, 3], &chain[1..]).is_err()); // Interior.
+        assert!(check(&[1, 9], &chain[1..]).is_err()); // Unrelated face in the footprint.
+        assert!(check(&[1, 1], &chain[1..]).is_err());
+        for wrong in [face(3, 4, 3), face(3, 5, 1)] {
+            let mut bad = chain.clone();
+            bad[3] = wrong;
+            assert!(check(&[1, 2], &bad[1..]).is_err());
+        }
     }
 
     #[test]

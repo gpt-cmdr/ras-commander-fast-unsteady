@@ -5609,6 +5609,66 @@
    "state": "not_credited",
    "native": [],
    "note": "The comparison used the one-core HEC-RAS 6.6 result from row 306 and a two-core run. Neither result file nor its hash was retained."
+  },
+  {
+   "row": 323,
+   "project": "BaldEagleCrkMulti2D (p05, Railroad Bridge, native low chord controls)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 324,
+   "project": "BaldEagleCrkMulti2D (p05, Railroad Bridge, compiled low chord edits)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 325,
+   "project": "BaldEagleCrkMulti2D (p05, Railroad Bridge, preprocessed sloping low chord)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 326,
+   "project": "BaldEagleCrkMulti2D (p05, Highway 150, trailing sidecar face)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 327,
+   "project": "BaldEagleCrkMulti2D (p05, Highway 150 Lowe, trailing sidecar face)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 328,
+   "project": "BaldEagleCrkMulti2D (p05, Highway 150, leading sidecar face)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
   }
  ]
 }

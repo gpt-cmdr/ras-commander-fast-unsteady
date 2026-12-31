@@ -187,6 +187,11 @@ fn bridges(dir: &Path, written: Written, placed: &[Placed]) -> PathBuf {
     bridges_with(dir, written, placed, |_| {})
 }
 
+fn sidecar_list(values: &[i32]) -> String {
+    let fields: String = values.iter().map(|v| format!("{v:>8}")).collect();
+    format!("{:>8}\r\n{fields}\r\n", values.len())
+}
+
 fn bridges_with(
     dir: &Path,
     written: Written,
@@ -365,10 +370,6 @@ fn bridges_with(
     file.attrs.push(attr_str("File Version", release));
     edit(&mut file);
     let hdf = write_plan(dir, &file);
-    let list = |values: &[i32]| -> String {
-        let fields: String = values.iter().map(|v| format!("{v:>8}")).collect();
-        format!("{:>8}\r\n{fields}\r\n", values.len())
-    };
     let mut record = String::new();
     for one in placed {
         let length = one.ends[0] - one.ends[1];
@@ -386,11 +387,11 @@ fn bridges_with(
              Connectivity Stationing Maps - Face Stationing, XSUS Stationing\r\n{}{lengths}",
             "Conn  32",
             one.name,
-            list(&of(across, one.column)),
-            list(&chain),
-            list(&of(cell, one.column - 1)),
-            list(&of(cell, one.column)),
-            list(&stations),
+            sidecar_list(&of(across, one.column)),
+            sidecar_list(&chain),
+            sidecar_list(&of(cell, one.column - 1)),
+            sidecar_list(&of(cell, one.column)),
+            sidecar_list(&stations),
         );
     }
     for (name, more) in [("Channel.b01", ""), ("Channel.x01", record.as_str())] {
@@ -845,4 +846,199 @@ fn a_malformed_sample_table_names_every_affected_bridge() {
         assert!(report.contains(part), "{part}: {report}");
     }
     assert!(!out.exists());
+}
+
+#[test]
+fn chord_exceptions_are_66_only_and_refusals_name_every_bad_cell() {
+    let scratch = Scratch::new("bridge-chords");
+    let make = |name: &str, chords: [[f32; 2]; 4]| {
+        let one = Placed {
+            name: NAME,
+            column: COLUMN,
+            upstream: UPSTREAM,
+            downstream: DOWNSTREAM,
+            ends: [200.0, 0.0],
+            rows: &[1, 0],
+        };
+        bridges_with(&scratch.path(name), Written::Hecras66, &[one], |file| {
+            let deck = file
+                .datasets
+                .iter_mut()
+                .find(|d| d.name.ends_with("/2DBR Cells"))
+                .unwrap();
+            for (row, [low, high]) in deck.data.as_chunks_mut::<20>().0.iter_mut().zip(chords) {
+                row[12..16].copy_from_slice(&high.to_le_bytes());
+                row[16..20].copy_from_slice(&low.to_le_bytes());
+            }
+        })
+    };
+    let normal = [120.0, 130.0];
+    let control = make("normal", [normal; 4]);
+    let unusual = make(
+        "unusual",
+        [[f32::NAN, 130.0], normal, [131.0, 130.0], normal],
+    );
+    let corrupt = make(
+        "corrupt",
+        [
+            [f32::INFINITY, 130.0],
+            [f32::NEG_INFINITY, 130.0],
+            [120.0, f32::NAN],
+            [120.0, f32::INFINITY],
+        ],
+    );
+    let run = |plan: &Path, name: &str| {
+        let out = scratch.path(name);
+        let done = solve(plan, &out, &[&ALLOW[..], &["--ruleset", "6.6"]].concat());
+        assert!(
+            matches!(done.code, Some(0 | 4)),
+            "{} {}",
+            done.report,
+            done.stderr
+        );
+        saved(&out).variables
+    };
+    assert_eq!(run(&control, "normal.hdf"), run(&unusual, "unusual.hdf"));
+    for (plan, rules, bad) in [
+        (&unusual, "7.0", &[14, 15][..]),
+        (&corrupt, "6.6", &[14, 4, 15, 5][..]),
+        (&corrupt, "7.0", &[14, 4, 15, 5][..]),
+    ] {
+        let out = scratch.path("refused.hdf");
+        let done = solve(plan, &out, &[&ALLOW[..], &["--ruleset", rules]].concat());
+        let report = done.report.to_string();
+        assert_eq!(done.code, Some(3), "{report}");
+        assert!(
+            report.contains("Crossing: invalid chord elevations"),
+            "{report}"
+        );
+        for cell in bad {
+            assert!(report.contains(&format!("cell {cell} (")), "{report}");
+        }
+        assert!(!out.exists());
+    }
+}
+
+/// The authored line ends midway along a horizontal face. The snapped chain turns around
+/// the upstream cell's corner, but only the vertical face is in the stored footprint.
+fn terminal_turn(dir: &Path, leading: bool) -> PathBuf {
+    let row = usize::from(!leading);
+    let one = Placed {
+        name: NAME,
+        column: COLUMN,
+        upstream: UPSTREAM,
+        downstream: DOWNSTREAM,
+        ends: if leading {
+            [100.0, 0.0]
+        } else {
+            [200.0, 100.0]
+        },
+        rows: &[row],
+    };
+    let plan = bridges_with(dir, Written::Hecras66, &[one], |file| {
+        let line = file
+            .datasets
+            .iter_mut()
+            .find(|d| d.name.ends_with("/Centerline Points"))
+            .unwrap();
+        let i = if leading { 0 } else { 16 };
+        line.data[i..i + 8].copy_from_slice(&450.0_f64.to_le_bytes());
+    });
+    let path = dir.join("Channel.x01");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (header, rest) = text.split_once("Cells DS\r\n").unwrap();
+    let (_, lengths) = rest.split_once("XSUS Stationing\r\n").unwrap();
+    let mut lists = [
+        vec![across(COLUMN, row), along(COLUMN - 1)],
+        vec![
+            point(COLUMN, 2 * row),
+            point(COLUMN, 1),
+            point(COLUMN - 1, 1),
+        ],
+        vec![cell(COLUMN - 1, row); 2],
+        vec![cell(COLUMN, row), cell(COLUMN - 1, 1 - row)],
+    ];
+    if leading {
+        for list in &mut lists {
+            list.reverse();
+        }
+    }
+    let connectivity: String = lists.iter().map(|values| sidecar_list(values)).collect();
+    let (_, lengths) = lengths.split_once(&sidecar_list(&[0, 100])).unwrap();
+    let stations = sidecar_list(&[0, 100, 200]);
+    std::fs::write(path, format!(
+        "{header}Cells DS\r\n{connectivity}Connectivity Stationing Maps - Face Stationing, XSUS Stationing\r\n{stations}{lengths}"
+    )).unwrap();
+    plan
+}
+
+#[test]
+fn a_66_terminal_turn_keeps_both_reporting_faces_and_requires_an_attached_chain() {
+    let scratch = Scratch::new("bridge-terminal-turn");
+    for leading in [false, true] {
+        let dir = scratch.path(if leading { "leading" } else { "trailing" });
+        let plan = terminal_turn(&dir, leading);
+        let out = dir.join("ok.hdf");
+        let done = solve(&plan, &out, &[&ALLOW[..], &["--ruleset", "6.6"]].concat());
+        assert!(
+            matches!(done.code, Some(0 | 4)),
+            "{} {}",
+            done.report,
+            done.stderr
+        );
+        let h = H5::open(&out).unwrap();
+        let group = format!(
+            "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series/2D Bridges/Mesh {NAME}"
+        );
+        let path = format!("{group}/Face Flow");
+        let (shape, data) = h.f32_array(&path).unwrap();
+        assert_eq!(shape[1], 2);
+        assert!(data.iter().all(|&v| v == 0.0));
+        let mut expected = [across(COLUMN, usize::from(!leading)), along(COLUMN - 1)];
+        if leading {
+            expected.reverse();
+        }
+        assert_eq!(
+            h.attrs(&path).unwrap()["Faces"],
+            fast_unsteady_bundle::hdf::Value::Ints(expected.map(i64::from).to_vec())
+        );
+        let refused = |rules: &str, reason: &str| {
+            let out = dir.join("bad.hdf");
+            let done = solve(&plan, &out, &[&ALLOW[..], &["--ruleset", rules]].concat());
+            let report = done.report.to_string();
+            assert_eq!(done.code, Some(3), "{report}");
+            assert!(report.contains(reason), "{report}");
+            assert!(!out.exists());
+        };
+        refused("7.0", "outside the 2DBR Faces footprint");
+        if leading {
+            continue;
+        }
+        let path = dir.join("Channel.x01");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let bad_stations =
+            text.replace(&sidecar_list(&[0, 100, 200]), &sidecar_list(&[0, 100, 210]));
+        std::fs::write(&path, bad_stations).unwrap();
+        refused("6.6", "along the centerline faces");
+        let faces = sidecar_list(&[across(COLUMN, 1), along(COLUMN - 1)]);
+        for (replacement, reason) in [
+            (
+                sidecar_list(&[across(COLUMN, 1), along(0)]),
+                "does not match Faces FacePoint Indexes",
+            ),
+            (
+                sidecar_list(&[across(COLUMN, 0), along(0)]),
+                "outside the 2DBR Faces footprint",
+            ),
+            (
+                sidecar_list(&[across(COLUMN, 1)]),
+                "invalid mode-32 centerline",
+            ),
+        ] {
+            let bad = text.replacen(&faces, &replacement, 1);
+            assert_ne!(bad, text);
+            std::fs::write(&path, bad).unwrap();
+            refused("6.6", reason);
+        }
+    }
 }

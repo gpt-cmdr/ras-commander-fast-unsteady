@@ -75,7 +75,7 @@ in the four 72-hour runs [below](#native-bridge-comparisons).
 | Flow past the end of the upper submerged curve of the pair | that curve's last segment extended | free-flow curve |
 | Tailwater at or below the lowest submerged curve, flow past its end | rated headwater **zero** | free-flow curve |
 | Stages, flow and cell levels in a saved `2D Bridges` row | those at the start of the step that ends at the row's time | those at the row's time |
-| `2DBR Faces` (where the drag acts) | the centerline faces and every face of each cell centered between the deck edges | the band described [below](#files-of-hec-ras-66-and-641) |
+| `2DBR Faces` (where the drag acts) | the stored footprint, which can omit [one end face](#end-face-controls) | the band described [below](#files-of-hec-ras-66-and-641) |
 
 The engine preserves the 6.6 zero. For a step or two the error is minus
 the headwater elevation (`Error HW` of -551 ft on Highway 150), the drag drops by 10% a step, and
@@ -106,6 +106,128 @@ peaked at 34,389 cfs on the aligned bridge, 33,800 cfs with one shared cell and
 17,491 cfs with ten. As the two averages approach each other the apparent head
 loss shrinks. Peak drag rose from 50 to 2,484 with ten shared cells. The engine
 warns with the bridge name and cell IDs even with the opt-in.
+
+### Chords and end faces in 6.6
+
+The 6.6 diffusion-wave solver uses **deck cell membership** for the active grid.
+It accepts an undefined (`NaN`) low chord or a low chord above the high chord,
+preserving the stored numbers. An infinite low chord or any non-finite high
+chord stops the run. The 7.0 rules still require two finite, ordered elevations.
+The diagnostic lists every invalid cell of the bridge.
+
+On a 6.6 file, **drag follows the stored `2DBR Faces`**. Discharge uses the
+entire signed `.x##` chain. One extra leading or trailing face is allowed
+only when the other faces match the footprint exactly, both cells of every
+matched face belong to the deck, and the extra face repeats its neighbor's
+headwater cell with a tailwater cell outside the deck. The chain must have
+distinct face points, agree with the mesh, and pass the station, direction,
+endpoint and interior checks [below](#files-of-hec-ras-66-and-641). A wider
+footprint can still contain faces off the chain when it contains the entire
+chain. Under 7.0 an extra sidecar face stops the run.
+
+#### Public controls
+
+Each short trial used a fresh copy of the **6.6** BaldEagleCrkMulti2D p05/g03/u02
+example with the original mesh and one bridge, no other connections, gate
+boundary, active breaches or calibration polygon. The Railroad Bridge rating
+tables used 12 free-flow points, 12 submerged curves and 12 points per curve.
+The two highway bridges used 50, 50 and 20 respectively. To wet the deck
+promptly we set the initial area elevation to 570 ft and the area initialization time to
+0.05 h. The 10-minute diffusion-wave runs start at noon on 1 January 1999.
+The step and both output intervals are 5 s (121 rows). These are diagnostic
+conditions, separate from the [72-hour hydrographs](#native-bridge-comparisons).
+
+RAS Commander prepared the inputs with HEC-RAS 6.6 on Windows. For repeated
+one-core solves of the same compiled bundle we used a scratch copy of RAS
+Commander 0.130.0 with 6.6 enabled in its precompiled Windows runner and a
+relative DSS output filename. A standard `compute_plan` run on the original
+mesh matched all 108 common result datasets bitwise on the aligned Railroad
+Bridge and the trailing Highway 150 case. The standard launcher added three
+datasets for compute processes and messages. Forcing a mesh rebuild changed
+the face count from 54,636 to 54,655, so that separate run cannot serve as
+a matched control. The engine ran on one thread with release faer, Intel math, the 6.6
+rules and the bridge opt-in. It reported omitted external DSS, detailed and
+connection requests. All measurements below use completed result HDFs.
+
+#### Low chord controls
+
+For Railroad Bridge the preprocessor produced crossed chords on cells 24207
+and 24208. On both deck profiles we used stations 0, 60, 135, 240 and 292.7 ft,
+a constant high chord of 567 ft, and low chords blank, 560, 559, 565.5 and
+568.5 ft. Both cells had a low chord of 567.612060546875 ft. Blanking the
+first two entries in a second trial extended the next finite elevation to
+the end. We tested NaN directly in the compiled HDF.
+
+From the aligned control, only the `Low Chord` field of `2DBR Cells` changed.
+The sidecars were byte-identical. We changed cell 24198 from 560.5 ft to NaN
+and separately to 568 ft (high plus 1 ft), then tested NaN on both 24198 and
+24197. Water surface at 24198 ranged from 569.7159423828125 to 569.9452514648438 ft
+over a 538.479736328125 ft minimum. Peak bridge discharge was 14213.802734375 cfs.
+
+Native 6.6 retained the altered geometry in each result file. **All 108 result
+datasets matched bitwise** in every comparison with the control, including
+cell stages, velocities and bridge rows. Water surface, p99.99, flow and volume
+differences were zero. The harness graded L2 because the summary attribute
+`Maximum WSEL Error` differed at about 1e-42, also on an unchanged rerun.
+The control, single NaN, crossed row and NaN pair took 14, 14, 14 and 9 s.
+These edits had no observable effect on the solved datasets. Changing the authored deck
+before preprocessing can also change the rating curves.
+
+Against the respective native runs, the control, single NaN, crossed row and
+NaN pair each graded L2 (64/108 bitwise). The preprocessed slope graded L2
+(66/108). All five had maximum and p99.99 WSE differences of 0.00006103515625 ft,
+maximum bridge discharge difference 0.00390625 cfs and a volume gap below
+8.22e-10% of initial volume plus inflow. All 24,718 cells were within 0.01 ft.
+
+#### End face controls
+
+With deck and weir widths of 1 ft, the following straight lines produced
+a final turn in the native sidecar beyond the HDF footprint. Coordinates
+are NAD83 Pennsylvania North in US survey feet. The leading turn is a
+controlled sidecar test. We kept the compiled geometry and used the
+connectivity and station maps from a second native preprocessing with the
+start moved 0.0002 ft across the nearest-point tie.
+
+| Case | Start (east, north) | End (east, north) | Sidecar / HDF face count | Extra face | Repeated US / absent DS cell |
+|---|---|---|---:|---:|---:|
+| Highway 150, trailing | 2036937.03424189, 344732.69158268 | 2037208.38823079, 344650.81764765 | 6 / 5 | 50017 | 23861 / 23863 |
+| Highway 150 Lowe, trailing | 2044805.57146441, 347864.52025518 | 2044727.40440040, 347589.96377674 | 7 / 6 | 54218 | 24715 / 24717 |
+| Highway 150, leading | 2036940.51404835, 344686.29487486 | 2037223.85269393, 344694.84527375 | 6 / 5 | 53632 | 23851 / 23853 |
+
+In each case 6.6 wrote one zero-filled `Face Flow` column per **sidecar**
+face. The `Faces` attribute preserved the full order in both Base Output
+and DSS Hydrograph Output. The engine matched both lists. The velocity
+below comes from the area's `Face Velocity` and net
+discharge from column one of `Structure Variables`. On Highway 150 Lowe
+the native peak absolute velocity on the extra face was 0.5874361395835876 ft/s.
+Adding that face to the native HDF footprint changed its velocity by up to
+0.5177735388278961 ft/s. Removing it from the sidecar alone reduced the
+output width to six and changed native discharge by up to 140.30810546875 cfs.
+
+The engine comparisons keep the same native baseline per bridge. **A** uses
+the original HDF footprint and complete sidecar. **B** adds the extra face
+to the HDF footprint. **Short** keeps the original footprint and shortens
+the sidecar chain and station maps by one face. Each Short run missed L2 with
+three shape differences. Both A and B passed the harness L2 thresholds.
+The separate velocity and bridge discharge measurements distinguish them.
+
+| Case | Test | Bitwise / 108 | Max WSE (ft) | p99.99 (ft) | Max bridge Q difference (cfs) | Max extra-face velocity difference (ft/s) | Volume gap (%) | Seconds, native / engine |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Highway 150, trailing | A | 70 | 0.00006103515625 | 0.00006103515625 | 0.000732421875 | 2.60770320892334e-08 | 1.94461e-09 | 11 / 6.156 |
+| Highway 150, trailing | B | 66 | 0.00006103515625 | 0.00006103515625 | 0.562255859375 | 0.04619316756725311 | 1.91379e-09 | 11 / 5.557 |
+| Highway 150, trailing | Short | 63 | 0.00006103515625 | 0.00006103515625 | 0.824462890625 | 1.952052116394043e-05 | 2.02218e-09 | 11 / 5.626 |
+| Highway 150 Lowe, trailing | A | 66 | 0.00006103515625 | 0.00006103515625 | 0.03076171875 | 7.748603820800781e-07 | 3.47024e-10 | 10 / 5.976 |
+| Highway 150 Lowe, trailing | B | 60 | 0.00335693359375 | 0.00048828125 | 91.58740234375 | 0.5177738517522812 | 2.7562e-10 | 10 / 5.556 |
+| Highway 150 Lowe, trailing | Short | 60 | 0.00018310546875 | 0.00018310546875 | 140.3154296875 | 0.0020705461502075195 | 2.82026e-10 | 10 / 5.459 |
+| Highway 150, leading | A | 68 | 0.00006103515625 | 0.00006103515625 | 0.000732421875 | 7.450580596923828e-08 | 1.93929e-09 | 9 / 6.160 |
+| Highway 150, leading | B | 66 | 0.0001220703125 | 0.00006103515625 | 4.21630859375 | 0.1124027669429779 | 1.93634e-09 | 9 / 5.690 |
+| Highway 150, leading | Short | 63 | 0.00006103515625 | 0.00006103515625 | 6.57177734375 | 0.0003670156002044678 | 1.97781e-09 | 9 / 5.626 |
+
+All nine comparisons had 100% within 0.01 ft (0 of 24,718 cells over) and no
+wet/dry disagreements. The percentile covers finite cell-time differences.
+The volume basis here is initial volume plus inflow. In these short tests
+the initial storage dominates. Grades use the existing `harness/compare.py`
+thresholds. The 6.6 bridge route remains experimental.
 
 ### Single-face centerlines
 
@@ -142,11 +264,11 @@ stderr. Under `--ruleset 6.6` the four tables of a 6.6 file are used as they are
 | Written by | Tables in `Geometry/Structures` | Read | Derived |
 |---|---|---|---|
 | 7.0 | all six | all six | nothing |
-| 6.6 | `2DBR US Cells`, `2DBR DS Cells`, `2DBR Cells`, `2DBR Faces` | the three cell tables | the footprint faces |
+| 6.6 | `2DBR US Cells`, `2DBR DS Cells`, `2DBR Cells`, `2DBR Faces` | the three cell tables, plus a check of the stored footprint | the footprint faces |
 | 6.4.1 | none | nothing | approach samples, deck cells and footprint faces |
 
-The `2DBR Faces` of HEC-RAS 6.6 are not used under the 7.0 rules: they are another set of faces than those of 7.0.2
-(6 against 16 on one narrow deck, 90 against 54 on a skewed one), and the drag acts on them.
+The 7.0 rules check the sidecar against the stored 6.6 footprint, then derive the 7.0 drag faces.
+The two versions can give different sets (6 against 16 on one narrow deck, 90 against 54 on a skewed one).
 `2DBR BU Faces` and `2DBR BD Faces` (deck edges) and the deck chords are not derived, because no
 solver reads them. On a deck wider than its cells the edge faces are not the centerline faces.
 
@@ -166,9 +288,11 @@ The inputs are the mesh, the structure's centerline, `Weir Width` (the deck widt
   distance. At a bend its segments meet on the inside, and a straight cut joins them on the
   outside. It is cut where it crosses the cell boundaries. HEC-RAS also lists some cells the section
   only touches, with an interval of zero length; these are left out, as they have no weight.
-- A deck cell has its center between the deck edges, or touches a centerline face.
-  When deriving the 6.6 deck on a straight bridge, the latter cell must extend into the
-  authored span. One end cell of the shifted bridge lay wholly beyond it by 0.0037 ft
+- When deriving a deck, a cell has its center between the deck edges or touches a centerline face.
+  A derived 6.6 footprint includes the chain and every face of each cell centered between the deck edges.
+  A stored 6.6 footprint takes precedence, including the [end turn](#end-face-controls).
+  On a straight bridge a cell included in a derived 6.6 deck only because it touches a
+  centerline face must extend into the authored span. One end cell of the shifted bridge lay wholly beyond it by 0.0037 ft
   in the first case and extended 0.0146 ft inside it in the second. Native 6.6 retained
   the end face in both and listed the cell only in the second.
 - Under 7.0 a footprint face lies between two deck cells, or belongs to one and has its face center within

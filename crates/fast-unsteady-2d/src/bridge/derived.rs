@@ -324,7 +324,7 @@ fn band_faces(
 
 /// The sidecar's face chain must have the lengths of the mesh and run in the direction of the
 /// stored centerline, with the headwater cells on the right.
-fn check_centerline(
+pub(super) fn check_centerline(
     mesh: &MeshArrays,
     line: &[Point],
     faces: &[CenterlineFace],
