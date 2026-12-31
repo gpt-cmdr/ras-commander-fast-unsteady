@@ -2217,11 +2217,12 @@ pub const UNQUALIFIED_STRICT_VOLUME: &str = "solver.strict_volume";
 /// The refusal key of a plan or a setting that [`probe`] cannot take steps of.
 pub const PROBE_ROUTE_KEY: &str = "run.probe_unsupported";
 /// The keys that open an error of [`refuse_diagnostics`] or [`probe`].
-pub const DIAGNOSTIC_KEYS: [&str; 4] = [
+pub const DIAGNOSTIC_KEYS: [&str; 5] = [
     UNQUALIFIED_STRICT_VOLUME,
     crate::volume_balance::VOLUME_BALANCE_KEY,
     crate::step_stats::PROBE_SETTING_KEY,
     PROBE_ROUTE_KEY,
+    crate::bench_window::STOP_AFTER_HOURS_EXCEEDS_WINDOW_KEY,
 ];
 /// Opt-in for unqualified GPU SWE pressure solves. The hybrid solver keeps
 /// the existing physics on the host, including FD lateral exchange. The resident
@@ -3900,6 +3901,9 @@ pub struct Switches {
     /// Accept every step as HEC-RAS 7.0.2 does, also one that did not converge, instead of
     /// taking that one again in smaller pieces ([`FOLLOW_RAS_EXACTLY_FLAG`]).
     pub follow_ras_exactly: bool,
+    /// Optional `--stop-after-hours` cap from the CLI (takes precedence over
+    /// `FAST_UNSTEADY_STOP_AFTER_HOURS`).
+    pub stop_after_hours: Option<f64>,
 }
 
 impl Switches {
@@ -4265,20 +4269,11 @@ fn run_engine(
             engine.name()
         ));
     }
-    // Refused rather than ignored elsewhere, so no full run is mistaken for a short one.
-    let stop_after = crate::bench_window::stop_after_hours_from_env()?;
-    if stop_after.is_some()
-        && !matches!(
-            engine,
-            Engine::DiffusionWave | Engine::SweElm | Engine::SweLia
-        )
-    {
-        return Err(format!(
-            "{}: {} applies only to standalone 2D engines",
-            engine.name(),
-            crate::bench_window::STOP_AFTER_HOURS_ENV
-        ));
-    }
+    // CLI `--stop-after-hours` takes precedence over `FAST_UNSTEADY_STOP_AFTER_HOURS`.
+    let stop_after = match switches.stop_after_hours {
+        Some(hours) => Some(hours),
+        None => crate::bench_window::stop_after_hours_from_env()?,
+    };
     #[cfg(feature = "mkl-link")]
     let _mkl_threads = (backend.method() == LinearMethod::Mkl)
         .then(|| FixedMklThreads::new(mkl_threads(engine, physical_cells(bundle).ok())));
@@ -4322,14 +4317,17 @@ fn run_engine(
             model.hydraulic_threads = threads;
             // Before any reader of the window (restart targets, clocks, result axes).
             let mut truncated_hours = None;
-            if let Some(hours) = stop_after
-                && let Some(end) = crate::bench_window::capped_end(
-                    model.start,
-                    model.end,
-                    model.output_seconds,
-                    hours,
-                )?
-            {
+            if let Some(hours) = stop_after {
+                let end = if model.native_courant.is_some() {
+                    crate::bench_window::capped_end_courant(model.start, model.end, hours)?
+                } else {
+                    crate::bench_window::capped_end_step_aligned(
+                        model.start,
+                        model.end,
+                        model.base_step,
+                        hours,
+                    )?
+                };
                 model.end = end;
                 truncated_hours = Some(hours);
             }
@@ -4676,9 +4674,27 @@ fn run_engine(
                 && engine != Engine::CoupledSweElm
                 && bundle.h5.presents_us_customary_view();
             let tree = if engine == Engine::CoupledSweElm {
-                let model = LateralCoupledModel::read_swe(bundle)?;
+                let mut model = LateralCoupledModel::read_swe(bundle)?;
+                let stop_end = if let Some(hours) = stop_after {
+                    let end = crate::bench_window::capped_end_step_aligned(
+                        model.mesh.start,
+                        model.mesh.end,
+                        model.mesh.base_step,
+                        hours,
+                    )?;
+                    model.cap_window(bundle, end)?;
+                    truncated_hours = Some(hours);
+                    Some(end)
+                } else {
+                    None
+                };
                 let output = model.run_swe(bundle, make, threads)?;
-                model.fixed_step_result_tree(bundle, &output, start.elapsed().as_secs_f64())?
+                model.fixed_step_result_tree_through(
+                    bundle,
+                    &output,
+                    start.elapsed().as_secs_f64(),
+                    stop_end,
+                )?
             } else {
                 let run = crate::swe_elm::model::results_with_pool(
                     bundle,
@@ -4752,10 +4768,28 @@ fn run_engine(
                 LateralCoupledModel::read_with_breach(bundle, switches.allow_lateral_breach)?;
             model.mesh.set_dw_opt_ins(dw_opt_ins);
             model.mesh.unverified_first_row = switches.unverified_first_row;
+            let mut truncated_hours = None;
+            let stop_end = if let Some(hours) = stop_after {
+                let end = crate::bench_window::capped_end_step_aligned(
+                    model.mesh.start,
+                    model.mesh.end,
+                    model.mesh.base_step,
+                    hours,
+                )?;
+                model.cap_window(bundle, end)?;
+                truncated_hours = Some(hours);
+                Some(end)
+            } else {
+                None
+            };
             let started = std::time::Instant::now();
             let output = model.run(make)?;
             let seconds = started.elapsed().as_secs_f64();
-            let tree = model.fixed_step_result_tree(bundle, &output, seconds)?;
+            let tree = model.fixed_step_result_tree_through(bundle, &output, seconds, stop_end)?;
+            let mut unqualified_used = Vec::new();
+            if truncated_hours.is_some() {
+                unqualified_used.push(crate::bench_window::TRUNCATED_WINDOW_KEY);
+            }
             Ok(Solved {
                 tree,
                 restart_output: None,
@@ -4765,8 +4799,8 @@ fn run_engine(
                 warnings: line_stage_warnings(&output.mesh.areas),
                 assumption_switches: Vec::new(),
                 same_mesh_cap_rows: None,
-                unqualified_used: Vec::new(),
-                truncated_hours: None,
+                unqualified_used,
+                truncated_hours,
                 ..Solved::default()
             }
             .into())
@@ -4777,6 +4811,20 @@ fn run_engine(
                 coupled::read_fv_model(bundle, rows(bundle, STRUCTURES)?, rows(bundle, STORAGE)?)?;
             model.mesh.set_dw_opt_ins(dw_opt_ins);
             model.mesh.unverified_first_row = switches.unverified_first_row;
+            let mut truncated_hours = None;
+            let stop_end = if let Some(hours) = stop_after {
+                let end = crate::bench_window::capped_end_step_aligned(
+                    model.mesh.start,
+                    model.mesh.end,
+                    model.mesh.base_step,
+                    hours,
+                )?;
+                model.mesh.end = end;
+                truncated_hours = Some(hours);
+                Some(end)
+            } else {
+                None
+            };
             let mut river_solver: Box<dyn LinearSolver> = match backend.method() {
                 #[cfg(feature = "mkl-link")]
                 LinearMethod::Mkl => Box::new(fast_unsteady_fv1d::native_parity_solver()),
@@ -4792,7 +4840,12 @@ fn run_engine(
                 }
             };
             let started = std::time::Instant::now();
-            let (tree, output) = model.solve(bundle, river_solver.as_mut(), make())?;
+            let (tree, output) =
+                model.solve_with_stop(bundle, river_solver.as_mut(), make(), stop_end)?;
+            let mut unqualified_used = vec![Gate::CoupledFv1d.name()];
+            if truncated_hours.is_some() {
+                unqualified_used.push(crate::bench_window::TRUNCATED_WINDOW_KEY);
+            }
             Ok(Solved {
                 restart_output: None,
                 tree,
@@ -4802,14 +4855,14 @@ fn run_engine(
                 warnings: line_stage_warnings(&output.areas),
                 assumption_switches: Vec::new(),
                 same_mesh_cap_rows: None,
-                unqualified_used: vec![Gate::CoupledFv1d.name()],
-                truncated_hours: None,
+                unqualified_used,
+                truncated_hours,
                 ..Solved::default()
             }
             .into())
         }
         Engine::DirectCoupledDiffusionWave => {
-            direct::solve(bundle, backend, dw_opt_ins).map(Outcome::from)
+            direct::solve(bundle, backend, dw_opt_ins, stop_after).map(Outcome::from)
         }
     }
 }

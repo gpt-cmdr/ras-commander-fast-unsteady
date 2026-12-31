@@ -13,7 +13,7 @@ use fast_unsteady_h5::build::{
 };
 use fast_unsteady_results::{
     BASE_TS, BreachStart, CrossingKind, LateralWeirSeries, LateralWeirValues, ResultsTree,
-    UNSTEADY, computed_1d,
+    UNSTEADY, computed_1d_through, time::Instant,
 };
 use std::collections::BTreeMap;
 
@@ -411,6 +411,19 @@ impl LateralCoupledModel {
         output: &LateralCoupledOutput,
         wall_seconds: f64,
     ) -> Result<ResultsTree, String> {
+        self.fixed_step_result_tree_through(bundle, output, wall_seconds, None)
+    }
+
+    /// [`Self::fixed_step_result_tree`] capped at `truncated_end` when `--stop-after-hours`
+    /// shortened the window.
+    pub fn fixed_step_result_tree_through(
+        &self,
+        bundle: &Bundle,
+        output: &LateralCoupledOutput,
+        wall_seconds: f64,
+        truncated_end: Option<Instant>,
+    ) -> Result<ResultsTree, String> {
+        let _phase = crate::phases::enter(crate::phases::Phase::Results);
         let mut river = report::values(&self.river, &output.river, wall_seconds);
         let compiled_nodes = self.area_count() != 1 || self.river.pool_count() != 0;
         if compiled_nodes {
@@ -431,7 +444,7 @@ impl LateralCoupledModel {
                 weir.schematic_node = first;
             }
         }
-        let mut tree = computed_1d(&bundle.summary, &self.river.xs, &river)?;
+        let mut tree = computed_1d_through(&bundle.summary, &self.river.xs, &river, truncated_end)?;
         let laterals = LateralOutputs {
             xs: &self.river.xs,
             weirs: &self.river.mesh_laterals,

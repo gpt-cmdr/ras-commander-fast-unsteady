@@ -26,7 +26,7 @@ use fast_unsteady_fd1d::{
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 use fast_unsteady_linalg::LinearSolver;
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
-use fast_unsteady_results::time::axis;
+use fast_unsteady_results::time::axis_within;
 use std::collections::BTreeSet;
 
 impl LateralCoupledModel {
@@ -76,7 +76,7 @@ impl LateralCoupledModel {
         let mesh = &area.mesh;
         let boundaries = &model.boundaries[0];
         let controls = fixed_step_controls(bundle, model)?;
-        let times = axis(model.start, model.end, model.output_seconds)?;
+        let times = axis_within(model.start, model.end, model.output_seconds)?;
         let mut swe = SweElm::new(
             &bundle.h5,
             area,

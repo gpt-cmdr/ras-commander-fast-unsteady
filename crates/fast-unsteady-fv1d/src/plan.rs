@@ -19,8 +19,10 @@ use fast_unsteady_fd1d::outputs::{OutputSpec, reach_volume_crossings};
 use fast_unsteady_fd1d::report::volume_accounting_with_storage;
 use fast_unsteady_fd1d::steady::XGeometry;
 use fast_unsteady_linalg::LinearSolver;
-use fast_unsteady_results::time::parse_interval;
-use fast_unsteady_results::{CellStages, DssBlocks, ResultsTree, Values1d, computed_fv1d};
+use fast_unsteady_results::bench_window::Progress;
+use fast_unsteady_results::phases::{self, Phase};
+use fast_unsteady_results::time::{Instant as SimInstant, parse_datetime, parse_interval};
+use fast_unsteady_results::{CellStages, DssBlocks, ResultsTree, Values1d, computed_fv1d_through};
 use std::time::{Duration, Instant};
 
 pub struct PlanResult {
@@ -58,12 +60,31 @@ pub fn solve_mesh_lateral(
     solver: &mut dyn LinearSolver,
     coupling: &mut dyn MeshLateral,
 ) -> Result<PlanResult, String> {
-    solve_plan(bundle, solver, false, Some(coupling))
+    solve_mesh_lateral_with_stop(bundle, solver, coupling, None)
+}
+
+/// [`solve_mesh_lateral`] stopping early at `stop_end` when set.
+pub fn solve_mesh_lateral_with_stop(
+    bundle: &Bundle,
+    solver: &mut dyn LinearSolver,
+    coupling: &mut dyn MeshLateral,
+    stop_end: Option<SimInstant>,
+) -> Result<PlanResult, String> {
+    solve_plan(bundle, solver, false, Some(coupling), stop_end)
 }
 
 /// Runs the supported finite-volume plan and constructs its HDF results tree.
 pub fn solve(bundle: &Bundle, solver: &mut dyn LinearSolver) -> Result<PlanResult, String> {
-    solve_plan(bundle, solver, false, None)
+    solve_with_stop(bundle, solver, None)
+}
+
+/// [`solve`] stopping early at `stop_end` when set.
+pub fn solve_with_stop(
+    bundle: &Bundle,
+    solver: &mut dyn LinearSolver,
+    stop_end: Option<SimInstant>,
+) -> Result<PlanResult, String> {
+    solve_plan(bundle, solver, false, None, stop_end)
 }
 
 /// Runs a native-bundle crossing comparison through the experimental FV coupling.
@@ -71,7 +92,16 @@ pub fn solve_crossings(
     bundle: &Bundle,
     solver: &mut dyn LinearSolver,
 ) -> Result<PlanResult, String> {
-    solve_plan(bundle, solver, true, None)
+    solve_crossings_with_stop(bundle, solver, None)
+}
+
+/// [`solve_crossings`] stopping early at `stop_end` when set.
+pub fn solve_crossings_with_stop(
+    bundle: &Bundle,
+    solver: &mut dyn LinearSolver,
+    stop_end: Option<SimInstant>,
+) -> Result<PlanResult, String> {
+    solve_plan(bundle, solver, true, None, stop_end)
 }
 
 /// The encroachment feature in `caps`, as a refusal message, whatever its support class.
@@ -93,7 +123,9 @@ fn solve_plan(
     solver: &mut dyn LinearSolver,
     rated: bool,
     mut mesh: Option<&mut dyn MeshLateral>,
+    stop_end: Option<SimInstant>,
 ) -> Result<PlanResult, String> {
+    let model_phase = phases::enter(Phase::Model);
     let caps = fast_unsteady_bundle::capability::assess(bundle)?;
     if let Some(refused) = caps.refusals().find(|feature| {
         let key = feature.key.as_str();
@@ -166,7 +198,11 @@ fn solve_plan(
     if prescribed_stage && !Arithmetic::for_linked_mkl(true, solver.name()).is_native() {
         return Err("FV downstream stage hydrographs require the linked oneMKL backend".into());
     }
-    let schedule = Schedule::read(&bundle.summary)?;
+    let mut schedule = Schedule::read(&bundle.summary)?;
+    if let Some(cap_end) = stop_end {
+        let start = parse_datetime(&plan.simulation_start)?;
+        schedule.cap_window(start, cap_end)?;
+    }
     let weir = lateral.then(|| HagerWeir::read(bundle)).transpose()?;
     let mut pool_output = lateral.then(|| PoolOutput::read(bundle)).transpose()?;
     let mut crossing_output = rated
@@ -200,6 +236,8 @@ fn solve_plan(
         iteration: IterationLimits::read(&bundle.summary)?,
         gravity_ft_s2: 32.174,
     };
+    drop(model_phase);
+    let session_phase = phases::enter(Phase::Session);
     step.prepare_solver(solver)?;
     let n = grid.faces().len();
     let ghost_cells: Vec<_> = grid
@@ -280,6 +318,7 @@ fn solve_plan(
     if prescribed_stage {
         out.volume_start = volume(&wse);
     }
+    let mut progress: Option<Progress> = None;
     for (step_index, input) in schedule.steps().enumerate() {
         if !input.warmup && starts {
             if !prescribed_stage {
@@ -339,6 +378,7 @@ fn solve_plan(
             );
             record_cells(&mut cell_history, &state, &ghost_cells, &boundaries, 0.0);
             starts = false;
+            progress = Some(Progress::start(schedule.simulation_seconds())?);
         }
         let start = Instant::now();
         let next = if let Some(mesh) = mesh.as_deref_mut() {
@@ -478,6 +518,12 @@ fn solve_plan(
             &boundaries,
             input.elapsed_hours,
         );
+        if let Some(p) = &mut progress {
+            p.step(input.elapsed_hours, input.dt_seconds);
+        }
+    }
+    if let Some(p) = progress {
+        p.finish();
     }
     if starts {
         return Err("Q1D output requires at least one simulation time step".into());
@@ -563,7 +609,9 @@ fn solve_plan(
             solver.name()
         ),
     };
-    let mut tree = computed_fv1d(
+    drop(session_phase);
+    let _results_phase = phases::enter(Phase::Results);
+    let mut tree = computed_fv1d_through(
         &bundle.summary,
         &bundle.cross_sections().map_err(|e| e.to_string())?,
         &values,
@@ -571,6 +619,7 @@ fn solve_plan(
             cells_per_row,
             stages: &cell_history,
         },
+        stop_end,
     )?;
     if let Some((pool, weir)) = pool_output.as_ref().zip(weir.as_ref()) {
         pool.write(weir, &mut tree);

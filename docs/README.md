@@ -168,7 +168,8 @@ copies of your project and grades the comparison on a transparent parity ladder:
   [GPU VRAM-Resident SWE Solver (opt-in)](gpu-swe-vram.md) ·
   [Jacobi-PCG for the CPU SWE Systems (opt-in)](cpu-swe-jacobi.md)
   [GPU Output Transfers](gpu-output-transfers.md)
-- **Benchmarks:** [Thread Scaling (2026-12-04)](benchmarks/2026-12-04-thread-scaling.md) ·
+- **Benchmarks:** [Uniform Benchmark Primitives](benchmark-primitives.md) ·
+  [Thread Scaling (2026-12-04)](benchmarks/2026-12-04-thread-scaling.md) ·
   [Unified Sprint Matrix (2026-12-17)](benchmarks/2026-12-17-unified-sprint.md) ·
   [GPU Full Equivalence (2026-12-17)](benchmarks/2026-12-17-gpu-full-equiv.md) ·
   [GPU Wave 5 Certified Stop (2026-12-17)](benchmarks/2026-12-17-gpu-wave5.md) ·

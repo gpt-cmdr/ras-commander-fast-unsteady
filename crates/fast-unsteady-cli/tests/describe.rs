@@ -52,3 +52,45 @@ fn described_rulesets_are_taken() {
         assert!(!stderr.contains("--ruleset"), "{name}: {stderr}");
     }
 }
+
+/// `describe` advertises uniform `fast-unsteady-progress/v1` progress lines across all routes and
+/// the benchmark primitives (`--stop-after-hours`, `timings`, `memory`) for GUI feature detection.
+#[test]
+fn describe_advertises_all_route_progress_and_benchmark_primitives() {
+    let out = common::cli().arg("describe").output().expect("start");
+    assert_eq!(out.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(report["progress_schema"], "fast-unsteady-progress/v1");
+
+    let routes: Vec<&str> = report["progress_routes"]
+        .as_array()
+        .expect("progress_routes array")
+        .iter()
+        .map(|v| v.as_str().expect("route name"))
+        .collect();
+    for expected in [
+        "fd1d",
+        "fv1d",
+        "fv1d_crossings",
+        "2d_diffusion_wave",
+        "2d_swe_elm",
+        "2d_swe_lia",
+        "1d_2d_coupled_diffusion_wave",
+        "1d_2d_coupled_swe_elm",
+        "fv1d_2d_coupled_diffusion_wave",
+        "1d_2d_direct_diffusion_wave",
+    ] {
+        assert!(
+            routes.contains(&expected),
+            "progress_routes missing {expected}: {routes:?}"
+        );
+    }
+
+    let bench = &report["benchmark_primitives"];
+    assert_eq!(bench["progress_schema"], "fast-unsteady-progress/v1");
+    assert_eq!(bench["progress_all_routes"], true);
+    assert_eq!(bench["stop_after_hours_flag"], "--stop-after-hours");
+    assert_eq!(bench["stop_after_hours_all_routes"], true);
+    assert_eq!(bench["solve_timings"], true);
+    assert_eq!(bench["solve_memory"], true);
+}

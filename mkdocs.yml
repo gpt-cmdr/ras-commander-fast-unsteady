@@ -62,6 +62,7 @@ nav:
       - Shared Warm-Up of an Ensemble: warmup-fork.md
       - GPU Output Transfers: gpu-output-transfers.md
   - Benchmarks:
+      - Uniform Benchmark Primitives: benchmark-primitives.md
       - Thread Scaling (2026-12-04): benchmarks/2026-12-04-thread-scaling.md
       - Unified Sprint Matrix (2026-12-17): benchmarks/2026-12-17-unified-sprint.md
       - GPU Full Equivalence (2026-12-17): benchmarks/2026-12-17-gpu-full-equiv.md

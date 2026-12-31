@@ -3,7 +3,7 @@
 //! The solvers, opt-in keys and version are read from the code that uses them, so the report
 //! cannot name a solver this build lacks or miss a key it accepts. It opens no plan.
 
-use crate::dispatch;
+use crate::dispatch::{self, Route};
 use fast_unsteady_2d::route::{Backend, Engine, UNQUALIFIED_GPU_DW_VRAM, UNQUALIFIED_GPU_SWE};
 use fast_unsteady_bundle::omitted_outputs::WARNING_EXIT_CODE;
 use serde_json::{Value, json};
@@ -42,6 +42,21 @@ pub(crate) const SOLVERS: [Backend; 5] = [
     Backend::Amg,
     Backend::GpuAmg,
     Backend::GpuAmgVram,
+];
+
+/// Every route that emits `fast-unsteady-progress/v1` progress lines on stderr when `--progress`
+/// is passed (and `[progress]` heartbeats under `FAST_UNSTEADY_PROGRESS=1`).
+const PROGRESS_ROUTES: [Route; 10] = [
+    Route::Fd1d,
+    Route::Fv1d { crossings: false },
+    Route::Fv1d { crossings: true },
+    Route::TwoD(Engine::DiffusionWave),
+    Route::TwoD(Engine::SweElm),
+    Route::TwoD(Engine::SweLia),
+    Route::TwoD(Engine::CoupledDiffusionWave),
+    Route::TwoD(Engine::CoupledSweElm),
+    Route::TwoD(Engine::CoupledFv1dDiffusionWave),
+    Route::TwoD(Engine::DirectCoupledDiffusionWave),
 ];
 
 /// Whether the CUDA plugin loads here. It is a separate file, so a build with the GPU solvers
@@ -106,6 +121,15 @@ pub fn report() -> Value {
                 "completed; outputs the plan asks for were omitted",
         },
         "progress_schema": fast_unsteady_2d::bench_window::PROGRESS_SCHEMA,
+        "progress_routes": PROGRESS_ROUTES.map(Route::name),
+        "benchmark_primitives": {
+            "progress_schema": fast_unsteady_2d::bench_window::PROGRESS_SCHEMA,
+            "progress_all_routes": true,
+            "stop_after_hours_flag": fast_unsteady_2d::bench_window::STOP_AFTER_HOURS_FLAG,
+            "stop_after_hours_all_routes": true,
+            "solve_timings": true,
+            "solve_memory": true,
+        },
     })
 }
 

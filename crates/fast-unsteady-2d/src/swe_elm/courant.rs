@@ -315,7 +315,7 @@ pub(crate) fn run(
     let locations = model.reference_locations.first();
     crate::hydro::publish(&area.name, &output, locations)?;
 
-    crate::step_stats::start()?;
+    let mut progress = crate::bench_window::Progress::start(span)?;
     for (output_time, target) in base_clock.targets() {
         while ticks < target {
             if accept_native && let Err(stop) = short_step_check(hours, clock.next_seconds()) {
@@ -485,7 +485,7 @@ pub(crate) fn run(
             accepted_step = step.seconds as f32;
             taken_hours = Some(step.hours);
             row += 1;
-            crate::step_stats::accepted(hours, step.seconds)?;
+            progress.step(hours, step.seconds)?;
             out.computation_seconds.push(t1);
             out.computation_days.push(hours / 24.0);
             out.courant.push(step_courant);
@@ -583,7 +583,7 @@ pub(crate) fn run(
                 accepted_step
             });
     }
-    crate::step_stats::finish()?;
+    progress.finish()?;
     if adaptive_written.contains(&false) {
         keep_written_rows(&mut output, &adaptive_written)?;
     }
