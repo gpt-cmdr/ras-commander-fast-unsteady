@@ -112,15 +112,27 @@ pub(super) fn solve(
     bundle: &Bundle,
     backend: super::Backend,
     dw_opt_ins: crate::dw::DwOptIns,
+    stop_after: Option<f64>,
 ) -> Result<super::Solved, String> {
     let (make, name) = super::dw_solver(backend)?;
     let mut model = DirectUpstreamModel::read(bundle)?;
+    let (start, end, step) = model.window();
+    let stop_end = stop_after
+        .map(|hours| crate::bench_window::capped_end_step_aligned(start, end, step, hours))
+        .transpose()?;
     model.set_dw_opt_ins(dw_opt_ins);
     model.settle_downstream_start(bundle, make, 1)?;
+    if let Some(cap_end) = stop_end {
+        model.cap_window(bundle, cap_end)?;
+    }
     let started = std::time::Instant::now();
     let output = model.run(make, 1)?;
     let seconds = started.elapsed().as_secs_f64();
-    let tree = model.result_tree(bundle, &output, seconds)?;
+    let tree = model.result_tree_through(bundle, &output, seconds, stop_end)?;
+    let mut unqualified_used = Vec::new();
+    if stop_after.is_some() {
+        unqualified_used.push(crate::bench_window::TRUNCATED_WINDOW_KEY);
+    }
     Ok(super::Solved {
         tree,
         restart_output: None,
@@ -130,8 +142,8 @@ pub(super) fn solve(
         warnings: super::line_stage_warnings(&output.mesh.areas),
         assumption_switches: Vec::new(),
         same_mesh_cap_rows: None,
-        unqualified_used: Vec::new(),
-        truncated_hours: None,
+        unqualified_used,
+        truncated_hours: stop_after,
         ..Default::default()
     })
 }

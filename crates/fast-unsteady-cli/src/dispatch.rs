@@ -46,12 +46,11 @@ pub enum SolverChoice {
     Default,
     Mkl,
     Faer,
-    /// CPU AMG (`--solver amg`): opt-in and experimental, 2D diffusion wave only.
+    /// Experimental CPU AMG on diffusion wave or opted-in standalone SWE-ELM.
     Amg,
     /// CUDA AGMG hybrid for host-assembled 2D systems, including coupled plans.
     GpuAmg,
-    /// VRAM-resident CUDA diffusion wave (`--solver gpu-amg-vram` with its opt-in):
-    /// experimental and unqualified, standalone fixed-step 2D diffusion wave only.
+    /// Experimental resident CUDA driver on standalone DW or SWE with its own opt-in.
     GpuAmgVram,
 }
 
@@ -96,6 +95,8 @@ fn one_d_solver_feature(solver: SolverChoice, planned: &Route) -> Option<Feature
         )
     })
 }
+
+pub const FAER_FV_STAGE: &str = "solver.faer_fv_stage";
 
 pub const FENCHEL_KEY: &str = "solver.fenchel_gate";
 
@@ -220,6 +221,9 @@ pub struct Options {
     /// `--solver gpu-amg-vram` (`--allow-unqualified-feature solver.gpu_swe`, or
     /// `FAST_UNSTEADY_GPU_SWE=1`).
     pub allow_unqualified_gpu_swe: bool,
+    /// Explicit CPU solver opt-ins. Neither is granted by run-with-warning.
+    pub allow_amg_swe: bool,
+    pub allow_faer_fv_stage: bool,
     /// Test the dry cells of a diffusion-wave step for convergence too: the variable
     /// `FAST_UNSTEADY_STRICT_VOLUME=1` together with
     /// `--allow-unqualified-feature solver.strict_volume`.
@@ -307,6 +311,8 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     same_mesh::CREST_ABOVE_LAST_KNOT_KEY,
     route::UNQUALIFIED_GPU_DW_VRAM,
     route::UNQUALIFIED_GPU_SWE,
+    route::UNQUALIFIED_AMG_SWE,
+    FAER_FV_STAGE,
     FENCHEL_KEY,
     route::UNQUALIFIED_STRICT_VOLUME,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
@@ -381,6 +387,8 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     same_mesh::CREST_ABOVE_LAST_KNOT_KEY,
     route::UNQUALIFIED_GPU_DW_VRAM,
     route::UNQUALIFIED_GPU_SWE,
+    route::UNQUALIFIED_AMG_SWE,
+    FAER_FV_STAGE,
     FENCHEL_KEY,
     route::UNQUALIFIED_STRICT_VOLUME,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
@@ -446,6 +454,23 @@ const COUPLED_CONVERTS: &[&str] = &[
     "geometry.bc_lines",
     "geometry.2d_mesh_authoring",
 ];
+
+/// Bundle refusals that only the constructed model can settle. The precheck
+/// separately refuses every prior water surface the route would not apply.
+const TWO_D_STRUCTURAL: &[&str] = &[
+    "geometry.structures",
+    "geometry.storage_areas",
+    "geometry.calibration_region_output",
+    fast_unsteady_bundle::capability::PRIOR_WS_KEY,
+];
+
+/// Keys that can disappear because a 2D model was rejected before it could
+/// account for them. A plan can only reach the reader with its own conversions.
+pub fn provisional_2d_key(key: &str) -> bool {
+    TWO_D_ONLY_CONVERTS.contains(&key)
+        || COUPLED_CONVERTS.contains(&key)
+        || TWO_D_STRUCTURAL.contains(&key)
+}
 
 /// Supported bundle features qualified on every non-FD path.
 const COMMON_OK: &[&str] = &[
@@ -555,7 +580,7 @@ pub fn is_fv(b: &Bundle) -> bool {
         == Some("Finite Volume")
 }
 
-fn has_2d(b: &Bundle) -> Result<bool, String> {
+pub(crate) fn has_2d(b: &Bundle) -> Result<bool, String> {
     Ok(b.h5
         .members("Geometry")?
         .0
@@ -757,8 +782,7 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
                     ok(
                         route::UNQUALIFIED_GPU_DW_VRAM,
                         "standalone diffusion wave stepped by the experimental \
-                         VRAM-resident CUDA engine (unqualified: no HEC-RAS result has been \
-                         compared on this path)",
+                         VRAM-resident CUDA engine (unqualified)",
                     )
                 } else {
                     refuse(
@@ -984,32 +1008,52 @@ fn fd(b: &Bundle, options: Options, features: &mut Vec<Feature>) -> Result<(), S
     Ok(())
 }
 
-/// What the FV 1D solve rejects about the backend it runs, as the detail `solve` reports: a
-/// backend this build lacks, and a prescribed stage hydrograph on any backend but oneMKL (the
-/// stage boundary is qualified only with the linked oneMKL arithmetic).
-fn fv_backend_rejection(
-    solver: SolverChoice,
-    stage_hydrographs: bool,
+/// Resolve the default once for both FV admission and execution.
+pub fn fv_backend(solver: SolverChoice, mkl_linked: bool) -> SolverChoice {
+    match solver {
+        SolverChoice::Default if mkl_linked => SolverChoice::Mkl,
+        SolverChoice::Default => SolverChoice::Faer,
+        other => other,
+    }
+}
+
+fn fv_backend_feature(
+    options: Options,
+    stage: bool,
     mkl_linked: bool,
     faer_built: bool,
-) -> Option<String> {
-    let mkl = match solver {
-        SolverChoice::Mkl => true,
-        SolverChoice::Faer => false,
-        // An AMG choice never reaches an FV plan: `one_d_solver_feature` refuses it in `assess`.
-        SolverChoice::Default
-        | SolverChoice::Amg
-        | SolverChoice::GpuAmg
-        | SolverChoice::GpuAmgVram => mkl_linked,
+    route: Route,
+) -> Option<Feature> {
+    let unavailable = match fv_backend(options.solver, mkl_linked) {
+        SolverChoice::Mkl if !mkl_linked => "mkl",
+        SolverChoice::Faer if !faer_built => "faer",
+        SolverChoice::Faer if stage => {
+            return Some(if options.allow_faer_fv_stage {
+                ok(
+                    FAER_FV_STAGE,
+                    "FV downstream stage with faer and scalar arithmetic (unqualified)",
+                )
+            } else {
+                refuse(
+                    FAER_FV_STAGE,
+                    format!(
+                        "FV downstream stage hydrographs with faer need --allow-unqualified-feature {FAER_FV_STAGE} or use --solver mkl"
+                    ),
+                    "experimental",
+                )
+            });
+        }
+        // The separate 1D solver guard refuses all AMG requests.
+        _ => return None,
     };
-    if (mkl && !mkl_linked) || (!mkl && !faer_built) {
-        return Some(format!(
-            "FV backend {} is unavailable in this build",
-            if mkl { "mkl" } else { "faer" }
-        ));
-    }
-    (!mkl && stage_hydrographs)
-        .then(|| "FV downstream stage hydrographs require the linked oneMKL backend".into())
+    Some(refuse(
+        "route.solve_rejected",
+        format!(
+            "{}: FV backend {unavailable} is unavailable in this build",
+            route.name()
+        ),
+        "build",
+    ))
 }
 
 fn fv(b: &Bundle, options: Options, features: &mut Vec<Feature>) -> Result<Route, String> {
@@ -1029,21 +1073,24 @@ fn fv(b: &Bundle, options: Options, features: &mut Vec<Feature>) -> Result<Route
         ));
     }
     let route = Route::Fv1d { crossings };
-    // `solve` reports a backend rejection as `route.solve_rejected`; so does this report, so a
-    // plan `capabilities` supports is one `solve` does not reject for the backend it runs. A build
-    // with no backend at all is already refused above.
-    if (cfg!(feature = "faer") || cfg!(feature = "mkl-link"))
-        && let Some(detail) = fv_backend_rejection(
-            options.solver,
-            features.iter().any(|f| f.key == "bc.stage_hydrographs"),
-            cfg!(feature = "mkl-link"),
-            cfg!(feature = "faer"),
-        )
-    {
+    let stage = features.iter().any(|f| f.key == "bc.stage_hydrographs");
+    // WetStep rejects this combination on every backend, even with the faer stage opt-in.
+    if lateral_pool && stage {
         features.push(refuse(
             "route.solve_rejected",
-            format!("{}: {detail}", route.name()),
+            format!(
+                "{}: Q1D lateral pool with a prescribed downstream stage is unqualified",
+                route.name()
+            ),
             "unknown",
+        ));
+    } else if cfg!(feature = "faer") || cfg!(feature = "mkl-link") {
+        features.extend(fv_backend_feature(
+            options,
+            stage,
+            cfg!(feature = "mkl-link"),
+            cfg!(feature = "faer"),
+            route,
         ));
     }
     features.push(ok(
@@ -1169,14 +1216,6 @@ fn two_d(
     } else {
         COUPLED_CONVERTS
     };
-    // Refusals a built route may account for; they do not stop the model being built.
-    let structural = [
-        "geometry.structures",
-        "geometry.storage_areas",
-        "geometry.calibration_region_output",
-        // The 2D precheck refuses every prior water surface it does not apply.
-        fast_unsteady_bundle::capability::PRIOR_WS_KEY,
-    ];
     let mut admitted = Vec::new();
     let mut pre: Vec<Feature> = Vec::new();
     for r in route::precheck_with(b, options.admissions)? {
@@ -1294,7 +1333,7 @@ fn two_d(
         is_refused(f)
             && !is_advisory(f)
             && !converts.contains(&f.key.as_str())
-            && !structural.contains(&f.key.as_str())
+            && !TWO_D_STRUCTURAL.contains(&f.key.as_str())
             && !((same_mesh_weir || options.allow_unqualified_weir_decay)
                 && f.key == WEIR_DECAY_EXPONENT)
             && !(gate_decay_inactive && f.key == GATE_DECAY_EXPONENT)
@@ -1350,9 +1389,25 @@ fn two_d(
             }
             // A backend the engine cannot run is refused with the route, as `solve` refuses it.
             if let Some(backend) = options.solver.backend()
-                && let Some(refusal) = route::admission::solver_refusal(r.engine, backend)
+                && let Some(refusal) = route::admission::solver_refusal_with_amg_swe(
+                    r.engine,
+                    backend,
+                    options.allow_amg_swe,
+                )
             {
                 features.push(refuse(refusal.key, refusal.detail, refusal.planned));
+            }
+            if options.solver == SolverChoice::Amg
+                && r.engine == route::Engine::SweElm
+                && options.allow_amg_swe
+            {
+                admitted.push(ok(route::UNQUALIFIED_AMG_SWE, "experimental CPU AMG on SWE-ELM (prior comparison outside L2, 0.371 ft stage error)"));
+            }
+            if options.solver == SolverChoice::GpuAmgVram
+                && r.engine == route::Engine::SweElm
+                && b.summary.ruleset == Some(RuleSet::Hecras66)
+            {
+                features.push(refuse(route::VRAM_RESIDENT_UNAVAILABLE, "The resident SWE engine lacks the 6.6 velocity and friction rules. Use a host solver or gpu-amg", "P4b"));
             }
             if matches!(
                 options.solver,
@@ -1562,7 +1617,14 @@ fn two_d(
             features.push(ok(&format!("engine.{path}"), r.detail));
             result = Some(Route::TwoD(r.engine));
         }
-        Some(Err(r)) => features.push(refuse(r.key, r.detail, r.planned)),
+        Some(Err(r)) => {
+            if r.key == route::MODEL_REJECTED {
+                // Only a built route can settle these provisional bundle refusals.
+                // Omit them without claiming support or hiding independent refusals.
+                features.retain(|f| !is_refused(f) || !provisional_2d_key(&f.key));
+            }
+            features.push(refuse(r.key, r.detail, r.planned));
+        }
         None => {}
     }
     if result.is_none() {
@@ -2179,6 +2241,8 @@ mod tests {
                 "geometry.same_mesh_crest_above_last_knot",
                 "solver.gpu_dw_vram",
                 "solver.gpu_swe",
+                "solver.amg_swe_elm",
+                "solver.faer_fv_stage",
                 "solver.fenchel_gate",
                 "solver.strict_volume",
                 "run.slab_checkpoint",
@@ -2325,41 +2389,38 @@ mod tests {
         assert!(cap_gate_conflict(gate_only, true).is_none());
     }
 
-    /// `solve` refuses a plan the FD model cannot represent; `capabilities` must report the
-    /// same refusal under the same key (BaldEagle p01 and ContExp p01/p03/p04 were admitted by
-    /// `capabilities` and refused by `solve` with this inline-gate refusal).
-    /// `solve` rejects an FV plan with a prescribed stage hydrograph unless the linked oneMKL
-    /// backend runs it, and a backend the build lacks; `capabilities` reports both
-    /// (`route.solve_rejected`), so the two commands give one verdict.
     #[test]
-    fn the_fv_backend_rejections_solve_raises_are_predicted() {
-        let stage = "FV downstream stage hydrographs require the linked oneMKL backend";
-        let no_mkl = "FV backend mkl is unavailable in this build";
-        let no_faer = "FV backend faer is unavailable in this build";
-        for (solver, mkl_linked, faer_built, expected) in [
-            // The default backend is oneMKL when linked, faer otherwise.
-            (SolverChoice::Default, true, true, None),
-            (SolverChoice::Default, false, true, Some(stage)),
-            (SolverChoice::Faer, true, true, Some(stage)),
-            (SolverChoice::Mkl, true, true, None),
-            (SolverChoice::Mkl, false, true, Some(no_mkl)),
-            (SolverChoice::Faer, true, false, Some(no_faer)),
-        ] {
-            assert_eq!(
-                fv_backend_rejection(solver, true, mkl_linked, faer_built).as_deref(),
-                expected,
-                "{solver:?} mkl_linked={mkl_linked} faer_built={faer_built}"
-            );
+    fn fv_stage_opt_in_applies_only_to_the_selected_available_faer_backend() {
+        let check = |solver, stage, mkl, faer, allow| {
+            fv_backend_feature(
+                Options {
+                    solver,
+                    allow_faer_fv_stage: allow,
+                    ..Default::default()
+                },
+                stage,
+                mkl,
+                faer,
+                Route::Fv1d { crossings: false },
+            )
+        };
+        use SolverChoice::{Default as Auto, Faer, Mkl};
+        for allow in [false, true] {
+            for (solver, mkl) in [(Auto, false), (Faer, true), (Faer, false)] {
+                let f = check(solver, true, mkl, true, allow).unwrap();
+                assert_eq!(f.key, FAER_FV_STAGE);
+                assert_eq!(is_refused(&f), !allow);
+                assert!(check(solver, false, mkl, true, allow).is_none());
+            }
+            for solver in [Auto, Mkl] {
+                assert!(check(solver, true, true, true, allow).is_none());
+            }
+            for (solver, mkl) in [(Faer, true), (Mkl, false)] {
+                let f = check(solver, true, mkl, !mkl, allow).unwrap();
+                assert!(is_refused(&f));
+                assert_eq!(f.key, "route.solve_rejected");
+            }
         }
-        // A plan without a stage hydrograph runs on either backend.
-        assert_eq!(
-            fv_backend_rejection(SolverChoice::Faer, false, false, true),
-            None
-        );
-        assert_eq!(
-            fv_backend_rejection(SolverChoice::Default, false, false, true),
-            None
-        );
     }
 
     #[test]
@@ -2511,11 +2572,15 @@ mod gate_tests {
         assert_eq!(SolverChoice::GpuAmg.backend(), Some(route::Backend::GpuAmg));
     }
 
-    /// Both AMG solvers are refused on every 1D route with one key, and a 2D route is not the 1D
+    /// All AMG solvers are refused on every 1D route with one key, and a 2D route is not the 1D
     /// function's business. `capabilities` and `solve` share this through `assess`.
     #[test]
     fn amg_solvers_are_refused_on_every_1d_route() {
-        for choice in [SolverChoice::Amg, SolverChoice::GpuAmg] {
+        for choice in [
+            SolverChoice::Amg,
+            SolverChoice::GpuAmg,
+            SolverChoice::GpuAmgVram,
+        ] {
             for planned in [
                 Route::Fd1d,
                 Route::Fv1d { crossings: false },

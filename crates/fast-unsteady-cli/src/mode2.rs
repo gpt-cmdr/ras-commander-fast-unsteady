@@ -1,11 +1,12 @@
 //! Standalone, explicitly opted-in Mode 2 runs. No path here writes a Mode 1 result.
-use super::{Args, ExitCode, Path, fail, json, print};
+use super::{Args, ExitCode, Path, fail, json, memory, print, timing};
 use fast_unsteady_swe_mode2::{
     LtsConfig, Mode2Error, Mode2Provenance, PhysicsMode, UnqualifiedMode2Token, hecras,
     lts_gpu::{LtsLibrary, LtsOnCuda},
     lts_real::{LtsOnCpu, LtsSpec, driven_run},
     native_drive, output, ras2025,
 };
+use std::time::Instant;
 
 /// Runs a research physics that the caller named and opted in to; `None` for anything else.
 pub(super) fn admitted(args: &Args, flags: &[String]) -> Option<ExitCode> {
@@ -77,6 +78,7 @@ fn drive_ras2025(
     out: &Path,
     gpu: bool,
 ) -> Result<serde_json::Value, Mode2Error> {
+    let t_total = Instant::now();
     let token = UnqualifiedMode2Token::from_allowed_features(
         PhysicsMode::Ras2025Explicit,
         args.allow_unqualified.iter().map(String::as_str),
@@ -90,15 +92,22 @@ fn drive_ras2025(
             out.display()
         )));
     }
+    let t_read = Instant::now();
     let problem = ras2025::multi_area::load(input)?;
+    let read_s = t_read.elapsed().as_secs_f64();
     let engine = if gpu { "gpu" } else { "cpu" };
+    let t_solve = Instant::now();
     let report = if gpu {
         ras2025::multi_area::run_on_device(&token, &problem, 0)?
     } else {
         ras2025::multi_area::run_on(&token, &problem, args.threads)?
     };
+    let solve_s = t_solve.elapsed().as_secs_f64();
     let provenance = Mode2Provenance::new(&token, engine);
+    let t_write = Instant::now();
     ras2025::multi_area::write(out, &problem, &report, &provenance)?;
+    let write_s = t_write.elapsed().as_secs_f64();
+    let total_s = t_total.elapsed().as_secs_f64();
     let area_summary = |p: &ras2025::Problem, r: &ras2025::Report| {
         json!({
             "cells": p.mesh.nc,
@@ -150,6 +159,16 @@ fn drive_ras2025(
         "physics": "ras2025-explicit",
         "execution_target": engine,
         "threads": (!gpu).then_some(args.threads),
+        "device": serde_json::Value::Null,
+        "truncated_hours": serde_json::Value::Null,
+        "timings": timing::benchmark_report(&timing::BenchmarkTimings {
+            read_s: Some(read_s),
+            setup_s: None,
+            solve_s: Some(solve_s),
+            write_s: Some(write_s),
+            total_s,
+        }),
+        "memory": memory::report(None),
         "output_written": true,
         "out": out,
         "provenance": provenance.receipt(),
@@ -233,6 +252,7 @@ fn drive(
     out: &Path,
     gpu: bool,
 ) -> Result<serde_json::Value, Mode2Error> {
+    let t_total = Instant::now();
     let token = UnqualifiedMode2Token::from_allowed_features(
         PhysicsMode::SweSx,
         args.allow_unqualified.iter().map(String::as_str),
@@ -246,6 +266,7 @@ fn drive(
             out.display()
         )));
     }
+    let t_read = Instant::now();
     let loaded = hecras::load(input)?;
     let rows = loaded.rows(None)?;
     if rows.times.len() < 2
@@ -259,6 +280,7 @@ fn drive(
         ));
     }
     let native = native_drive::read(input, args.mode2_sidecar.as_deref(), &loaded, 0)?;
+    let read_s = t_read.elapsed().as_secs_f64();
     let mut cfg = LtsConfig::new(loaded.mesh.gravity);
     cfg.threads = args.threads;
     cfg.eddy = native_drive::plan_eddy(input)?;
@@ -276,6 +298,7 @@ fn drive(
         keep_every: 0,
         breach_at: vec![],
     };
+    let t_solve = Instant::now();
     let run = if gpu {
         let on = LtsOnCuda {
             lib: LtsLibrary::load()?,
@@ -285,6 +308,7 @@ fn drive(
     } else {
         driven_run(&LtsOnCpu, &loaded, &rows, &native, None, &spec, cfg)?
     };
+    let solve_s = t_solve.elapsed().as_secs_f64();
     let engine = if gpu { "cuda-lts" } else { "cpu-lts" };
     let provenance = Mode2Provenance::new(&token, engine);
     let state = run
@@ -292,6 +316,7 @@ fn drive(
         .first()
         .ok_or_else(|| Mode2Error::Input("no final Mode 2 state".into()))?;
     loaded.verify_source()?;
+    let t_write = Instant::now();
     output::write_results_with_root_attrs(
         out,
         &native.driven.mesh,
@@ -299,9 +324,36 @@ fn drive(
         &provenance,
         &loaded.root_attrs,
     )?;
-    Ok(
-        json!({"physics":"swe-sx", "execution_target":engine, "output_written":true, "out":out,
-              "provenance":provenance.receipt(),"regulatory_parity_qualified":false,
-              "l_max":l_max,"f_cfl":f_cfl,"rain_forcing":rows.forcing.name(),"run":run.report}),
-    )
+    let write_s = t_write.elapsed().as_secs_f64();
+    let total_s = t_total.elapsed().as_secs_f64();
+    let peak_device_bytes = gpu
+        .then(|| run.report["engine_device_bytes"].as_u64())
+        .flatten()
+        .filter(|&b| b > 0);
+    let device = gpu
+        .then(|| run.report["device_name"].as_str().map(str::to_owned))
+        .flatten();
+    Ok(json!({
+        "physics": "swe-sx",
+        "execution_target": engine,
+        "threads": (!gpu).then_some(args.threads),
+        "device": device,
+        "truncated_hours": serde_json::Value::Null,
+        "timings": timing::benchmark_report(&timing::BenchmarkTimings {
+            read_s: Some(read_s),
+            setup_s: None,
+            solve_s: Some(solve_s),
+            write_s: Some(write_s),
+            total_s,
+        }),
+        "memory": memory::report(peak_device_bytes),
+        "output_written": true,
+        "out": out,
+        "provenance": provenance.receipt(),
+        "regulatory_parity_qualified": false,
+        "l_max": l_max,
+        "f_cfl": f_cfl,
+        "rain_forcing": rows.forcing.name(),
+        "run": run.report,
+    }))
 }

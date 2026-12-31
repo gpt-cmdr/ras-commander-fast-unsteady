@@ -18,7 +18,9 @@ mod lateral_weir;
 mod storage;
 pub use lateral_pool::LateralPoolValues;
 pub use lateral_weir::{LateralWeirSeries, LateralWeirValues};
+pub mod bench_window;
 pub mod dss_records;
+pub mod phases;
 pub mod si;
 pub mod time;
 pub mod twod;
@@ -557,7 +559,16 @@ pub struct DssBlocks<'a> {
 ///
 /// `xs` holds (River, Reach, RS, Name) per cross section in geometry order.
 pub fn placeholder_1d(b: &BundleSummary, xs: &[[String; 4]]) -> Result<ResultsTree, String> {
-    build_1d(b, xs, None, None)
+    build_1d(b, xs, None, None, None)
+}
+
+/// [`placeholder_1d`] capped at `truncated_end` when `--stop-after-hours` truncated the window.
+pub fn placeholder_1d_through(
+    b: &BundleSummary,
+    xs: &[[String; 4]],
+    truncated_end: Option<time::Instant>,
+) -> Result<ResultsTree, String> {
+    build_1d(b, xs, None, None, truncated_end)
 }
 
 /// Builds the `Results` tree for a 1D cross-section plan from computed values. Datasets the
@@ -567,7 +578,17 @@ pub fn computed_1d(
     xs: &[[String; 4]],
     v: &Values1d,
 ) -> Result<ResultsTree, String> {
-    build_1d(b, xs, Some(v), None)
+    build_1d(b, xs, Some(v), None, None)
+}
+
+/// [`computed_1d`] capped at `truncated_end` when `--stop-after-hours` truncated the window.
+pub fn computed_1d_through(
+    b: &BundleSummary,
+    xs: &[[String; 4]],
+    v: &Values1d,
+    truncated_end: Option<time::Instant>,
+) -> Result<ResultsTree, String> {
+    build_1d(b, xs, Some(v), None, truncated_end)
 }
 
 /// Computed cell stages in feet, one row per computation step including the initial state.
@@ -585,7 +606,18 @@ pub fn computed_fv1d(
     v: &Values1d,
     cells: CellStages<'_>,
 ) -> Result<ResultsTree, String> {
-    let mut tree = build_1d(b, xs, Some(v), Some(cells))?;
+    computed_fv1d_through(b, xs, v, cells, None)
+}
+
+/// [`computed_fv1d`] capped at `truncated_end` when `--stop-after-hours` truncated the window.
+pub fn computed_fv1d_through(
+    b: &BundleSummary,
+    xs: &[[String; 4]],
+    v: &Values1d,
+    cells: CellStages<'_>,
+    truncated_end: Option<time::Instant>,
+) -> Result<ResultsTree, String> {
+    let mut tree = build_1d(b, xs, Some(v), Some(cells), truncated_end)?;
     tree.hard_links.push((
         format!("{COMPUTATION_GLOBAL}/Cross Section Only"),
         format!("{UNSTEADY}/Geometry Info/Cross Section Only"),
@@ -629,13 +661,19 @@ fn build_1d(
     xs: &[[String; 4]],
     vals: Option<&Values1d>,
     cells: Option<CellStages<'_>>,
+    truncated_end: Option<time::Instant>,
 ) -> Result<ResultsTree, String> {
     let p = &b.plan;
     let start = time::parse_datetime(&p.simulation_start)?;
-    let end = time::parse_datetime(&p.simulation_end)?;
+    let end = match truncated_end {
+        Some(cap_end) => cap_end,
+        None => time::parse_datetime(&p.simulation_end)?,
+    };
     let out_step = time::parse_interval(&p.output_interval)?;
     let comp_step = time::parse_interval(&p.computation_interval)?;
-    let out_axis = if b.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66) {
+    let out_axis = if truncated_end.is_some()
+        || b.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66)
+    {
         time::axis_within(start, end, out_step)?
     } else {
         time::axis(start, end, out_step)?

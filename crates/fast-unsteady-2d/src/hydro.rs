@@ -107,10 +107,7 @@ pub fn window(bundle: &Bundle) -> Result<(Instant, Instant), String> {
         ));
     }
     let cut = match crate::bench_window::stop_after_hours_from_env()? {
-        Some(hours) => {
-            let output = time::parse_interval(&plan.output_interval)?;
-            crate::bench_window::capped_end(start, end, output, hours)?
-        }
+        Some(hours) => Some(crate::bench_window::capped_end_for_plan(plan, hours)?),
         None => None,
     };
     Ok((start, cut.unwrap_or(end)))

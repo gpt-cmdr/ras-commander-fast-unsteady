@@ -91,8 +91,8 @@ fn courant_plans_with_connections_are_refused_by_both_commands() {
     for (index, bundle) in bundles.iter().enumerate() {
         let capabilities = run("capabilities", bundle, None);
         assert_eq!(capabilities.status.code(), Some(3), "{bundle:?}");
-        // The structure keys a built route would account for stay refused beside the route's.
         let caps = refused(&json(&capabilities)["features"]);
+        assert!(!keys(&caps).contains(&"geometry.structures"), "{caps:?}");
         let detail = route_detail(&caps, bundle);
 
         let out = std::env::temp_dir().join(format!(

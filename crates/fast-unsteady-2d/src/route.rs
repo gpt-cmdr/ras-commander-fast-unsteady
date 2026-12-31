@@ -179,15 +179,13 @@ pub enum Backend {
     Faer,
     Mkl,
     /// CPU pairwise-aggregation AMG-FCG (`--solver amg`). Opt-in and experimental: L2 at most,
-    /// diffusion wave only (see [`admission::solver_refusal`]).
+    /// standalone SWE-ELM requires [`UNQUALIFIED_AMG_SWE`].
     Amg,
     /// CUDA AGMG hybrid (`--solver gpu-amg`). SWE requires a separate opt-in and
     /// remains unqualified. This backend needs a build with the `gpu-amg` feature and the plugin at run time.
     GpuAmg,
-    /// VRAM-resident CUDA diffusion wave (`--solver gpu-amg-vram` with the
-    /// [`UNQUALIFIED_GPU_DW_VRAM`] opt-in). Experimental and unqualified: standalone
-    /// diffusion wave only (fixed step or Courant clock); needs the `gpu-amg` feature
-    /// and a plugin with the resident entry points at run time.
+    /// Experimental resident CUDA engine for standalone DW or SWE with its equation-specific
+    /// opt-in and a plugin with the corresponding device entry points.
     GpuAmgVram,
 }
 
@@ -1306,6 +1304,9 @@ mod prior_ws_tests {
     }
 }
 
+/// Refusal key for a model construction error without a more specific key.
+pub const MODEL_REJECTED: &str = "route.model_rejected";
+
 /// A model-read error as a refusal. The reader's `Initial Conditions` error and the two-mesh
 /// crest refusal carry their keys as a prefix and keep them; every other error is a
 /// `route.model_rejected` refusal.
@@ -1319,11 +1320,7 @@ fn model_rejection(engine: Engine, error: String) -> Refusal {
             return refusal(key, format!("{}: {rest}", engine.name()), priority);
         }
     }
-    refusal(
-        "route.model_rejected",
-        format!("{}: {error}", engine.name()),
-        "P4",
-    )
+    refusal(MODEL_REJECTED, format!("{}: {error}", engine.name()), "P4")
 }
 
 /// Refusal key for 2D infiltration outside the qualified SCS curve-number form.
@@ -2218,16 +2215,19 @@ pub const UNQUALIFIED_STRICT_VOLUME: &str = "solver.strict_volume";
 /// The refusal key of a plan or a setting that [`probe`] cannot take steps of.
 pub const PROBE_ROUTE_KEY: &str = "run.probe_unsupported";
 /// The keys that open an error of [`refuse_diagnostics`] or [`probe`].
-pub const DIAGNOSTIC_KEYS: [&str; 4] = [
+pub const DIAGNOSTIC_KEYS: [&str; 5] = [
     UNQUALIFIED_STRICT_VOLUME,
     crate::volume_balance::VOLUME_BALANCE_KEY,
     crate::step_stats::PROBE_SETTING_KEY,
     PROBE_ROUTE_KEY,
+    crate::bench_window::STOP_AFTER_HOURS_EXCEEDS_WINDOW_KEY,
 ];
 /// Opt-in for unqualified GPU SWE pressure solves. The hybrid solver keeps
 /// the existing physics on the host, including FD lateral exchange. The resident
 /// solver additionally checks its single-area and plugin requirements.
 pub const UNQUALIFIED_GPU_SWE: &str = "solver.gpu_swe";
+/// Experimental CPU AMG pressure solves on standalone SWE-ELM only.
+pub const UNQUALIFIED_AMG_SWE: &str = "solver.amg_swe_elm";
 /// The environment switch that is the same opt-in as [`UNQUALIFIED_GPU_SWE`].
 pub const GPU_SWE_ENV: &str = "FAST_UNSTEADY_GPU_SWE";
 
@@ -2322,9 +2322,9 @@ fn curve_number_without_precipitation_admitted(
 
 /// Whether [`admitted::IMPERVIOUS_WITHOUT_LOSS_OR_PRECIPITATION`] leaves `layer` out of the loss
 /// checks of a plan without precipitation input: a percent-impervious layer of exactly its native
-/// members and no infiltration layer in that area, in a HEC-RAS 7.0 2D-only plan with one
-/// diffusion-wave or SWE-ELM area, on a fixed or a Courant step. The caller has established that
-/// the plan has no precipitation input.
+/// members and no infiltration layer in that area, in a 2D-only plan with one diffusion-wave area
+/// (or, under the HEC-RAS 7.0 rule set, one SWE-ELM area), on a fixed or a Courant step. The
+/// caller has established that the plan has no precipitation input.
 fn impervious_without_loss_admitted(
     layer: &AreaInfiltration,
     context: &InfiltrationContext,
@@ -2342,8 +2342,14 @@ fn impervious_without_loss_admitted(
         && context.two_d_only
         && context.areas == 1
         && !context.rain
-        && matches!(equations, [e] if e == "Diffusion Wave" || e == "SWE-ELM")
-        && ruleset == Some(RuleSet::Hecras70)
+        && match ruleset {
+            Some(RuleSet::Hecras70) => {
+                matches!(equations, [e] if e == "Diffusion Wave" || e == "SWE-ELM")
+            }
+            // Graded against HEC-RAS 6.6 on Chippewa_2D p02 (docs/2d-infiltration.md).
+            Some(RuleSet::Hecras66) => matches!(equations, [e] if e == "Diffusion Wave"),
+            None => false,
+        }
 }
 
 /// The plan scope in which gridded rainfall and Courant-controlled stepping can be admitted by
@@ -2374,9 +2380,11 @@ pub mod admitted {
     /// no precipitation input of any kind (the scope of [`CURVE_NUMBER_WITHOUT_PRECIPITATION`]).
     /// Without a loss layer and without rain the layer has nothing to act on: on Millstone River
     /// at Blackwells Mills p08 (SWE-ELM, one core, the first 0.5 h) all 164 result datasets are
-    /// bitwise between the HEC-RAS 7.0.2 native with the layer and the native without it. The
-    /// engine never reads the layer without rain. See docs/2d-infiltration.md ("Percent
-    /// impervious without a loss layer").
+    /// bitwise between the HEC-RAS 7.0.2 native with the layer and the native without it. Under
+    /// the 6.6 rule set the diffusion-wave form only: on Chippewa_2D p02 (one core, 4 h) all 84
+    /// result datasets on a fixed step and all 123 on Courant steps are bitwise between the two
+    /// HEC-RAS 6.6 natives. The engine never reads the layer without rain. See
+    /// docs/2d-infiltration.md ("Percent impervious without a loss layer").
     pub const IMPERVIOUS_WITHOUT_LOSS_OR_PRECIPITATION: bool = true;
     /// Gridded rainfall with Courant-controlled stepping, no infiltration layer.
     pub const RAIN_COURANT: bool = true;
@@ -3893,6 +3901,8 @@ pub struct Switches {
     pub allow_swe_crest_extension: bool,
     /// Admit experimental hybrid or resident GPU pressure solves ([`UNQUALIFIED_GPU_SWE`]).
     pub gpu_swe: bool,
+    /// Allow CPU AMG on standalone SWE-ELM despite measured differences from HEC-RAS.
+    pub amg_swe: bool,
     /// Test the volume residual of the dry cells too ([`UNQUALIFIED_STRICT_VOLUME`]).
     pub strict_volume: bool,
     /// The physics to solve. In the library the switch is itself the request; the command line
@@ -3901,6 +3911,9 @@ pub struct Switches {
     /// Accept every step as HEC-RAS 7.0.2 does, also one that did not converge, instead of
     /// taking that one again in smaller pieces ([`FOLLOW_RAS_EXACTLY_FLAG`]).
     pub follow_ras_exactly: bool,
+    /// Optional `--stop-after-hours` cap from the CLI (takes precedence over
+    /// `FAST_UNSTEADY_STOP_AFTER_HOURS`).
+    pub stop_after_hours: Option<f64>,
 }
 
 impl Switches {
@@ -4251,7 +4264,8 @@ fn run_engine(
     refuse_corrections(bundle, engine, Some(backend), corrections)?;
     // A backend the engine cannot run is refused here as well as by the dispatcher, so a caller
     // that skips the capability report gets the same verdict.
-    if let Some(refused) = admission::solver_refusal(engine, backend) {
+    if let Some(refused) = admission::solver_refusal_with_amg_swe(engine, backend, switches.amg_swe)
+    {
         return Err(format!("{}: {}", refused.key, refused.detail));
     }
     // Callers that skip the capability report must not get results missing the regions' output.
@@ -4266,20 +4280,11 @@ fn run_engine(
             engine.name()
         ));
     }
-    // Refused rather than ignored elsewhere, so no full run is mistaken for a short one.
-    let stop_after = crate::bench_window::stop_after_hours_from_env()?;
-    if stop_after.is_some()
-        && !matches!(
-            engine,
-            Engine::DiffusionWave | Engine::SweElm | Engine::SweLia
-        )
-    {
-        return Err(format!(
-            "{}: {} applies only to standalone 2D engines",
-            engine.name(),
-            crate::bench_window::STOP_AFTER_HOURS_ENV
-        ));
-    }
+    // CLI `--stop-after-hours` takes precedence over `FAST_UNSTEADY_STOP_AFTER_HOURS`.
+    let stop_after = match switches.stop_after_hours {
+        Some(hours) => Some(hours),
+        None => crate::bench_window::stop_after_hours_from_env()?,
+    };
     #[cfg(feature = "mkl-link")]
     let _mkl_threads = (backend.method() == LinearMethod::Mkl)
         .then(|| FixedMklThreads::new(mkl_threads(engine, physical_cells(bundle).ok())));
@@ -4323,14 +4328,17 @@ fn run_engine(
             model.hydraulic_threads = threads;
             // Before any reader of the window (restart targets, clocks, result axes).
             let mut truncated_hours = None;
-            if let Some(hours) = stop_after
-                && let Some(end) = crate::bench_window::capped_end(
-                    model.start,
-                    model.end,
-                    model.output_seconds,
-                    hours,
-                )?
-            {
+            if let Some(hours) = stop_after {
+                let end = if model.native_courant.is_some() {
+                    crate::bench_window::capped_end_courant(model.start, model.end, hours)?
+                } else {
+                    crate::bench_window::capped_end_step_aligned(
+                        model.start,
+                        model.end,
+                        model.base_step,
+                        hours,
+                    )?
+                };
                 model.end = end;
                 truncated_hours = Some(hours);
             }
@@ -4656,12 +4664,9 @@ fn run_engine(
                             crate::dw::faer_solver()
                         }
                     }
-                    // The device solves every pressure system; the host engine only analyses
-                    // the pattern when it is built, which the CPU AMG does without a setup.
-                    LinearMethod::Amg if device => crate::dw::amg_solver(),
+                    LinearMethod::Amg => crate::dw::amg_solver(),
                     #[cfg(feature = "gpu-amg")]
                     LinearMethod::GpuAmg => crate::dw::gpu_amg_solver(),
-                    LinearMethod::Amg => unreachable!("CPU AMG is refused before a SWE solve"),
                     #[allow(unreachable_patterns)]
                     _ => unreachable!("backend availability is checked above"),
                 }
@@ -4677,9 +4682,27 @@ fn run_engine(
                 && engine != Engine::CoupledSweElm
                 && bundle.h5.presents_us_customary_view();
             let tree = if engine == Engine::CoupledSweElm {
-                let model = LateralCoupledModel::read_swe(bundle)?;
+                let mut model = LateralCoupledModel::read_swe(bundle)?;
+                let stop_end = if let Some(hours) = stop_after {
+                    let end = crate::bench_window::capped_end_step_aligned(
+                        model.mesh.start,
+                        model.mesh.end,
+                        model.mesh.base_step,
+                        hours,
+                    )?;
+                    model.cap_window(bundle, end)?;
+                    truncated_hours = Some(hours);
+                    Some(end)
+                } else {
+                    None
+                };
                 let output = model.run_swe(bundle, make, threads)?;
-                model.fixed_step_result_tree(bundle, &output, start.elapsed().as_secs_f64())?
+                model.fixed_step_result_tree_through(
+                    bundle,
+                    &output,
+                    start.elapsed().as_secs_f64(),
+                    stop_end,
+                )?
             } else {
                 let run = crate::swe_elm::model::results_with_pool(
                     bundle,
@@ -4708,7 +4731,7 @@ fn run_engine(
                     LinearMethod::Faer => "faer-sparse-cholesky",
                     LinearMethod::GpuAmg if device => "gpu-amg-swe-vram",
                     LinearMethod::GpuAmg => "gpu-amg-spd",
-                    LinearMethod::Amg => unreachable!("CPU AMG is refused before a SWE solve"),
+                    LinearMethod::Amg => "amg-spd",
                 },
                 corrections: crate::corrections::Corrections {
                     si_swe_gravity: plan_gravity,
@@ -4726,6 +4749,7 @@ fn run_engine(
                     .then_some(Gate::CoupledSweElm.name())
                     .into_iter()
                     .chain(gpu.then_some(UNQUALIFIED_GPU_SWE))
+                    .chain((backend == Backend::Amg).then_some(UNQUALIFIED_AMG_SWE))
                     .chain(
                         pcg.filter(|options| {
                             engine != Engine::SweElm
@@ -4753,10 +4777,28 @@ fn run_engine(
                 LateralCoupledModel::read_with_breach(bundle, switches.allow_lateral_breach)?;
             model.mesh.set_dw_opt_ins(dw_opt_ins);
             model.mesh.unverified_first_row = switches.unverified_first_row;
+            let mut truncated_hours = None;
+            let stop_end = if let Some(hours) = stop_after {
+                let end = crate::bench_window::capped_end_step_aligned(
+                    model.mesh.start,
+                    model.mesh.end,
+                    model.mesh.base_step,
+                    hours,
+                )?;
+                model.cap_window(bundle, end)?;
+                truncated_hours = Some(hours);
+                Some(end)
+            } else {
+                None
+            };
             let started = std::time::Instant::now();
             let output = model.run(make)?;
             let seconds = started.elapsed().as_secs_f64();
-            let tree = model.fixed_step_result_tree(bundle, &output, seconds)?;
+            let tree = model.fixed_step_result_tree_through(bundle, &output, seconds, stop_end)?;
+            let mut unqualified_used = Vec::new();
+            if truncated_hours.is_some() {
+                unqualified_used.push(crate::bench_window::TRUNCATED_WINDOW_KEY);
+            }
             Ok(Solved {
                 tree,
                 restart_output: None,
@@ -4766,8 +4808,8 @@ fn run_engine(
                 warnings: line_stage_warnings(&output.mesh.areas),
                 assumption_switches: Vec::new(),
                 same_mesh_cap_rows: None,
-                unqualified_used: Vec::new(),
-                truncated_hours: None,
+                unqualified_used,
+                truncated_hours,
                 ..Solved::default()
             }
             .into())
@@ -4778,6 +4820,20 @@ fn run_engine(
                 coupled::read_fv_model(bundle, rows(bundle, STRUCTURES)?, rows(bundle, STORAGE)?)?;
             model.mesh.set_dw_opt_ins(dw_opt_ins);
             model.mesh.unverified_first_row = switches.unverified_first_row;
+            let mut truncated_hours = None;
+            let stop_end = if let Some(hours) = stop_after {
+                let end = crate::bench_window::capped_end_step_aligned(
+                    model.mesh.start,
+                    model.mesh.end,
+                    model.mesh.base_step,
+                    hours,
+                )?;
+                model.mesh.end = end;
+                truncated_hours = Some(hours);
+                Some(end)
+            } else {
+                None
+            };
             let mut river_solver: Box<dyn LinearSolver> = match backend.method() {
                 #[cfg(feature = "mkl-link")]
                 LinearMethod::Mkl => Box::new(fast_unsteady_fv1d::native_parity_solver()),
@@ -4793,7 +4849,12 @@ fn run_engine(
                 }
             };
             let started = std::time::Instant::now();
-            let (tree, output) = model.solve(bundle, river_solver.as_mut(), make())?;
+            let (tree, output) =
+                model.solve_with_stop(bundle, river_solver.as_mut(), make(), stop_end)?;
+            let mut unqualified_used = vec![Gate::CoupledFv1d.name()];
+            if truncated_hours.is_some() {
+                unqualified_used.push(crate::bench_window::TRUNCATED_WINDOW_KEY);
+            }
             Ok(Solved {
                 restart_output: None,
                 tree,
@@ -4803,14 +4864,14 @@ fn run_engine(
                 warnings: line_stage_warnings(&output.areas),
                 assumption_switches: Vec::new(),
                 same_mesh_cap_rows: None,
-                unqualified_used: vec![Gate::CoupledFv1d.name()],
-                truncated_hours: None,
+                unqualified_used,
+                truncated_hours,
                 ..Solved::default()
             }
             .into())
         }
         Engine::DirectCoupledDiffusionWave => {
-            direct::solve(bundle, backend, dw_opt_ins).map(Outcome::from)
+            direct::solve(bundle, backend, dw_opt_ins, stop_after).map(Outcome::from)
         }
     }
 }
@@ -5291,9 +5352,10 @@ mod tests {
     }
 
     /// Without precipitation input the native percent-impervious layer with no loss layer beside
-    /// it is left out of the loss checks in the same form (Millstone River p08). A loss layer
-    /// beside it, another member list, rain, 1D reaches, a second area, another equation set and
-    /// the 6.6 rule set keep it in the checks.
+    /// it is left out of the loss checks in the same form (Millstone River p08 under 7.0,
+    /// Chippewa_2D p02 under 6.6). A loss layer beside it, another member list, rain, 1D reaches,
+    /// a second area, another equation set, SWE-ELM under the 6.6 rule set and a plan without a
+    /// rule set keep it in the checks.
     #[test]
     fn a_percent_impervious_layer_without_loss_or_precipitation_is_inert_only_in_its_form() {
         let dry = InfiltrationContext {
@@ -5343,12 +5405,20 @@ mod tests {
         let two = InfiltrationContext { areas: 2, ..dry };
         assert!(!admitted(&alone, &two, &dw));
         assert!(!admitted(&alone, &dry, &["SWE-LIA".to_string()]));
-        assert!(!impervious_without_loss_admitted(
-            &alone,
-            &dry,
-            &dw,
-            Some(RuleSet::Hecras66)
-        ));
+        // Under the 6.6 rule set the diffusion-wave form only.
+        let v66 = |layer: &AreaInfiltration, context: &InfiltrationContext, eq: &[String]| {
+            impervious_without_loss_admitted(layer, context, eq, Some(RuleSet::Hecras66))
+        };
+        assert!(v66(&alone, &dry, &dw));
+        assert!(v66(&alone, &courant, &dw));
+        assert!(!v66(&alone, &dry, &swe));
+        assert!(!v66(&alone, &dry, &["SWE-LIA".to_string()]));
+        assert!(!v66(&alone, &QUALIFIED, &dw), "rain");
+        assert!(!v66(&beside, &dry, &dw), "loss layer beside it");
+        assert!(!v66(&odd, &dry, &dw));
+        assert!(!v66(&alone, &coupled, &dw));
+        assert!(!v66(&alone, &two, &dw));
+        assert!(!impervious_without_loss_admitted(&alone, &dry, &dw, None));
         // Outside the form the old refusal stands.
         assert_eq!(keys(&[alone], &dry), [PERCENT_IMPERVIOUS]);
     }

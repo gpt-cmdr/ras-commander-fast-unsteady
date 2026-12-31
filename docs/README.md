@@ -128,9 +128,11 @@ copies of your project and grades the comparison on a transparent parity ladder:
 
 | Page | Covers |
 |---|---|
+| [Solver coverage](solver-coverage.md) | Which solver runs each plan type, the opt-in keys and what was measured. |
 | [Known Gaps](known-gaps.md) | Refused features, scope-guard keys, solver/platform limits, and open work. |
 | [HEC-RAS 2025 Explicit Scheme](ras2025-explicit.md) | Opt-in `--physics ras2025-explicit`: the scheme, what it refuses, and how close it comes to HEC-RAS 2025. |
 | [Shared warm-up](warmup-fork.md) | `solve-ensemble --warmup-fork`: when storms share an SWE-ELM warm-up, and what the receipt records. |
+| [Compare Solvers](all-solvers.md) | `capabilities --all-solvers` checks the five solver choices and recommends one available on this host. |
 | [Early Check](early-check.md) | `early-check`: what no solver runs of a 2D plan, found before HEC-RAS spends hours preparing it. |
 | [Omitted Outputs](omitted-outputs.md) | Exit code 4 behavior and `<RESULT_HDF>.omitted_outputs.json` contract. |
 | [Project DSS File](dss-output.md) | The HEC-DSS 7 file of a plan with `Write DSS File = T`: records, rules, and what is not written. |
@@ -167,7 +169,8 @@ copies of your project and grades the comparison on a transparent parity ladder:
   [GPU VRAM-Resident SWE Solver (opt-in)](gpu-swe-vram.md) ·
   [Jacobi-PCG for the CPU SWE Systems (opt-in)](cpu-swe-jacobi.md)
   [GPU Output Transfers](gpu-output-transfers.md)
-- **Benchmarks:** [Thread Scaling (2026-12-04)](benchmarks/2026-12-04-thread-scaling.md) ·
+- **Benchmarks:** [Uniform Benchmark Primitives](benchmark-primitives.md) ·
+  [Thread Scaling (2026-12-04)](benchmarks/2026-12-04-thread-scaling.md) ·
   [Unified Sprint Matrix (2026-12-17)](benchmarks/2026-12-17-unified-sprint.md) ·
   [GPU Full Equivalence (2026-12-17)](benchmarks/2026-12-17-gpu-full-equiv.md) ·
   [GPU Wave 5 Certified Stop (2026-12-17)](benchmarks/2026-12-17-gpu-wave5.md) ·

@@ -462,6 +462,30 @@ impl Model {
         }
     }
 
+    /// Shortens the simulation window to `end` (which must lie on the computation step grid and
+    /// not exceed the plan's original window). Re-plans any restart write targets accordingly.
+    pub fn cap_window(&mut self, bundle: &Bundle, end: time::Instant) -> Result<(), String> {
+        let start = self.sim_start;
+        let comp = self.params.dt_whole_s;
+        let span = end - start;
+        if span < 0 || comp <= 0 || span % comp != 0 {
+            return Err(format!(
+                "capped 1D window of {span} s is not a whole number of {comp} s steps"
+            ));
+        }
+        let steps = (span / comp) as usize;
+        if steps > self.steps {
+            return Err(format!(
+                "{}: capped window ({steps} steps) exceeds plan window ({} steps)",
+                fast_unsteady_results::bench_window::STOP_AFTER_HOURS_EXCEEDS_WINDOW_KEY,
+                self.steps
+            ));
+        }
+        self.steps = steps;
+        self.replan_restart_write(bundle);
+        Ok(())
+    }
+
     fn read(
         b: &Bundle,
         ic_oracle: Option<&Path>,
@@ -470,6 +494,8 @@ impl Model {
         forms: Forms,
         inline_opt_ins: InlineOptIns,
     ) -> Result<Self, Refusal> {
+        let _phase =
+            fast_unsteady_results::phases::enter(fast_unsteady_results::phases::Phase::Model);
         let coupled = layout == Layout::MeshLaterals;
         let direct_end = match layout {
             Layout::DirectUpstreamMesh => Some(direct::DirectEnd::Upstream),

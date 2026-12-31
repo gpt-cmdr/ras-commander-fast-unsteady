@@ -1,6 +1,6 @@
 //! Driver for a diffusion-wave area supplying a finite-difference reach head.
 
-use super::super::{AreaRun, Model, Output, VolumeTally, axis, worker_pool};
+use super::super::{AreaRun, Model, Output, VolumeTally, worker_pool};
 use super::read_faces;
 use crate::dw::Step;
 use crate::forcing::{MappedFlow, MappedStage};
@@ -15,9 +15,9 @@ use fast_unsteady_h5::build::{
     attr_f32, attr_str, attr_str_array, f32_dataset, f64_dataset, string_dataset,
 };
 use fast_unsteady_linalg::LinearSolver;
-use fast_unsteady_results::time::stamp;
+use fast_unsteady_results::time::{Instant, axis_within, stamp};
 use fast_unsteady_results::twod::{DssIntervals, add_area_volume_attributes};
-use fast_unsteady_results::{ResultsTree, UNSTEADY, Values1d, computed_1d};
+use fast_unsteady_results::{ResultsTree, UNSTEADY, Values1d, computed_1d_through};
 use std::fmt::Write;
 
 /// Experimental fixed-step DW/FD exchange. The regular solve route remains guarded.
@@ -194,6 +194,20 @@ impl DirectUpstreamModel {
         self.mesh.set_dw_opt_ins(opt_ins);
     }
 
+    /// Shorten both the 1D reach and the 2D mesh window to `end`.
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    pub(crate) fn cap_window(&mut self, bundle: &Bundle, end: Instant) -> Result<(), String> {
+        self.river.cap_window(bundle, end)?;
+        self.mesh.end = end;
+        Ok(())
+    }
+
+    /// The `(start, end, base_step)` window of the coupled model.
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    pub(crate) fn window(&self) -> (Instant, Instant, fast_unsteady_results::time::StepInterval) {
+        (self.mesh.start, self.mesh.end, self.mesh.base_step)
+    }
+
     /// Read a fixed-step, breach-disabled, single-reach bundle with a DW area attached to one
     /// reach end.
     pub fn read(bundle: &Bundle) -> Result<Self, String> {
@@ -264,7 +278,7 @@ impl DirectUpstreamModel {
     ) -> Result<DirectUpstreamOutput, String> {
         crate::volume_balance::refuse("a plan that couples a 2D area to a 1D reach")?;
         let mesh = &self.mesh;
-        let times = axis(mesh.start, mesh.end, mesh.output_seconds)?;
+        let times = axis_within(mesh.start, mesh.end, mesh.output_seconds)?;
         let mut river = Engine::new(&self.river);
         let mut area = if self.downstream {
             mesh.start_area_with_initial_fd_flow(
@@ -406,6 +420,19 @@ impl DirectUpstreamModel {
         out: &DirectUpstreamOutput,
         wall_seconds: f64,
     ) -> Result<ResultsTree, String> {
+        self.result_tree_through(bundle, out, wall_seconds, None)
+    }
+
+    /// [`Self::result_tree`] capped at `truncated_end` when `--stop-after-hours` shortened the
+    /// window.
+    pub fn result_tree_through(
+        &self,
+        bundle: &Bundle,
+        out: &DirectUpstreamOutput,
+        wall_seconds: f64,
+        truncated_end: Option<Instant>,
+    ) -> Result<ResultsTree, String> {
+        let _phase = crate::phases::enter(crate::phases::Phase::Results);
         let mut river = fast_unsteady_fd1d::report::values(&self.river, &out.river, wall_seconds);
         let mut capped = out
             .exchange_steps
@@ -424,7 +451,7 @@ impl DirectUpstreamModel {
                 );
             }
         }
-        let mut tree = computed_1d(&bundle.summary, &self.river.xs, &river)?;
+        let mut tree = computed_1d_through(&bundle.summary, &self.river.xs, &river, truncated_end)?;
         write_pool_laterals(bundle, &river, &mut tree)?;
         let mut mesh = self.mesh.fixed_step_result_tree(bundle, &out.mesh)?;
         merge_mesh_groups(&mut tree, &mut mesh);

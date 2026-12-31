@@ -575,16 +575,16 @@ changes no value. Its grade against native is therefore the grade of the plan's 
 ## Percent impervious without a loss layer
 
 A percent-impervious layer of exactly its three native members, with no infiltration layer in
-the same area, has nothing to act on in a plan with no precipitation input. HEC-RAS 7.0.2 writes
-no dataset for it and changes no value. The engine never reads the layer without rain and leaves
+the same area, has nothing to act on in a plan with no precipitation input. HEC-RAS 7.0.2 and 6.6
+write no result dataset for it and change no value. The engine never reads the layer without rain and leaves
 it out of the loss checks, by default
 (`route::admitted::IMPERVIOUS_WITHOUT_LOSS_OR_PRECIPITATION`), in the scope of
 [Curve number without precipitation](#curve-number-without-precipitation): 2D-only, one 2D area,
-the HEC-RAS 7.0 rule set, diffusion wave or SWE-ELM, fixed or Courant step. Another member list, a
-loss layer beside it, rain, 1D reaches, a second area, SWE-LIA or the 6.6 rule set keep the
-refusal (`geometry.2d_percent_impervious`).
+the HEC-RAS 7.0 or 6.6 rule set, diffusion wave or, under the 7.0 rule set, SWE-ELM, fixed or
+Courant step. Another member list, a loss layer beside it, rain, 1D reaches, a second area, SWE-LIA
+or SWE-ELM under the 6.6 rule set keep the refusal (`geometry.2d_percent_impervious`).
 
-**Evidence.** Millstone River at Blackwells Mills p08 (USGS ScienceBase, SWE-ELM 2 s fixed step,
+**Evidence, 7.0 rule set.** Millstone River at Blackwells Mills p08 (USGS ScienceBase, SWE-ELM 2 s fixed step,
 area `nearBlackwells`, no precipitation), the first 0.5 h compiled by one-core HEC-RAS 7.0.2:
 
 | Pair (native against native) | Stepping | Datasets | Bitwise |
@@ -593,6 +593,29 @@ area `nearBlackwells`, no precipitation), the first 0.5 h compiled by one-core H
 
 The published plan stays refused for its same-mesh weir-equation overflow under SWE-ELM
 (`geometry.same_mesh_connection`; see [known-gaps.md](known-gaps.md)).
+
+**Evidence, 6.6 rule set.** Chippewa_2D p02 from the HEC-RAS 6.6 example projects (diffusion wave,
+354 cells, sediment off, no precipitation, the first 4 h, 2-minute output), one-core HEC-RAS 6.6. The
+layer has the classes of `pi_a_m2` [above](#fixture-and-results), and 10 percent in every other class:
+126 cells at 0, 4 at 100 and 224 between. HEC-RAS 6.6 computed the property tables of both plans of a
+pair, with and without the % Impervious association:
+
+| Pair (native against native) | Stepping | Datasets | Bitwise |
+|---|---|---:|---:|
+| with the layer / without it | fixed 2 min | 84 | 84 |
+| with the layer / without it | Courant (1.5 / 0.45) | 123 | 123 |
+
+Under the 6.6 rule set the engine runs both plans with the layer without an opt-in, and its results are
+bitwise those of the plans without the layer. With faer, one thread, on Windows with the Rust math
+library, `harness/compare.py` grades them L2 against their own 6.6 natives:
+
+| Stepping | Bitwise datasets | Water surface, max | Flow, relative | Volume gap (% of inflow) | Wet/dry disagreements |
+|---|---:|---:|---:|---:|---:|
+| fixed 2 min | 60/84 | 6.1e-05 ft | 1.1e-07 | 1.2e-09 | 0 |
+| Courant (1.5 / 0.45) | 79/123 | 6.1e-05 ft | 1.1e-07 | 1.8e-09 | 0 |
+
+The plans without the layer have the same grades, so the differences are those of the base plan
+([6.6 qualification](rulesets.md#66-qualification-on-2026-12-26)).
 
 ## Scope guard
 

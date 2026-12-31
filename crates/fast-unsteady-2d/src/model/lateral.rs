@@ -13,7 +13,11 @@ use fast_unsteady_fd1d::{
     Refusal, engine::Engine, lateral_mesh::LateralMesh, model::Model as River,
 };
 use fast_unsteady_linalg::LinearSolver;
-use fast_unsteady_results::{BreachStart, time::axis, twod::DssIntervals};
+use fast_unsteady_results::{
+    BreachStart,
+    time::{Instant, axis_within},
+    twod::DssIntervals,
+};
 use results::{LateralOutputMap, LateralSeries, wetted_weir_faces};
 
 /// A single reach and one or more meshes linked by broad-crested lateral structures. The
@@ -159,6 +163,13 @@ impl LateralCoupledModel {
         self.mesh.geometry.areas.len()
     }
 
+    /// Shorten both the 1D reach and the 2D mesh window to `end`.
+    pub fn cap_window(&mut self, bundle: &Bundle, end: Instant) -> Result<(), String> {
+        self.river.cap_window(bundle, end)?;
+        self.mesh.end = end;
+        Ok(())
+    }
+
     /// Sample each lateral's receiving cells from the stages of its own area.
     fn sample_all(
         &self,
@@ -196,7 +207,7 @@ impl LateralCoupledModel {
     ) -> Result<LateralCoupledOutput, String> {
         crate::volume_balance::refuse("a plan that couples a 2D area to a 1D reach")?;
         let model = &self.mesh;
-        let times = axis(model.start, model.end, model.output_seconds)?;
+        let times = axis_within(model.start, model.end, model.output_seconds)?;
         let workers = super::worker_pool(threads)?;
         let count = model.geometry.areas.len();
         let mut areas = Vec::with_capacity(count);

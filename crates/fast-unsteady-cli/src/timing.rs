@@ -19,6 +19,31 @@ pub struct Outside {
     pub encode_write_s: f64,
 }
 
+/// Uniform 5-field benchmark timing summary for the `solve` JSON report.
+///
+/// Any phase that could not be measured is `None` (serialized as JSON `null`, never `0.0`).
+/// `total_s` is measured independently end-to-end rather than summed from the sub-phases.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenchmarkTimings {
+    pub read_s: Option<f64>,
+    pub setup_s: Option<f64>,
+    pub solve_s: Option<f64>,
+    pub write_s: Option<f64>,
+    pub total_s: f64,
+}
+
+/// The additive `timings` object of every `solve` JSON report.
+pub fn benchmark_report(t: &BenchmarkTimings) -> Value {
+    let finite_nonneg = |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| x.max(0.0));
+    json!({
+        "read_s": finite_nonneg(t.read_s),
+        "setup_s": finite_nonneg(t.setup_s),
+        "solve_s": finite_nonneg(t.solve_s),
+        "write_s": finite_nonneg(t.write_s),
+        "total_s": if t.total_s.is_finite() { t.total_s.max(0.0) } else { 0.0 },
+    })
+}
+
 /// The `timing` object. Its parts do not overlap, and `other_s` is what they leave of `total_s`.
 /// An engine that does not mark its time loop has `loop_s` null and its time in
 /// `engine_unsplit_s`.
@@ -97,6 +122,7 @@ mod tests {
             teardown: 0.25,
             result_tree: 0.5,
             steps: 360,
+            loop_timed: true,
         };
         let timing = report(&phases, 14.0, &OUTSIDE);
         assert_eq!(timing["other_s"], json!(1.0));
@@ -106,6 +132,35 @@ mod tests {
             .filter_map(|(_, seconds)| seconds.as_f64())
             .sum();
         assert_eq!(sum, 14.0);
+    }
+
+    #[test]
+    fn benchmark_timings_preserves_null_for_unmeasured_phases_and_keeps_total_independent() {
+        let measured = benchmark_report(&BenchmarkTimings {
+            read_s: Some(0.1),
+            setup_s: Some(0.2),
+            solve_s: Some(1.5),
+            write_s: Some(0.3),
+            total_s: 2.5,
+        });
+        assert_eq!(measured["read_s"], json!(0.1));
+        assert_eq!(measured["setup_s"], json!(0.2));
+        assert_eq!(measured["solve_s"], json!(1.5));
+        assert_eq!(measured["write_s"], json!(0.3));
+        assert_eq!(measured["total_s"], json!(2.5));
+
+        let unmeasured = benchmark_report(&BenchmarkTimings {
+            read_s: Some(0.1),
+            setup_s: None,
+            solve_s: None,
+            write_s: Some(0.2),
+            total_s: 0.35,
+        });
+        assert_eq!(unmeasured["read_s"], json!(0.1));
+        assert!(unmeasured["setup_s"].is_null());
+        assert!(unmeasured["solve_s"].is_null());
+        assert_eq!(unmeasured["write_s"], json!(0.2));
+        assert_eq!(unmeasured["total_s"], json!(0.35));
     }
 
     #[test]

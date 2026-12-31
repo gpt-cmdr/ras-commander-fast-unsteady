@@ -40,6 +40,15 @@ impl Ended {
         matches!(self.code, Some(0 | 4))
     }
 
+    fn refused_features(&self) -> Vec<&Value> {
+        self.report["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["support"] == "refused")
+            .collect()
+    }
+
     /// The key it was refused with, `null` for none.
     fn refusal(&self) -> &Value {
         let batch = &self.report["solve_ensemble"];
@@ -81,6 +90,73 @@ fn solve(plan: &Path, out: &Path, more: &[&str], settings: Settings) -> Ended {
 fn difference(a: &Path, b: &Path) -> Option<String> {
     let (a, b) = (H5::open(a).unwrap(), H5::open(b).unwrap());
     a.difference(&b, "Results").unwrap()
+}
+
+#[test]
+fn a_rejected_2d_model_reports_the_missing_dataset_once() {
+    let scratch = Scratch::new("rejected-bridge");
+    let mut file = plan(&wave(500.0));
+    channel::bridge_without_samples(&mut file);
+    file.datasets.push(compound_strings_dataset(
+        "Geometry/Land Cover (Manning's n)/Attributes",
+        &[("Name", 16)],
+        &[vec!["Region".into()]],
+    ));
+    let hdf = write_plan(&scratch.path("plan"), &file);
+    let flags = ["--allow-unqualified-feature", "geometry.2d_bridges"];
+    let args = ["capabilities", text(&hdf), "--solver", "faer"];
+    // A probe can reach the reader by admitting the bridge. It cannot establish
+    // that the missing model would handle the other features.
+    let before = run(&[&args[..], &["--qualified-only"]].concat(), &[]);
+    assert_eq!(before.code, Some(3));
+    assert_eq!(
+        before.report["opt_in"]["admits"],
+        json!({"geometry.2d_bridges": ["geometry.2d_bridges"]})
+    );
+
+    let caps = run(&[&args[..], &flags].concat(), &[]);
+    assert_eq!(caps.code, Some(3), "{}", caps.report);
+    assert_eq!(caps.report["verdict"], "refused");
+    let refused = caps.refused_features();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["key"], "route.model_rejected");
+    assert_eq!(
+        refused[0]["detail"],
+        "2d_diffusion_wave: missing dataset Geometry/Structures/2DBR US Cells"
+    );
+    assert!(!caps.report.to_string().contains("this route was not built"));
+
+    let out = scratch.path("out.hdf");
+    let solved = solve(&hdf, &out, &flags, &[]);
+    assert_eq!(solved.code, Some(3));
+    assert_eq!(solved.report["verdict"], "refused");
+    assert_eq!(solved.report["output_written"], false);
+    assert!(!out.exists());
+    let refusals = solved.report["refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0]["key"], refused[0]["key"]);
+    assert_eq!(refusals[0]["detail"], refused[0]["detail"]);
+}
+
+#[test]
+fn an_unsupported_equation_set_still_refuses_the_plan_before_building() {
+    let scratch = Scratch::new("unsupported-equation");
+    let mut file = plan(&wave(500.0));
+    channel::set(
+        &mut file,
+        channel::PARAMETERS,
+        channel::text_attr("2D Equation Set", "Unknown"),
+    );
+    let hdf = write_plan(&scratch.path("plan"), &file);
+    let caps = run(&["capabilities", text(&hdf), "--solver", "faer"], &[]);
+    assert_eq!(caps.code, Some(3));
+    let keys: Vec<_> = caps
+        .refused_features()
+        .into_iter()
+        .map(|f| f["key"].as_str().unwrap())
+        .collect();
+    assert!(keys.contains(&"plan.2d_equation_set"), "{keys:?}");
+    assert!(!keys.contains(&"route.model_rejected"));
 }
 
 /// A run that starts inside its storm or leaves out warm-up steps is none of the plan. The probes

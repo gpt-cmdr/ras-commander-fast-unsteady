@@ -590,9 +590,9 @@ fn meteorology(h: &H5) -> Result<Meteorology> {
 /// `Calibration Regions` group of unsteady time series for them (volume, WSE statistics, perimeter
 /// and internal flows, roughness factor). The coupled 1D + 2D diffusion-wave path (for a dry
 /// mesh) and the 2D-only diffusion-wave path write it; the SWE-ELM path does under its opt-in.
-/// The bundle report refuses regions and the dispatcher converts the refusal on a route that
-/// writes them, so a plan whose route is refused for another reason still lists it. The regional
-/// Manning's n itself reaches the solver through the preprocessed cell and face values.
+/// The dispatcher converts this refusal on a route that writes the output and omits it if
+/// model construction fails with `route.model_rejected`. The regional Manning's n itself
+/// reaches the solver through the preprocessed cell and face values.
 const LAND_COVER_REGIONS: &str = "Geometry/Land Cover (Manning's n)/Attributes";
 
 fn calibration_region_refusal(regions: u64) -> Option<Feature> {
