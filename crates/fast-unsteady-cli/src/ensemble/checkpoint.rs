@@ -7,7 +7,7 @@
 //! complete campaign pack at any time, and it is removed when the final pack is published.
 
 use super::allocate_stage_path;
-use fast_unsteady_bundle::{Bundle, RUN_PRODUCT_GROUPS};
+use fast_unsteady_bundle::{Bundle, OpenOptions, RUN_PRODUCT_GROUPS};
 use fast_unsteady_h5::campaign::{CampaignPack, PackGeometry};
 use fast_unsteady_h5::flush::flush_staged_file;
 use fast_unsteady_h5::{Error, Result};
@@ -22,9 +22,11 @@ pub fn describe(
     pack: &mut CampaignPack,
     plan: &Path,
     x: Option<&str>,
+    options: OpenOptions,
     shared: Option<&str>,
 ) -> Result<()> {
-    let b = Bundle::open_shared(plan, x).map_err(|e| Error::new(e.to_string()))?;
+    let b = Bundle::open_shared_with_options(plan, x, options)
+        .map_err(|e| Error::new(e.to_string()))?;
     pack.root_attrs = fast_unsteady_h5::image::read_open_root_attributes(&b.h5.file)?;
     pack.geometry = if let Some(shared) = shared {
         PackGeometry::ExternalLink(shared.to_owned())
@@ -64,6 +66,7 @@ pub struct Checkpoints {
     stage_dir: Option<PathBuf>,
     /// The bundle's second input, as the storms give it.
     x: Option<String>,
+    options: OpenOptions,
     shared_geometry: Option<String>,
     state: Mutex<State>,
 }
@@ -81,6 +84,7 @@ impl Checkpoints {
         every: usize,
         stage_dir: Option<PathBuf>,
         x: Option<String>,
+        options: OpenOptions,
         shared_geometry: Option<String>,
     ) -> Self {
         Self {
@@ -88,6 +92,7 @@ impl Checkpoints {
             every,
             stage_dir,
             x,
+            options,
             shared_geometry,
             state: Mutex::default(),
         }
@@ -128,7 +133,7 @@ impl Checkpoints {
             }
             if !state.described {
                 let (x, shared) = (self.x.as_deref(), self.shared_geometry.as_deref());
-                describe(&mut pack, plan, x, shared)?;
+                describe(&mut pack, plan, x, self.options, shared)?;
                 state.described = true;
             }
             (pack.build_file()?, pack.storm_count())
@@ -223,7 +228,14 @@ mod tests {
         for staged in [false, true] {
             let dir = scratch(if staged { "staged" } else { "direct" });
             let stage_dir = staged.then(|| dir.join("stage"));
-            let checkpoints = Checkpoints::new(&dir.join("peaks.h5"), 2, stage_dir, None, None);
+            let checkpoints = Checkpoints::new(
+                &dir.join("peaks.h5"),
+                2,
+                stage_dir,
+                None,
+                OpenOptions::default(),
+                None,
+            );
             checkpoints.state().described = true; // no plan to read here
             let pack = Mutex::new(CampaignPack::new("test"));
             for (index, held) in [(3, None), (0, Some(vec![0, 3])), (2, Some(vec![0, 3]))] {
@@ -254,7 +266,14 @@ mod tests {
     #[test]
     fn a_failed_checkpoint_is_reported_and_keeps_the_storms() {
         let dir = scratch("failed");
-        let checkpoints = Checkpoints::new(&dir.join("none/peaks.h5"), 1, None, None, None);
+        let checkpoints = Checkpoints::new(
+            &dir.join("none/peaks.h5"),
+            1,
+            None,
+            None,
+            OpenOptions::default(),
+            None,
+        );
         checkpoints.state().described = true;
         let pack = Mutex::new(CampaignPack::new("test"));
         let (meta, areas) = storm(0);

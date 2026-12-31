@@ -29,7 +29,7 @@ pub(crate) mod cpu;
 use crate::provenance::{self, RunProvenance};
 use crate::solver_env::SettingRefusal;
 use fast_unsteady_2d::{step_stats, volume_balance};
-use fast_unsteady_bundle::{Bundle, pool::Pool};
+use fast_unsteady_bundle::{Bundle, OpenOptions, pool::Pool};
 #[cfg(feature = "gpu-amg")]
 use fast_unsteady_gpu_dw_cuda::SessionDevices;
 use fast_unsteady_h5::campaign::{AreaPeakRow, CampaignPack, StormMeta};
@@ -459,6 +459,12 @@ impl Request {
         self.rest.get(at + 1).map(String::as_str)
     }
 
+    fn open_options(&self) -> OpenOptions {
+        OpenOptions {
+            allow_sibling_execution_sidecar: self.rest.iter().any(|f| f == "--x-from-sibling-plan"),
+        }
+    }
+
     fn flag_value(&self, flag: &str) -> Option<&str> {
         let at = self.rest.iter().position(|a| a == flag)?;
         self.rest.get(at + 1).map(String::as_str)
@@ -674,7 +680,11 @@ fn preflight(req: &Request, pool: &Arc<Pool>) -> Result<(), String> {
         if opened.iter().any(|(p, _)| *p == plan.as_str()) {
             continue;
         }
-        let bundle = match Bundle::open_shared(Path::new(plan), req.geometry_token()) {
+        let bundle = match Bundle::open_shared_with_options(
+            Path::new(plan),
+            req.geometry_token(),
+            req.open_options(),
+        ) {
             Ok(bundle) => bundle,
             // A missing or malformed bundle fails its own solve. The other storms
             // can still produce a useful pack, as long as their meshes agree.
@@ -946,9 +956,13 @@ pub fn run(
     }
     let constants = if let Some(members) = &req.members {
         let _entered = pool.enter();
-        let prepared = Bundle::open_shared(Path::new(&req.plans[0]), req.geometry_token())
-            .map_err(|e| e.to_string())
-            .and_then(|bundle| members::prepare(&bundle, members));
+        let prepared = Bundle::open_shared_with_options(
+            Path::new(&req.plans[0]),
+            req.geometry_token(),
+            req.open_options(),
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|bundle| members::prepare(&bundle, members));
         match prepared {
             Ok(values) => values,
             Err(e) => {
@@ -1018,6 +1032,7 @@ pub fn run(
                 req.campaign_checkpoint,
                 effective_stage_dir.clone(),
                 req.geometry_token().map(str::to_owned),
+                req.open_options(),
                 req.flag_value("--shared-geometry").map(str::to_owned),
             ))
         }),
@@ -1209,6 +1224,7 @@ pub fn run(
                 &mut pack,
                 Path::new(&req.plans[first]),
                 req.geometry_token(),
+                req.open_options(),
                 req.flag_value("--shared-geometry"),
             )?;
             if let Some(ref sdir) = effective_stage_dir {

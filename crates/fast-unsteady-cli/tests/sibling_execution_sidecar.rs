@@ -602,3 +602,115 @@ fn pool_network_key_excludes_out_of_system_laterals_with_zero_storage_areas() {
         rep_sa.features
     );
 }
+
+/// An admitted sidecar must be used for all opens of a storm, including manifest
+/// preparation, mesh comparison and pack geometry.
+#[test]
+fn sibling_x_reaches_ensemble_members() {
+    let scratch = Scratch::new("sibling-members");
+    let plan =
+        write_channel_with_sibling_x(&scratch.path("in"), RELEASE_70, "SIBLING", FAKE_TWO_XS, 3);
+    let manifest = scratch.path("members.json");
+    std::fs::write(
+        &manifest,
+        r#"{"members":[{"id":"a","stages":{"Out":100.0}}]}"#,
+    )
+    .unwrap();
+    let dir = scratch.path("results");
+    let run = |flags: &[&str]| {
+        common::cli()
+            .args([
+                "solve-ensemble",
+                text(&plan),
+                "--manifest",
+                text(&manifest),
+                "--out-dir",
+                text(&dir),
+                "--solver",
+                "faer",
+                "--x",
+                "01",
+            ])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let file = dir.join("storm-0.hdf");
+    assert_eq!(run(&[]).status.code(), Some(2));
+    assert!(!file.exists());
+    let result = run(&["--x-from-sibling-plan"]);
+    assert!(matches!(result.status.code(), Some(0 | 4)), "{result:?}");
+    let h = H5::open(&file).unwrap();
+    let attrs = h.attrs("Results/Unsteady").unwrap();
+    let p: Value =
+        serde_json::from_str(attrs["Fast Unsteady Provenance"].as_text().unwrap()).unwrap();
+    assert_eq!(p["member"]["id"], "a");
+    assert_eq!(p["member"]["stages"]["Out"], 100.0);
+    assert_eq!(
+        p["sibling_execution_sidecar"]["sidecar_short_id"],
+        "SIBLING"
+    );
+    assert_eq!(p["accuracy_tier"], "unqualified");
+    assert!(
+        p["unqualified_features_used"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == SIBLING_KEY)
+    );
+}
+
+#[test]
+fn sibling_x_reaches_ensemble_mesh_comparison() {
+    let scratch = Scratch::new("sibling-bundles");
+    let a = write_channel_with_sibling_x(&scratch.path("a"), RELEASE_70, "SIBLING", FAKE_TWO_XS, 3);
+    let b = write_channel_with_sibling_x(&scratch.path("b"), RELEASE_70, "CHANNEL", FAKE_TWO_XS, 3);
+    let dir = scratch.path("results");
+    let result = common::cli()
+        .args([
+            "solve-ensemble",
+            "--bundles",
+            &format!("{},{}", text(&a), text(&b)),
+            "--out-dir",
+            text(&dir),
+            "--solver",
+            "faer",
+            "--x-from-sibling-plan",
+        ])
+        .output()
+        .unwrap();
+    assert!(matches!(result.status.code(), Some(0 | 4)), "{result:?}");
+    assert!(dir.join("storm-0.hdf").is_file() && dir.join("storm-1.hdf").is_file());
+}
+
+#[test]
+fn sibling_x_reaches_pack_geometry_and_checkpoint() {
+    let scratch = Scratch::new("sibling-pack");
+    let plan =
+        write_channel_with_sibling_x(&scratch.path("in"), RELEASE_70, "SIBLING", FAKE_TWO_XS, 3);
+    let pack = scratch.path("result.h5");
+    let dir = scratch.path("results");
+    let result = common::cli()
+        .args([
+            "solve-ensemble",
+            text(&plan),
+            "--rain-scales",
+            "1",
+            "--campaign-pack",
+            text(&pack),
+            "--output-profile",
+            "envelope-only",
+            "--campaign-checkpoint",
+            "1",
+            "--out-dir",
+            text(&dir),
+            "--solver",
+            "faer",
+            "--x-from-sibling-plan",
+        ])
+        .output()
+        .unwrap();
+    assert!(matches!(result.status.code(), Some(0 | 4)), "{result:?}");
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("invalid bundle"));
+    assert!(pack.is_file());
+}

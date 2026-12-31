@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-2d"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "crc32fast",
  "memmap2",
@@ -1045,11 +1045,11 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-accel-abi"
-version = "0.7.0"
+version = "0.7.1"
 
 [[package]]
 name = "ras-commander-fast-unsteady-bundle"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "hdf5-reader",
  "memmap2",
@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "hdf5-reader",
  "libc",
@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-fd1d"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "criterion",
  "ras-commander-fast-unsteady-bundle",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-fv1d"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ras-commander-fast-unsteady-bundle",
  "ras-commander-fast-unsteady-fd1d",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-gpu-dw-cuda"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ras-commander-fast-unsteady-accel-abi",
  "ras-commander-fast-unsteady-linalg",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-h5"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "flate2",
  "hdf5-reader",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-linalg"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "faer-fast",
  "rayon",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-results"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ras-commander-fast-unsteady-bundle",
  "ras-commander-fast-unsteady-h5",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-unsteady-swe-mode2"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ras-commander-fast-unsteady-bundle",
  "ras-commander-fast-unsteady-h5",
