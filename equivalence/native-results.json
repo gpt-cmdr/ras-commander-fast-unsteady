@@ -4847,6 +4847,201 @@
     }
    ],
    "note": "Reference output digest matched the retained PERF-1 comparison."
+  },
+  {
+   "row": 282,
+   "project": "Chippewa_2D (area rain, zero ramp, DW, pool, fixed)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d324b13b4f9da91eea339549c17d9534f78cc759b9862029d3ce76f39dc976dd",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 283,
+   "project": "Chippewa_2D (area rain, zero ramp, DW, pool, Courant)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "8740ec5c0f475d61f1b8b2f17538f9fe826ad6a8eaf91c8e6867750cbe929934",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 284,
+   "project": "Chippewa_2D (area rain, zero ramp, DW, dry, fixed)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "1ccf5d5a9e14f721cc5beae0394a3330898a91ee20d1179eff4cf3989786ed78",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 285,
+   "project": "Chippewa_2D (area rain, zero ramp, DW, dry, Courant)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "a8725e99b572feda0cacd7d87aa8505465a1311d7330c86329c06c4cdd102bb4",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 286,
+   "project": "Chippewa_2D (area rain, zero ramp, DW, pool, CN, fixed)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "20a7136530b917932d0816cda1538b60fd97e5aac33be83438e22a6dfe1326a1",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 287,
+   "project": "Chippewa_2D (area rain, zero ramp, DW, pool, CN, Courant)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "848552c5dcecafa006ca1822596f1cc7ed7d6f90dc2e03ab78afa54cf58ab749",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 288,
+   "project": "Chippewa_2D (area rain, zero ramp, DW, pool, withdrawal, fixed)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "0982f8ced10e153b20aaa9de3fa9d123f0854e5f74e80073f4f1a99baa10adab",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 289,
+   "project": "Chippewa_2D (area rain, zero ramp, DW, pool, withdrawal, Courant)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "cb8fe2e31d475c3098bdf3b1ba3d66e6c0bcd8a59673bd9a7ddfbff347f3694a",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 290,
+   "project": "Chippewa_2D (area rain, zero ramp, SWE-ELM, pool, fixed)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f4b558e2fe6f3281d66e583d89c1e785f69e566ac4fb379117dc021b233b68e6",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 291,
+   "project": "Chippewa_2D (area rain, zero ramp, SWE-ELM, pool, Courant)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "d445c99de6851024ef821d932f96f36c1fa17bbfabd8a856d914f873dc65f6fc",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 292,
+   "project": "Chippewa_2D (area rain, zero ramp, SWE-ELM, dry, fixed)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "38b438560c1116ae9cce287955e40ca1c7c24b9547c2eb67b6df7608360743a6",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 293,
+   "project": "Chippewa_2D (area rain, zero ramp, SWE-ELM, dry, Courant)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "469581de82a5db07dda0ca0c2210481208d18a6945a8c9b484fc8fb00b736cb8",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 294,
+   "project": "Chippewa_2D (area rain, SWE-ELM, stage-flooded outlet, fixed)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "4a31940e1a27f9f3ee3df5c4a15849aeca4294f42a773d2df3345cca5b2efcf2",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
   }
  ]
 }

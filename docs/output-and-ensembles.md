@@ -60,6 +60,52 @@ and several scales, the default output is the summary. `--events ndjson` emits o
 per line. A provisional `staged` event reports local bytes. Use each final receipt and its exit
 code to confirm delivery. Exit 4 indicates computed output with named omissions.
 
+## Vary boundary conditions on one plan
+
+```text
+fast-unsteady solve-ensemble Channel.p01.tmp.hdf --manifest members.json --out-dir runs --solver faer --threads 1
+```
+
+With a positional plan, `--manifest` takes one JSON object with a `members` list. For example,
+these two runs change the split between two inlets. The first keeps the plan's outlet. The
+second imposes a water-surface elevation at that outlet.
+
+```json
+{
+  "members": [
+    {"id": "q50", "flows": {"inflow_north": 250, "inflow_east": 125}},
+    {"id": "q100", "flows": {"inflow_north": 380, "inflow_east": 160},
+     "stages": {"outlet_south": 100.5}}
+  ]
+}
+```
+
+- Give 1 to 64 members. Each `id` must be unique ignoring ASCII case and contain 1 to 128
+  ASCII letters, digits, underscores or hyphens. Windows device names are reserved.
+- Both maps are optional. Omit a line to keep its original hydrograph or normal depth.
+  Use the exact, case-sensitive BC line name. Each name must identify one active 2D line
+  and occur only once per member. Unknown fields, ambiguous names and invalid values stop
+  the batch before any member writes a result.
+- `flows` gives absolute, nonnegative discharge for Flow Hydrograph lines, including internal
+  inflows on plans admitted for them. The energy slope and face or cell mapping stay in effect.
+- `stages` gives water-surface elevation on external outlets. It replaces Normal Depth with
+  a Stage Hydrograph with Use Initial Stage enabled. On an existing Stage Hydrograph the
+  plan's Use Initial Stage setting stays in effect.
+- Use the plan's units (cfs and ft, or m³/s and m). Values round to the same float32
+  ordinates as plan hydrographs. They apply from time zero, including the plan's normal
+  initialization and warm-up rules. The solver and its usual admission checks still apply.
+- Use a standalone 2D plan. The ensemble shares the plan and geometry across CPU or GPU
+  workers. Omit `--bundles`, `--rain-scales` and `--correct-bc-node-index` (the correction
+  requires a private copy of the plan). Without a positional plan, `--manifest` still takes
+  a list of plan paths or `{"storms":[{"plan":"Channel.p01.tmp.hdf","rain_scale":2}]}`
+  with paths relative to the manifest.
+
+Outputs keep the input order and zero-based names `storm-0.hdf`, `storm-1.hdf`, and so on.
+Match the member in `solve_ensemble.per_storm[].member` to each receipt's `provenance.member`.
+Full results keep the original plan as their input template. The `Fast Unsteady Provenance`
+attribute of `Results/Unsteady` records the member and its overrides. For a campaign pack,
+keep the summary with the pack to associate rows with member IDs and overrides.
+
 ## Times and work in a receipt
 
 `total_s` is the wall time of the solve from the start of the process, or of the storm in an

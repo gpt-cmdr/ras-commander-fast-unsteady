@@ -931,6 +931,7 @@ pub fn run(args: &[String], solve: fn(&[String]) -> ExitCode, warning: ExitCode)
         cpu: None,
         plans: vec![String::new(); tasks.len()],
         scales: vec![None; tasks.len()],
+        members: None,
         out_dir: PathBuf::new(),
         concurrent: jobs > 1,
         cluster_storms: false,

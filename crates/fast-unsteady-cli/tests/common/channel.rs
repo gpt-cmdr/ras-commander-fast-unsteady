@@ -672,6 +672,21 @@ pub fn terraces(file: &mut File) {
     ]);
 }
 
+/// Two hours of area-wide rain, 3 inches in the first hour and 1.5 in the second.
+pub fn area_rain(file: &mut File) {
+    file.datasets.push(f32_dataset(
+        "Event Conditions/Unsteady/Boundary Conditions/Precipitation Hydrographs/2D: Mesh",
+        &[3, 2],
+        &[0., 0., 1. / 24., 3., 2. / 24., 1.5],
+        vec![
+            attr_str("Data Type", "PER-CUM"),
+            attr_str("2D Flow Area", "Mesh"),
+            attr_str("Interval", "Days"),
+            attr_str("Start Date", "01JAN2020 00:00:00"),
+        ],
+    ));
+}
+
 /// Lets the Courant number choose the time step.
 pub fn courant(file: &mut File) {
     let method = "Representative Length/Velocity";

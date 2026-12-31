@@ -30,7 +30,7 @@ use crate::reference_output::Samples;
 use crate::volume_balance::VolumeBalance;
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_linalg::LinearSolver;
-use fast_unsteady_results::twod::{AreaIteration, DssIntervals};
+use fast_unsteady_results::twod::DssIntervals;
 use rayon::ThreadPool;
 use std::sync::Arc;
 
@@ -94,11 +94,7 @@ fn record_adaptive(
         true,
         initial,
         None,
-        if initial {
-            LineRules::courant_start(model)
-        } else {
-            LineRules::default()
-        },
+        LineRules::courant(model, initial),
     );
     record_reference(output, model, engine, initial, false, true);
     move_hydrograph_row_to_adaptive(output, courant)
@@ -166,7 +162,7 @@ pub(crate) fn run(
         boundaries,
         make_solver(false),
         make_solver(true),
-        super::step::off_centred_start(first_step_theta(model), area, boundaries),
+        super::model::starting_state(model)?,
         setup.step.theta != 1.0 || unconnected_warmup(model),
     )?;
     if model.corrections.si_swe_gravity {
@@ -205,7 +201,7 @@ pub(crate) fn run(
     let area_warmup = crate::model::area_warmup_steps(setup.warm_seconds, warm.seconds);
     let warm_steps = area_warmup + model.connection_warmup_steps;
     let ramp_hours = crate::model::ramp_hours(setup.warm_seconds, setup.ramp_fraction);
-    let mut diagnostic = AreaIteration::default();
+    let mut diagnostic = super::model::initial_iteration(model);
     let mut rain = model.precipitation.as_ref().map(|forcing| {
         let mut r = RainRun::new(area, forcing, model.infiltration[0].as_deref());
         r.set_workers(workers.clone());
@@ -263,9 +259,10 @@ pub(crate) fn run(
     };
     // HEC-RAS 7.0.2 forms the SWE-ELM face Courant number from the mean of the velocities at the
     // two ends of the step (1.1M-cell coastal plan, theta 0.6: exactly half of the new velocity's
-    // number on a face that starts from rest; Chippewa_2D p02, theta 1). With theta 1 the
-    // qualified form keeps the new velocity, whose results are graded and stay as they were.
-    let mean_velocity = engine.theta != 1.0;
+    // number on a face that starts from rest; Chippewa_2D p02, theta 1). The unramped area
+    // inflow also uses the mean at theta one. Other theta-one plans retain
+    // their graded end velocity.
+    let mean_velocity = engine.theta != 1.0 || model.unramped_area_flow;
     let mut prior_velocity = vec![0.0; if mean_velocity { faces } else { 0 }];
     let mut area_courant = (0.0_f32, 0_i32);
     let mut ticks = 0_i64;
@@ -273,10 +270,15 @@ pub(crate) fn run(
     let mut row = 0_usize;
     // The step written beside a row: the warmup step on the first rows of a run that warms up,
     // else the starting step; then the step just taken.
+    // On the unramped rain start only the mesh reports the configured interval.
+    // The output time axes carry the first interval chosen by the Courant clock.
+    let first_interval = clock.next_seconds() as f32;
     let mut accepted_step = if warm_steps > 0 {
         warm.seconds as f32
+    } else if model.unramped_area_flow {
+        setup.step.seconds as f32
     } else {
-        clock.next_seconds() as f32
+        first_interval
     };
     let mut next_instant = 0_usize;
     let mut next_profile = 0_usize;
@@ -304,8 +306,8 @@ pub(crate) fn run(
         area_courant,
     )?;
     copy_adaptive_row_to_fixed(&mut output, 0)?;
-    push_adaptive_row(&mut out, 0, 0.0, start_day, clock.next_seconds() as f32);
-    push_profile_row(&mut out, 0.0, start_day, clock.next_seconds() as f32);
+    push_adaptive_row(&mut out, 0, 0.0, start_day, first_interval);
+    push_profile_row(&mut out, 0.0, start_day, first_interval);
     out.hydrograph_times.push(model.start);
     out.hydrograph_rows.push(0);
     next_instant += 1;
@@ -422,8 +424,14 @@ pub(crate) fn run(
                 // The face Courant numbers of the accepted state, the summary record and the ladder.
                 let day = (span.end as f32) / 24.0;
                 if mean_velocity {
-                    for (velocity, &new) in prior_velocity.iter_mut().zip(engine.output_velocity())
-                    {
+                    // The new velocity is the sweep's, before the boundary report replaces
+                    // the normal-depth velocity by the quotient it carries into the next step.
+                    let new_velocity = if model.unramped_area_flow {
+                        &engine.state().normal_velocity[..]
+                    } else {
+                        engine.output_velocity()
+                    };
+                    for (velocity, &new) in prior_velocity.iter_mut().zip(new_velocity) {
                         *velocity = super::step::mean_velocity(0.5, new, *velocity);
                     }
                 }
@@ -557,11 +565,7 @@ pub(crate) fn run(
             false,
             row == 0,
             None,
-            if row == 0 {
-                LineRules::courant_start(model)
-            } else {
-                LineRules::default()
-            },
+            LineRules::courant(model, row == 0),
         );
         record_reference(&mut output, model, &engine, row == 0, true, false);
         if let Some(last) = output.computations.last_mut() {
@@ -572,7 +576,12 @@ pub(crate) fn run(
         }
         out.base_times.push(output_time);
         out.base_rows.push(row);
-        out.base_steps.push(accepted_step);
+        out.base_steps
+            .push(if row == 0 && model.unramped_area_flow {
+                first_interval
+            } else {
+                accepted_step
+            });
     }
     crate::step_stats::finish()?;
     if adaptive_written.contains(&false) {
