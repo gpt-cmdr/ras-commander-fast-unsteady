@@ -77,6 +77,8 @@ pub struct FaceForcing<'a> {
     next_flow_face_stages: Vec<f32>,
     connection_velocities: Vec<(usize, f32)>,
     normal_depth_flows: Vec<(usize, f64)>,
+    /// Only until the first hydraulic update, for the initial boundary and mesh reports.
+    unramped_area_flow: bool,
     /// Per face, the position of its first entry in `connection_velocities` (perf/2d-analysis:
     /// replaces a linear search per face and step; `NO_SLOT` when absent).
     connection_slot: Vec<u32>,
@@ -292,6 +294,7 @@ impl<'a> FaceForcing<'a> {
             flow_face_stages,
             connection_velocities: Vec::new(),
             normal_depth_flows: Vec::new(),
+            unramped_area_flow: false,
             connection_slot: vec![NO_SLOT; n],
             normal_depth_slot: vec![NO_SLOT; n],
             withdrawals: Vec::new(),
@@ -657,6 +660,7 @@ impl<'a> FaceForcing<'a> {
         }
         self.connection_velocities.clear();
         self.normal_depth_flows.clear();
+        self.unramped_area_flow = false;
         self.withdrawals.clear();
         self.connection_requests.clear();
         self.withdrawing.fill(false);
@@ -1288,6 +1292,8 @@ impl<'a> FaceForcing<'a> {
                 None if discharge == 0.0 => f64::from(discharge as f32),
                 None => self.velocity(face, discharge),
             },
+            // Before the first sweep, even a wet interior face reports positive zero.
+            FaceTerm::Interior { .. } if self.unramped_area_flow && discharge == 0.0 => 0.0,
             FaceTerm::Interior { .. } if area < 0.0 => discharge / area,
             FaceTerm::Interior { conductance } if conductance > 0.0 && discharge == 0.0 => -0.0,
             // The starting state reports a still closed face as +0; later rows keep the sign
@@ -1341,6 +1347,7 @@ impl<'a> FaceForcing<'a> {
                 // adding +0 turns -0 into +0 and changes nothing else. Static-confirmed, ungraded.
                 None => (discharge + 0.0) as f32,
             },
+            FaceTerm::Interior { .. } if self.unramped_area_flow && discharge == 0.0 => 0.0,
             FaceTerm::Interior { conductance } if conductance > 0.0 && discharge == 0.0 => -0.0,
             FaceTerm::Closed => velocity * self.flow_area[face] as f32,
             _ => discharge as f32,
@@ -1607,6 +1614,16 @@ impl<'a> FaceForcing<'a> {
         (line_stage, samples)
     }
 
+    /// At time zero an unramped area has not discharged through its normal-depth outlets,
+    /// even with water above the face invert (Chippewa_2D p02, 7.0.2). Only clear the
+    /// reported flows. The first step computes its own boundary terms and reports.
+    pub(crate) fn prepare_unramped_area_flow(&mut self) {
+        self.unramped_area_flow = true;
+        for (_, flow) in &mut self.normal_depth_flows {
+            *flow = 0.0;
+        }
+    }
+
     /// Whether boundary line `line_index` is a normal-depth line.
     pub(crate) fn is_normal_depth_line(&self, line_index: usize) -> bool {
         matches!(
@@ -1616,7 +1633,7 @@ impl<'a> FaceForcing<'a> {
     }
 
     /// Write into `discharge` the faces of every imposed-flow line whose hydrograph starts
-    /// above zero: that start value, unramped, split over the line at `stage` as a step
+    /// away from zero: that start value, unramped, split over the line at `stage` as a step
     /// splits it. The forcing state does not change. Faces of other lines keep their value.
     pub(crate) fn unramped_start_flows(
         &self,
@@ -1632,7 +1649,7 @@ impl<'a> FaceForcing<'a> {
                 continue;
             };
             let flow = sampled_flow(series, 0.0, 1.0, None);
-            if flow <= 0.0 {
+            if flow == 0.0 || (flow < 0.0 && !self.unramped_area_flow) {
                 continue;
             }
             let previous = self.flow_stages[line_index];
@@ -1649,11 +1666,11 @@ impl<'a> FaceForcing<'a> {
         Ok(())
     }
 
-    /// First-row stages of imposed-flow, dry normal-depth and unapplied stage lines in an area that has taken no
+    /// First-row stages of imposed-flow, normal-depth and unapplied stage lines in an area that has taken no
     /// step: each face at its initial cell stage, before stage-line flooding (written into
     /// `samples`), and the line at its lowest face stage (returned). `None`, leaving `samples`
-    /// alone, for any other line kind and for a withdrawing line. Dry normal-depth faces
-    /// report their inverts with no discharge.
+    /// alone, for any other line kind. Normal-depth faces report the pool level floored
+    /// at their inverts, with no discharge.
     ///
     /// A stage line that does not use its initial stage is not applied yet either: its faces
     /// report the cell stage raised to the face invert ([`Self::unapplied_stage_faces`]).
@@ -1674,11 +1691,16 @@ impl<'a> FaceForcing<'a> {
         let mesh = &self.area.mesh;
         // An initially dry normal-depth line has no applied flow yet. An initial stage
         // elsewhere may already have flooded its cells (a 1.13M-cell estuary plan).
-        if initial == InitialFaces::Dry && self.is_normal_depth_line(line_index) {
+        if self.is_normal_depth_line(line_index) {
+            let level = match initial {
+                InitialFaces::Dry => f32::NEG_INFINITY,
+                InitialFaces::Pool(level) if self.unramped_area_flow => level,
+                _ => return None,
+            };
             for (row, entry) in samples.iter_mut().zip(&self.boundaries[line_index].faces) {
-                *row = [mesh.faces[entry.index].minimum_elevation, 0.0];
+                *row = [level.max(mesh.faces[entry.index].minimum_elevation), 0.0];
             }
-            return Some(normal_depth_line_stage(samples, false));
+            return Some(lowest_stage(samples));
         }
         let line = &self.boundaries[line_index];
         if let BoundaryKind::Stage {
@@ -1696,15 +1718,18 @@ impl<'a> FaceForcing<'a> {
             let (cell, _) = mesh.boundary_cell(face).unwrap();
             match initial {
                 InitialFaces::Pool(level) => level.max(mesh.cells[cell].minimum_elevation),
-                _ => stage[cell] as f32,
+                // An initially dry cell has not yet received the stage-line flood on
+                // this row, even when its first reported water surface already has.
+                InitialFaces::Dry => mesh.cells[cell].minimum_elevation,
+                InitialFaces::State => stage[cell] as f32,
             }
         })
     }
 
     /// The stages of a flow-hydrograph line on the first output row of a prior-water-surface
     /// start: each face at `face_stage` of its index (written into `samples`), and the line at
-    /// its lowest face stage (returned). `None`, leaving `samples` alone, for any other line kind
-    /// and for a withdrawing line.
+    /// its lowest face stage (returned). Only the unramped area rain start also uses
+    /// this rule for a prescribed withdrawal.
     pub(crate) fn flow_line_stages_at(
         &self,
         line_index: usize,
@@ -1712,7 +1737,9 @@ impl<'a> FaceForcing<'a> {
         face_stage: impl Fn(usize) -> f32,
     ) -> Option<f32> {
         let line = &self.boundaries[line_index];
-        if !matches!(&line.kind, BoundaryKind::Flow { .. }) || self.withdrawing[line_index] {
+        if !matches!(&line.kind, BoundaryKind::Flow { .. })
+            || (self.withdrawing[line_index] && !self.unramped_area_flow)
+        {
             return None;
         }
         for (row, entry) in samples.iter_mut().zip(&line.faces) {
@@ -1741,7 +1768,11 @@ impl<'a> FaceForcing<'a> {
                 FlowRow::Zero => 0.0,
                 FlowRow::Start {
                     dry_face_positive: true,
-                } if outward == 0.0 => 0.0,
+                } if outward == 0.0
+                    && !(self.unramped_area_flow && self.withdrawing[line_index]) =>
+                {
+                    0.0
+                }
                 _ if outward == 0.0 => -0.0,
                 _ => -outward,
             };
@@ -3368,6 +3399,10 @@ pub(crate) mod tests {
             forcing.unstepped_line_stages(0, &stage, InitialFaces::Pool(100.25), &mut samples);
         assert_eq!(lowest, Some(100.25));
         assert_eq!(samples, [[100.25, 0.0], [100.5, 0.0]]);
+        let lowest = forcing.unstepped_line_stages(0, &stage, InitialFaces::Dry, &mut samples);
+        let beds = [0, 1].map(|i| area.mesh.cells[i].minimum_elevation);
+        assert_eq!(lowest, Some(beds[0].min(beds[1])));
+        assert_eq!(samples, beds.map(|z| [z, 0.0]));
     }
 
     #[test]

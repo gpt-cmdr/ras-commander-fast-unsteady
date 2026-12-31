@@ -23,6 +23,8 @@
 //! storms of all devices share the one host copy of the plan.
 
 mod checkpoint;
+mod members;
+pub(crate) use members::Member;
 pub(crate) mod cpu;
 use crate::provenance::{self, RunProvenance};
 use crate::solver_env::SettingRefusal;
@@ -52,6 +54,8 @@ pub struct Request {
     pub plans: Vec<String>,
     /// The rain scale of each storm; a storm without one solves its plan's rain as read.
     pub scales: Vec<Option<f64>>,
+    /// Present only for a single plan with a boundary manifest.
+    pub(crate) members: Option<Vec<Member>>,
     pub out_dir: PathBuf,
     pub concurrent: bool,
     /// Prefer storms of similar intensity together on the shared mesh.
@@ -142,7 +146,7 @@ fn read_manifest(path: &Path) -> Result<(Vec<String>, Vec<Option<f64>>), String>
 }
 
 /// Parses `<PLAN_HDF> --rain-scales X1,X2,...` or `--bundles P1,P2,... [--rain-scales ...]` or
-/// `--manifest FILE`, then `--out-dir DIR [--ensemble-mode M] [--gpu-devices LIST]
+/// `[<PLAN_HDF>] --manifest FILE`, then `--out-dir DIR [--ensemble-mode M] [--gpu-devices LIST]
 /// [solve flags]`.
 pub fn parse(args: &[String]) -> Result<Request, String> {
     let mut plan = None;
@@ -192,6 +196,9 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
                 bundles = Some(parsed);
             }
             "--manifest" => {
+                if manifest.is_some() {
+                    return Err("give --manifest only once".into());
+                }
                 manifest = Some(PathBuf::from(it.next().ok_or("--manifest needs a file")?));
             }
             "--out-dir" => {
@@ -273,7 +280,20 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
             p => return Err(format!("solve-ensemble takes one plan, got another: {p}")),
         }
     }
+    let mut members = None;
     let (plans, scales) = match (plan, bundles, manifest) {
+        (Some(plan), None, Some(path)) => {
+            if scales.is_some() {
+                return Err("--rain-scales does not go with --manifest".into());
+            }
+            if rest.iter().any(|s| s == "--correct-bc-node-index") {
+                return Err("--correct-bc-node-index needs an unshared plan and cannot be used with a boundary manifest".into());
+            }
+            let list = members::read(&path)?;
+            let n = list.len();
+            members = Some(list);
+            (vec![plan; n], vec![None; n])
+        }
         (Some(plan), None, None) => {
             let scales = scales.ok_or("solve-ensemble needs --rain-scales")?;
             (
@@ -306,7 +326,7 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
         (None, None, None) => {
             return Err("solve-ensemble needs <PLAN_HDF>, --bundles or --manifest".into());
         }
-        _ => return Err("give one of <PLAN_HDF>, --bundles and --manifest".into()),
+        _ => return Err("--bundles cannot be combined with <PLAN_HDF> or --manifest".into()),
     };
     if plans.is_empty() || plans.len() > MAX_STORMS {
         return Err(format!("solve-ensemble needs 1 to {MAX_STORMS} storms"));
@@ -338,6 +358,7 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
         cpu,
         plans,
         scales,
+        members,
         out_dir: out_dir.ok_or("solve-ensemble needs --out-dir")?,
         concurrent,
         cluster_storms,
@@ -788,6 +809,7 @@ pub struct Writer<'a> {
     queue: Option<&'a std::sync::mpsc::SyncSender<Pending>>,
     budget: &'a Arc<WriterBudget>,
     pub receipt: Receipt,
+    pub(crate) member: Option<&'a Member>,
     storm: usize,
     started: Instant,
     collector: Option<CampaignCollector>,
@@ -908,13 +930,6 @@ pub fn run(
     {
         return crate::setting_refused("solve-ensemble", &refusal);
     }
-    if let Err(e) = std::fs::create_dir_all(&req.out_dir) {
-        eprintln!(
-            "fast-unsteady: cannot create {}: {e}",
-            req.out_dir.display()
-        );
-        return ExitCode::from(1);
-    }
     let storms = req.storms();
     let pool = if req.several_plans() {
         Pool::sharing_geometry()
@@ -925,6 +940,31 @@ pub fn run(
     if let Err(e) = preflight(&req, &pool) {
         eprintln!("fast-unsteady: {e}");
         return ExitCode::from(2);
+    }
+    if let Some(cache_dir) = req.flag_value("--mesh-cache") {
+        fast_unsteady_2d::mesh_cache::set_cache_dir(Some(PathBuf::from(cache_dir)));
+    }
+    let constants = if let Some(members) = &req.members {
+        let _entered = pool.enter();
+        let prepared = Bundle::open_shared(Path::new(&req.plans[0]), req.geometry_token())
+            .map_err(|e| e.to_string())
+            .and_then(|bundle| members::prepare(&bundle, members));
+        match prepared {
+            Ok(values) => values,
+            Err(e) => {
+                eprintln!("fast-unsteady: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    if let Err(e) = std::fs::create_dir_all(&req.out_dir) {
+        eprintln!(
+            "fast-unsteady: cannot create {}: {e}",
+            req.out_dir.display()
+        );
+        return ExitCode::from(1);
     }
     if let Some(pack_path) = &req.campaign_pack {
         if pack_path.exists() {
@@ -951,9 +991,6 @@ pub fn run(
             eprintln!("fast-unsteady: cannot create {}: {e}", parent.display());
             return ExitCode::from(1);
         }
-    }
-    if let Some(cache_dir) = req.flag_value("--mesh-cache") {
-        fast_unsteady_2d::mesh_cache::set_cache_dir(Some(PathBuf::from(cache_dir)));
     }
     let deflate_level = req
         .flag_value("--slim-deflate-level")
@@ -1032,12 +1069,17 @@ pub fn run(
                         queue: (workers > 0).then_some(&queue),
                         budget: &budget,
                         receipt: receipts[k].clone(),
+                        member: req.members.as_ref().map(|ms| &ms[k]),
                         storm: k,
                         started: t,
                         collector: collector.clone(),
                         flusher: flusher.clone(),
                     }),
                 )
+            };
+            let run = || match constants.get(k) {
+                Some(values) => values.during(run),
+                None => run(),
             };
             #[cfg(feature = "gpu-amg")]
             if let Some(fork) = &fork {
@@ -1273,6 +1315,9 @@ pub fn run(
                 "wall_seconds": r.seconds,
                 "gpu_device": r.gpu_device,
             });
+            if let Some(members) = &req.members {
+                entry["member"] = json!(members[k]);
+            }
             provenance::record_in_batch(&mut entry, r.provenance.as_ref(), req.scales[k]);
             entry
         })
@@ -1460,6 +1505,7 @@ mod tests {
         let budget = WriterBudget::new(32);
         for k in [2, 0, 1] {
             let writer = Writer {
+                member: None,
                 queue: Some(&queue),
                 budget: &budget,
                 receipt: Receipt::default(),
@@ -1817,6 +1863,23 @@ mod tests {
             r#"{"storms": [{"plan": "a.p01.tmp.hdf", "rain_scale": 2}, {"plan": "b.p02.tmp.hdf"}]}"#,
         );
         let r = parse_with(&storms, &[]).unwrap();
+        let members = write(
+            "members.json",
+            r#"{"members":[{"id":"a","flows":{"In":1}},{"id":"b"}]}"#,
+        );
+        let members_req = parse_with(&members, &["p"]).unwrap();
+        assert_eq!(members_req.plans, ["p", "p"]);
+        assert_eq!(members_req.scales, [None, None]);
+        assert!(parse_with(&members, &[]).is_err());
+        assert!(parse_with(&storms, &["p"]).is_err());
+        for flags in [
+            &["p", "--bundles", "q"][..],
+            &["p", "--rain-scales", "1,2"],
+            &["p", "--manifest", &members],
+            &["p", "--correct-bc-node-index"],
+        ] {
+            assert!(parse_with(&members, flags).is_err());
+        }
         assert_eq!(r.scales, [Some(2.0), None]);
         assert!(parse_with(&storms, &["--rain-scales", "1,1"]).is_err());
         for bad in [

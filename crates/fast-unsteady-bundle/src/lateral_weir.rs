@@ -122,6 +122,34 @@ pub fn network_66(h: &H5) -> Result<Option<PoolNetwork>, String> {
     Ok((!river_only).then_some(found))
 }
 
+/// Whether `net` actually couples storage areas or carries a tailwater-submergeable lateral weir
+/// (`DS Type` other than `--`, e.g. `SA` or `XS`).
+///
+/// A HEC-RAS 6.6 river geometry with zero storage areas, zero storage-area connections and only
+/// out-of-system (`DS Type = "--"`) lateral structures cannot form submerged lateral weirs or a
+/// storage-area pool network; it still solves through [`network_66`], but should not carry the
+/// `geometry.pool_network` submerged-weir warning.
+pub fn has_submergeable_pool_network(h: &H5, net: &PoolNetwork) -> Result<bool, String> {
+    if !net.links.is_empty() || !net.rated.is_empty() {
+        return Ok(true);
+    }
+    let storage_areas = h
+        .shape("Geometry/Storage Areas/Attributes")?
+        .and_then(|s| s.first().copied())
+        .unwrap_or(0);
+    if storage_areas > 0 {
+        return Ok(true);
+    }
+    if net.laterals.is_empty() {
+        return Ok(false);
+    }
+    let ds_types = h.compound_strings(ATTR, &["DS Type"])?;
+    Ok(net
+        .laterals
+        .iter()
+        .any(|&id| ds_types.get(id).is_some_and(|row| row[0] != "--")))
+}
+
 /// Which values of `Use WS for Weir Reference` a form accepts on a lateral weir.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StageReference {
@@ -213,7 +241,10 @@ fn supports_attributes(
 
 #[cfg(test)]
 mod tests {
-    use super::{ATTR, PoolNetwork, pool_network, supported, supported_gate_and_culvert};
+    use super::{
+        ATTR, PoolNetwork, has_submergeable_pool_network, network_66, pool_network, supported,
+        supported_gate_and_culvert,
+    };
     use crate::hdf::H5;
     use fast_unsteady_h5::build::{compound_type, contiguous};
     use fast_unsteady_h5::{File, H5Type, write_new};
@@ -238,6 +269,7 @@ mod tests {
     const BRIDGE: [&str; 5] = ["Bridge", "", "XS", "XS", ""];
     const TO_POOL: [&str; 5] = ["Lateral", "Weir/Gate/Culverts", "XS", "SA", "Broad Crested"];
     const TO_REACH: [&str; 5] = ["Lateral", "Weir/Gate/Culverts", "XS", "XS", "Broad Crested"];
+    const OUT_OF_SYSTEM: [&str; 5] = ["Lateral", "Weir/Gate/Culverts", "XS", "--", "Broad Crested"];
 
     /// Writes the structure rows to a scratch HDF, every row with `gates` gate groups and
     /// `culverts` culvert groups, and returns what `read` finds there.
@@ -370,5 +402,36 @@ mod tests {
             });
             assert_eq!(found, [plain, opted], "{name}");
         }
+    }
+
+    #[test]
+    fn out_of_system_laterals_without_storage_areas_are_not_a_submergeable_pool_network() {
+        let rows = [BRIDGE, OUT_OF_SYSTEM, INLINE, OUT_OF_SYSTEM];
+        let (net, submergeable) = with_hdf("oos-66", &rows, [0.0; 2], |h| {
+            let net = network_66(h).unwrap().expect("6.6 river network");
+            let sub = has_submergeable_pool_network(h, &net).unwrap();
+            (net, sub)
+        });
+        assert_eq!(net.laterals, vec![1, 3]);
+        assert_eq!(net.inlines, vec![2]);
+        assert!(!submergeable);
+
+        // A lateral discharging into a storage area or another reach IS submergeable.
+        for (name, lateral) in [("sa-66", TO_POOL), ("xs-66", TO_REACH)] {
+            let rows = [BRIDGE, OUT_OF_SYSTEM, lateral];
+            let submergeable = with_hdf(name, &rows, [0.0; 2], |h| {
+                let net = network_66(h).unwrap().expect("6.6 network");
+                has_submergeable_pool_network(h, &net).unwrap()
+            });
+            assert!(submergeable, "{name}");
+        }
+
+        // A storage-area connection is also a pool network.
+        let rows = [BRIDGE, LINK];
+        let submergeable = with_hdf("link-66", &rows, [0.0; 2], |h| {
+            let net = network_66(h).unwrap().expect("6.6 link network");
+            has_submergeable_pool_network(h, &net).unwrap()
+        });
+        assert!(submergeable);
     }
 }

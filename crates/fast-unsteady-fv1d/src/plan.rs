@@ -714,6 +714,7 @@ mod tests {
             verdict: "supported",
             ruleset: None,
             unqualified_features_used: Vec::new(),
+            sibling_execution_sidecar: None,
             features,
             omitted_outputs: fast_unsteady_bundle::omitted_outputs::OmittedOutputs::empty(),
         }

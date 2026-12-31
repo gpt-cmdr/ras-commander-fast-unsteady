@@ -2992,6 +2992,9 @@ impl Model {
         } else {
             forcing.update(&state.stage, 0.0, 1.0)?;
         }
+        if self.unramped_area_flow {
+            forcing.prepare_unramped_area_flow();
+        }
         output.iterations.push(last_diag);
         volume.initial_storage = storage_of(area, beds!(), &state.stage);
         let mut balance = DeviceBalance::start(&mut session, area, volume.initial_storage)?;
@@ -4050,6 +4053,9 @@ impl Model {
             )?;
             forcing.limit_withdrawals(&state.discharge, warm_step, &[]);
             forcing.accept_flow_stages();
+        }
+        if self.unramped_area_flow {
+            forcing.prepare_unramped_area_flow();
         }
         output.iterations.push(last_diag);
         volume.initial_storage = storage_of(area, beds!(), &state.stage);

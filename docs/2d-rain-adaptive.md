@@ -194,6 +194,76 @@ stderr and lists it under `warnings` in its receipt whenever row 0 is not zero (
 To retain an intended first depth, include a zero ordinate one interval before it and
 include that period in the simulation.
 
+## Area rain with inflow at time zero
+
+These public Chippewa_2D p02 derivatives use g01 (354 physical cells) for two
+hours from 02 Apr 2019 00:00. Each uses US customary units, no sediment, no
+warm-up steps, no initial ramp, a 20 s base step and 2 min output. Courant runs
+use limits 0.45 and 1.5, five low steps to double and up to two halvings or
+doublings. The area starts dry or at a 679 ft pool level. The five-face
+Upstream line takes 500, 750, 900, 950, 1000, 900, 800, 650 and 500 cfs at
+15 min intervals. Downstream has eight normal-depth faces at slope 0.00022.
+The area record gives 0, 0.25, 0.25, 0.5, 0.25, 0.5, 0.25, 0 and 0 inches at
+the same times. CN runs use curve numbers 70 to 100 and a 24 h reset. The
+two withdrawal runs use a constant -100 cfs in place of the inflow.
+
+On row 0 the flow hydrograph already supplies its full line value. Its face
+stages come from the starting cells. The mesh itself is still, including the
+wet outlet faces. The outlet line takes the lowest face stage after raising
+the initial pool to each face invert. On a pooled start both lines report
+679 ft and Downstream reports 0 cfs. On Courant SWE-ELM the area computation
+record starts at 20 s and the base time axis at 15 s. The Courant number uses
+the mean of the old reported velocity and the new sweep velocity.
+
+Each reference used HEC-RAS 7.0.2 on one core. The direct comparisons used
+one thread, Intel libm and `--follow-ras-exactly`. All cases opted into
+`bc.2d_precipitation_hydrograph` and SWE-ELM also opted into
+`bc.2d_normal_depth.swe_elm`. All 24 direct runs passed strict
+L2 in `harness/compare.py`. On row 0 water surface, face flow, face velocity,
+line stage and flow, and stage and flow per face matched bitwise across the
+base and hydrograph blocks. The full runs differ at L1, including summary
+attributes. At the first computation record of the dry Courant SWE-ELM
+case the maximum Courant number differed by 5.96e-8.
+
+All 12 default runs completed with zero unconverged steps. The two fixed
+SWE-ELM runs each redid one step. The dry Courant SWE-ELM run redid 47.
+These three runs exceeded the L2 limits. The harness reports them as
+ungraded because HEC-RAS accepted steps above its tolerance.
+For example, on the dry Courant run HEC-RAS accepted 65 of 129 steps above
+tolerance. The default result differed by up to 0.861572 ft (p99.99
+0.691593 ft, 75.99% within 0.01 ft, 85/354 cells over, volume gap
+0.009876% of basis). The same steps were redone with MKL, faer and Jacobi-PCG.
+The table covers the direct comparisons that follow the native steps.
+
+Times are seconds for native wall time and the two CLI receipts. Error columns
+give the larger value across the two direct solvers. All 354 physical cells
+were within 0.01 ft at every saved time (100%, 0/354 over) in each comparison.
+The WSE maximum includes ghosts. The percentile and cell maximum cover physical
+cells. The volume column is the absolute difference in balance error as a
+percentage of the comparison basis.
+
+| Start and clock | HEC-RAS | MKL / faer | Max WSE (ft) | p99.99 (ft) | Cell max (ft) | Relative flow | Volume gap (%) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DW, pool, fixed | 7.855 | 0.4025 / 0.0796 | 6.103516e-05 | 6.103516e-05 | 6.103516e-05 | 1.714702e-08 | 1.359534e-08 |
+| DW, pool, Courant | 5.507 | 0.4303 / 0.0825 | 0 | 0 | 0 | 3.487588e-08 | 7.423567e-08 |
+| DW, dry, fixed | 8.838 | 0.3726 / 0.0998 | 6.103516e-05 | 6.103516e-05 | 6.103516e-05 | 1.571151e-07 | 4.237289e-08 |
+| DW, dry, Courant | 4.901 | 0.2487 / 0.0747 | 6.103516e-05 | 5.131226e-05 | 6.103516e-05 | 1.563921e-07 | 2.066011e-09 |
+| DW, pool, CN, fixed | 8.179 | 0.3820 / 0.0930 | 6.103516e-05 | 5.131226e-05 | 6.103516e-05 | 3.416005e-08 | 3.944418e-07 |
+| DW, pool, CN, Courant | 13.119 | 0.3765 / 0.0972 | 6.103516e-05 | 6.103516e-05 | 6.103516e-05 | 3.471495e-08 | 1.44023e-07 |
+| DW, pool, withdrawal, fixed | 34.195 | 0.3453 / 0.0811 | 6.103516e-05 | 6.103516e-05 | 6.103516e-05 | 9.194262e-08 | 2.132827e-07 |
+| DW, pool, withdrawal, Courant | 7.643 | 0.3368 / 0.0851 | 6.103516e-05 | 0 | 6.103516e-05 | 3.380032e-08 | 0 |
+| SWE-ELM, pool, fixed | 5.681 | 0.4444 / 0.1551 | 6.103516e-05 | 0 | 6.103516e-05 | 2.019219e-08 | 3.806694e-09 |
+| SWE-ELM, pool, Courant | 5.667 | 0.4253 / 0.1297 | 6.103516e-05 | 5.131226e-05 | 6.103516e-05 | 4.0341e-08 | 3.625487e-10 |
+| SWE-ELM, dry, fixed | 5.683 | 0.5485 / 0.1908 | 6.103516e-05 | 5.131226e-05 | 6.103516e-05 | 4.141762e-07 | 7.343166e-08 |
+| SWE-ELM, dry, Courant | 8.964 | 0.8521 / 0.2337 | 6.103516e-05 | 6.103516e-05 | 6.103516e-05 | 4.123545e-07 | 3.988397e-08 |
+
+Four fixed-step DW controls gave L1 against the same solver on main
+(`25f84f7`) for MKL, faer and default. These cover dry starts at zero
+flow with and without a one-hour ramp, plus dry and pooled starts at
+500 cfs with a one-hour ramp. The two ramped
+500 cfs controls retain earlier differences from HEC-RAS in flow and, for
+the pool, WSE. They are regression checks only.
+
 ## Flow lines that withdraw water under rain
 
 A flow hydrograph below zero takes water out of the cells on its line. HEC-RAS 7.0.2 gives each face at most what its

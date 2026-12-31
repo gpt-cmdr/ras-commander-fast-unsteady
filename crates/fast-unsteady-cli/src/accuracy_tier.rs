@@ -27,7 +27,8 @@ pub const UNQUALIFIED: &str = "unqualified";
 /// solves are within the L2 bounds, and lifting the cap needs the Windows CI L1 result. Pump
 /// rules and ramps, inline culverts and weirs, encroachment plans and gated same-mesh
 /// connections were graded L2 against Linux Wine natives (docs/known-gaps.md).
-pub const L2_CAPPED_FEATURES: [&str; 9] = [
+pub const L2_CAPPED_FEATURES: [&str; 10] = [
+    "geometry.2d_independent_areas",
     "event.2d_rainfall",
     "plan.2d_adaptive_time_step",
     "geometry.same_mesh_connection",

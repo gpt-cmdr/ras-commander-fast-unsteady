@@ -26,7 +26,8 @@ use fast_unsteady_2d::{mesh_connection, route, same_mesh};
 use fast_unsteady_bundle::capability::{
     Admissions, CENTERLINE_GATE_KEY, CapabilityReport, Feature, Forms, GATE_AND_CULVERT_KEY,
     IC_POINTS, INEFFECTIVE_AREAS, OBSERVED_DATA, POOL_NETWORK_KEY, REACH_PUMP_KEY,
-    REFERENCE_OUTPUT, SAME_MESH_CONNECTION_LINES, SI_UNITS_KEY, Support, XS_MINOR_LOSS_KEY,
+    REFERENCE_OUTPUT, SAME_MESH_CONNECTION_LINES, SI_UNITS_KEY, SIBLING_EXECUTION_SIDECAR_KEY,
+    Support, XS_MINOR_LOSS_KEY,
 };
 use fast_unsteady_bundle::precipitation_hydrograph::KEY as AREA_PRECIPITATION;
 use fast_unsteady_bundle::ruleset::{RuleSet, TwoDEquations};
@@ -450,6 +451,7 @@ const COUPLED_CONVERTS: &[&str] = &[
 const COMMON_OK: &[&str] = &[
     "plan.breach_ignored",
     "ruleset.hecras_7_0",
+    SIBLING_EXECUTION_SIDECAR_KEY,
     "input.results_present",
     "units.us_customary",
     "event.observed_high_water_marks",
@@ -491,6 +493,7 @@ const TWO_D_ONLY_OK: &[&str] = &[
 /// opted in to.
 const SI_OK: &[&str] = &[
     "ruleset.hecras_7_0",
+    SIBLING_EXECUTION_SIDECAR_KEY,
     SI_UNITS_KEY,
     "plan.1d_finite_difference",
     "plan.1d_pardiso_solver",
@@ -647,6 +650,8 @@ fn plan_admissions(b: &Bundle, mut admit: Admissions, two_d: bool) -> Admissions
         TwoDEquations::DiffusionWave
     );
     admit.ic_point_levels &= two_d && two_d_only && diffusion;
+    admit.precipitation_hydrograph |=
+        fast_unsteady_bundle::precipitation_hydrograph::multi_area_dw(b);
     admit.precipitation_hydrograph &= two_d
         && two_d_only
         && (diffusion
@@ -813,6 +818,11 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
     if route.is_some() {
         for &key in MARKED_UNQUALIFIED_FEATURE_KEYS {
             if key == route::UNQUALIFIED_WEIR_DECAY && !options.allow_unqualified_weir_decay {
+                continue;
+            }
+            if key == AREA_PRECIPITATION
+                && fast_unsteady_bundle::precipitation_hydrograph::multi_area_dw(b)
+            {
                 continue;
             }
             // The breach form that needs no opt-in is not marked, with or without the key.
@@ -1540,6 +1550,15 @@ fn two_d(
                 allowed.push(fast_unsteady_bundle::capability::PRIOR_WS_KEY);
             }
             deny_unqualified(features, &allowed, path);
+            if r.engine == route::Engine::DiffusionWave
+                && !r.accounts_structures
+                && fast_unsteady_bundle::precipitation_hydrograph::multi_area_dw(b)
+            {
+                features.push(ok(
+                    "geometry.2d_independent_areas",
+                    "independent fixed-step diffusion-wave meshes on the plan clock",
+                ));
+            }
             features.push(ok(&format!("engine.{path}"), r.detail));
             result = Some(Route::TwoD(r.engine));
         }

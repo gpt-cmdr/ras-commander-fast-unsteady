@@ -21,7 +21,7 @@
 //! bundle. [`Bundle::shared_topology`] also shares the invariant mesh and cell data across
 //! changes to Manning's n and loss layers. Uploads and warm-up snapshots require exact geometry.
 
-use crate::{Bundle, BundleError};
+use crate::{Bundle, BundleError, OpenOptions};
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -57,7 +57,7 @@ pub struct PoolStats {
     pub topologies: u64,
 }
 
-type Key = (PathBuf, Option<String>);
+type Key = (PathBuf, Option<String>, OpenOptions);
 type Opened = Result<Arc<Bundle>, BundleError>;
 
 /// The group whose identical copies share geometry values.
@@ -198,14 +198,14 @@ impl Pool {
 
     /// The pool's bundle of these files. Threads that ask for one being opened wait for it, and
     /// every one of them gets the error of an open that failed.
-    fn open(&self, hdf: &Path, geometry_token: Option<&str>) -> Opened {
-        let key = (hdf.to_owned(), geometry_token.map(str::to_owned));
+    fn open(&self, hdf: &Path, geometry_token: Option<&str>, options: OpenOptions) -> Opened {
+        let key = (hdf.to_owned(), geometry_token.map(str::to_owned), options);
         let slot = lock(&self.bundles).entry(key).or_default().clone();
         let mut opened_here = false;
         let opened = slot
             .get_or_init(|| {
                 opened_here = true;
-                Bundle::open(hdf, geometry_token).and_then(|mut bundle| {
+                Bundle::open_with_options(hdf, geometry_token, options).and_then(|mut bundle| {
                     bundle.slots = Some(Slots::new(self.counters.clone()));
                     self.attach_geometry(bundle)
                 })
@@ -265,9 +265,18 @@ impl Slots {
 impl Bundle {
     /// As [`Bundle::open`], but a thread in a [`Pool`] gets the pool's open bundle.
     pub fn open_shared(hdf: &Path, geometry_token: Option<&str>) -> Opened {
+        Self::open_shared_with_options(hdf, geometry_token, OpenOptions::default())
+    }
+
+    /// As [`Bundle::open_shared`], with caller-supplied [`OpenOptions`].
+    pub fn open_shared_with_options(
+        hdf: &Path,
+        geometry_token: Option<&str>,
+        options: OpenOptions,
+    ) -> Opened {
         match CURRENT.with(|c| c.borrow().clone()) {
-            Some(pool) => pool.open(hdf, geometry_token),
-            None => Self::open(hdf, geometry_token).map(Arc::new),
+            Some(pool) => pool.open(hdf, geometry_token, options),
+            None => Self::open_with_options(hdf, geometry_token, options).map(Arc::new),
         }
     }
 

@@ -119,10 +119,15 @@ pub struct Model {
     /// The plan's float32 `Gravity` (ft/s²), for `Face Shear Stress`; NaN when unreadable.
     pub(crate) gravity: f32,
     pub precipitation: Option<GriddedRain>,
+    /// Independent area records in geometry order. A missing record leaves that mesh dry.
+    /// Each record has one uniform stencil, local to the named mesh.
+    area_records: Vec<Option<GriddedRain>>,
     /// Native's per-area precipitation flag: the plan HDF holds the `Precipitation` group,
     /// whatever its mode or amount. The router refuses a normal-depth line when the group exists
     /// without a gridded record, because no HEC-RAS run confirms that case.
     pub(crate) precipitation_group: bool,
+    /// An area rain record and imposed flow at time zero, before any ramp or warm-up.
+    pub(crate) unramped_area_flow: bool,
     /// The loss layer's parameters, read-only: the storms of an ensemble hold one copy.
     pub(crate) infiltration: Vec<Option<Arc<InfiltrationLoss>>>,
     /// Constant evapotranspiration of a fixed-step diffusion-wave plan with gridded rain; the
@@ -1108,6 +1113,18 @@ impl Model {
         Ok(())
     }
 
+    fn independent_acres(&self, two_d_only: bool) -> Option<f64> {
+        (two_d_only && self.geometry.areas.len() > 1 && self.mesh_links.is_empty()).then(|| {
+            self.geometry
+                .areas
+                .iter()
+                .flat_map(|area| &area.mesh.cells[..area.mesh.physical_cell_count])
+                .map(|cell| f64::from(cell.surface_area))
+                .sum::<f64>()
+                / 43_560.0
+        })
+    }
+
     /// Assemble the native-layout result tree from a fixed-step development run.
     pub fn fixed_step_result_tree(
         &self,
@@ -1192,13 +1209,25 @@ impl Model {
         )
         .map_err(|error| error.to_string())?
         .unwrap_or(0.0);
-        add_coupled_run_summary(
-            &mut tree,
-            cores,
-            &volume,
-            output.pool_results.as_ref().map(|r| &r.volume),
-            max_wsel_error,
-        );
+        // The reader verifies that 2D Only agrees with the absence of cross sections.
+        // A river-coupled plan can have several areas without any mesh-to-mesh links.
+        if let Some(acres) = self.independent_acres(bundle.summary.cross_sections == 0) {
+            fast_unsteady_results::twod::add_independent_run_summary(
+                &mut tree,
+                cores,
+                &volume,
+                max_wsel_error,
+                acres,
+            );
+        } else {
+            add_coupled_run_summary(
+                &mut tree,
+                cores,
+                &volume,
+                output.pool_results.as_ref().map(|r| &r.volume),
+                max_wsel_error,
+            );
+        }
         let iterations: Vec<_> = areas
             .iter()
             .zip(&output.areas)
@@ -1710,7 +1739,7 @@ impl Model {
         };
         // A lateral-coupled layout with storage-area pools lists its pools and areas together.
         let coupled_pools = coupled && h.exists("Geometry/Storage Areas/Attributes")?;
-        let initial_elevations = if direct {
+        let mut initial_elevations = if direct {
             direct::initial_elevations(bundle, geometry.areas.len())?
         } else if coupled_pools && restart.is_none() {
             interleaved_area_elevations(bundle, geometry.areas.len())?
@@ -1759,7 +1788,7 @@ impl Model {
         }
 
         let area_rain = if inputs.precipitation_hydrograph {
-            precipitation_hydrograph::read(bundle)?
+            Some(precipitation_hydrograph::read_all(bundle)?).filter(|records| !records.is_empty())
         } else {
             None
         };
@@ -1787,6 +1816,15 @@ impl Model {
             connection.check_boundaries(&boundaries[connection.area])?;
         }
         let n = geometry.areas.len();
+        if n > 1 && mesh_links.is_empty() && !coupled {
+            check_shared_boundary_names(
+                boundaries.iter().flatten().map(|line| line.name.as_str()),
+                internal_lines
+                    .iter()
+                    .flatten()
+                    .map(|line| line.name.as_str()),
+            )?;
+        }
         let areas = AreaControlReader { parameters, len: n };
         let requested = crate::additional_outputs::AdditionalOutputs::requested(parameters);
         let cell_velocity_omitted = if requested.cell_velocity {
@@ -1860,6 +1898,30 @@ impl Model {
         } else {
             plan_warmup_count.unwrap_or(0)
         };
+        if n > 1 && mesh_links.is_empty() && !coupled {
+            if initial_elevations.iter().any(Option::is_some)
+                || point_data
+                || restart.is_some()
+                || prior.is_some()
+            {
+                return Err(
+                    "independent areas require a computed start without authored elevations".into(),
+                );
+            }
+            if theta.iter().any(|&v| v != 1.0)
+                || warm.iter().any(|&v| v != 0.0)
+                || plan_warmup_count.unwrap_or(0) > 0
+            {
+                return Err(
+                    "independent diffusion-wave areas require theta 1 and no warm-up".into(),
+                );
+            }
+            if boundaries.iter().flatten().any(|line| {
+                matches!(&line.kind, BoundaryKind::Flow { series, .. } if series.at(0.0) != 0.0)
+            }) {
+                return Err("independent areas require zero initial imposed flow".into());
+            }
+        }
         let gate_flow_tolerance = same_mesh_links
             .iter()
             .any(|link| link.has_outlets() || link.breach_identity().is_some())
@@ -1867,29 +1929,71 @@ impl Model {
             .transpose()?;
         let start = parse_datetime(&bundle.summary.plan.simulation_start)?;
         let area_hydrograph = area_rain.is_some();
-        // A zero-ramp start with imposed flow needs a first-row discharge and stage rule.
-        if area_hydrograph
-            && warm == [0.0]
-            && boundaries.iter().flatten().any(|line| {
-                matches!(&line.kind, BoundaryKind::Flow { series, .. } if series.at(0.0) != 0.0)
-            })
-        {
-            return Err(format!(
-                "{}: a zero-ramp start with nonzero imposed flow is outside the area precipitation form",
-                precipitation_hydrograph::OUT_OF_SCOPE
-            ));
+        let mut unramped_area_flow = false;
+        if area_hydrograph && warm == [0.0] {
+            for line in boundaries.iter().flatten() {
+                let BoundaryKind::Flow { series, .. } = &line.kind else {
+                    continue;
+                };
+                let flow = series.at(0.0);
+                // An initially dry withdrawal can diverge after the first row. SWE-ELM
+                // also books the withdrawn volume differently from HEC-RAS (ND-2).
+                if flow < 0.0
+                    && (equation == "SWE-ELM"
+                        || !pool_wets_cells(&geometry.areas[0].mesh, initial_elevations[0]))
+                {
+                    return Err(format!(
+                        "{}: an initial withdrawal with area precipitation requires diffusion wave and an initial pool",
+                        precipitation_hydrograph::OUT_OF_SCOPE
+                    ));
+                }
+                unramped_area_flow |= flow != 0.0;
+            }
+            if unramped_area_flow
+                && (connection_warmup_steps > 0 || prior.is_some() || restart.is_some())
+            {
+                return Err(format!(
+                    "{}: zero-ramp imposed flow with area precipitation requires a fresh start without warm-up steps",
+                    precipitation_hydrograph::OUT_OF_SCOPE
+                ));
+            }
+            if unramped_area_flow && equation == "SWE-ELM" {
+                initial_elevations = area_initial_elevations(bundle, geometry.areas.len())?;
+            }
         }
         let native_courant = NativeCourantControls::read(h)?;
+        if n > 1 && mesh_links.is_empty() && !coupled && native_courant.is_some() {
+            return Err("independent areas require fixed steps".into());
+        }
         // Both clocks sample area rain at step end, with different rate rounding.
-        let mut precipitation = match area_rain {
-            Some(record) if native_courant.is_some() => Some(
-                GriddedRain::read_area_hydrograph_constant_rate(record, &geometry, start)?,
-            ),
-            Some(record) => Some(GriddedRain::read_area_hydrograph(record, &geometry, start)?),
-            None => GriddedRain::read_bundle(bundle, &geometry, start)?,
+        let mut area_records = Vec::new();
+        let mut precipitation = if let Some(records) = area_rain {
+            area_records.resize_with(n, || None);
+            for record in records {
+                let i = geometry
+                    .areas
+                    .iter()
+                    .position(|a| a.name == record.area)
+                    .ok_or_else(|| format!("unknown precipitation area {:?}", record.area))?;
+                area_records[i] = Some(if native_courant.is_some() {
+                    GriddedRain::read_area_hydrograph_constant_rate(record, &geometry, start)?
+                } else {
+                    GriddedRain::read_area_hydrograph(record, &geometry, start)?
+                });
+            }
+            // Single-mesh callers (including SWE-ELM) use the original one-stencil product.
+            if n == 1 {
+                area_records.pop().flatten()
+            } else {
+                None
+            }
+        } else {
+            GriddedRain::read_bundle(bundle, &geometry, start)?
         };
-        // An opt-in ensemble storm multiplier; unset (1) leaves the rain read unchanged.
-        if let Some(rain) = precipitation.as_mut() {
+        for rain in precipitation
+            .iter_mut()
+            .chain(area_records.iter_mut().flatten())
+        {
             rain.scale_depths(crate::precipitation::RainScale::current());
         }
         let precipitation_group = crate::precipitation::has_active_group(h)?;
@@ -2135,8 +2239,10 @@ impl Model {
             cell_velocity_omitted,
             gravity: plan_gravity(parameters),
             precipitation,
+            area_records,
             // An area-wide record is precipitation too for the line-stage rule.
             precipitation_group: precipitation_group || area_hydrograph,
+            unramped_area_flow,
             infiltration,
             evapotranspiration,
             pool_connection,
@@ -2181,11 +2287,24 @@ impl Model {
         Ok(model)
     }
 
+    /// The product and stencil used by mesh i on either clock.
+    fn rain_for_area(&self, i: usize) -> Option<(&GriddedRain, usize)> {
+        if self.area_records.is_empty() {
+            self.precipitation.as_ref().map(|rain| (rain, i))
+        } else {
+            self.area_records[i].as_ref().map(|rain| (rain, 0))
+        }
+    }
+
     /// Start the rain and the boundary series `seconds` later, over the initial water of the plan.
     /// For a probe ([`crate::step_stats::Probe`]): a run of such a model is not one of the plan.
     pub(crate) fn advance_forcing(&mut self, seconds: f64) {
         boundary::advance(&mut self.boundaries, &mut self.internal_lines, seconds);
-        if let Some(rain) = &mut self.precipitation {
+        for rain in self
+            .precipitation
+            .iter_mut()
+            .chain(self.area_records.iter_mut().flatten())
+        {
             rain.advance(seconds);
         }
     }
@@ -2208,6 +2327,19 @@ impl Model {
             apply_point_levels(mesh, &mut stage, levels)?;
         }
         Ok(stage)
+    }
+
+    /// A stage boundary can wet cells even in the absence of an initial pool.
+    pub(crate) fn unramped_area_pool(&self) -> bool {
+        self.unramped_area_flow
+            && pool_wets_cells(&self.geometry.areas[0].mesh, self.initial_elevations[0])
+    }
+
+    /// The SWE-ELM area rain start uses the same pool and boundary seed as diffusion wave.
+    pub(crate) fn unramped_swe_stage(&self) -> Result<Option<Vec<f64>>, String> {
+        self.unramped_area_flow
+            .then(|| self.starting_stage(0))
+            .transpose()
     }
 
     /// The authored pool for first-row flow reporting on a plain initial elevation start.
@@ -2426,7 +2558,10 @@ impl Model {
                 // stepping (`run_native_courant`) never retries a step.
                 let rain_snapshot: Option<Vec<RainState>> = options
                     .courant
-                    .filter(|_| options.rainfall.is_none() && self.precipitation.is_some())
+                    .filter(|_| {
+                        options.rainfall.is_none()
+                            && (self.precipitation.is_some() || !self.area_records.is_empty())
+                    })
                     .map(|_| {
                         runs.iter()
                             .filter_map(|run| run.rain.as_ref().map(|r| r.state.clone()))
@@ -2446,16 +2581,16 @@ impl Model {
                         if let Some(rainfall) = options.rainfall {
                             area.sources.fill(0.0);
                             rainfall(i, span.start + span.seconds * 0.5, &mut area.sources)?;
-                        } else if let Some(rain) = &self.precipitation {
+                        } else if let Some((rain, stencil)) = self.rain_for_area(i) {
                             area.rain_sources(
                                 rain,
-                                i,
+                                stencil,
                                 rain_hours,
                                 rain_hours + span.seconds / 3600.0,
                                 span.seconds,
                             )?;
                         }
-                        if options.rainfall.is_some() || self.precipitation.is_some() {
+                        if options.rainfall.is_some() || area.rain.is_some() {
                             for (rate, cell) in
                                 area.sources.iter_mut().zip(&area.geometry.mesh.cells)
                             {
@@ -2820,7 +2955,8 @@ impl Model {
             additional: self.additional,
             gravity: self.gravity,
             cell_velocity_input: Default::default(),
-            precipitation_flag: self.precipitation_group,
+            precipitation_flag: self.precipitation_group
+                && (self.area_records.is_empty() || self.rain_for_area(i).is_some()),
             loss: self.infiltration[i]
                 .as_ref()
                 .map(|layer| {
@@ -2833,10 +2969,10 @@ impl Model {
                     Ok::<_, String>(loss)
                 })
                 .transpose()?,
-            rain: self.precipitation.as_ref().map(|rain| RainDepths {
+            rain: self.rain_for_area(i).map(|(rain, stencil)| RainDepths {
                 step: vec![0.0; mesh.physical_cell_count],
                 total: vec![0.0; mesh.physical_cell_count],
-                state: rain.state(i),
+                state: rain.state(stencil),
             }),
             evapotranspiration: self.evapotranspiration.map(|potential| DryingDepths {
                 potential,
@@ -2846,7 +2982,7 @@ impl Model {
             }),
             velocity_envelope_started: vec![false; if summaries { mesh.faces.len() } else { 0 }],
             volume: VolumeTally {
-                rain_area: self.precipitation.as_ref().map(|_| {
+                rain_area: self.rain_for_area(i).map(|_| {
                     mesh.cells[..mesh.physical_cell_count]
                         .iter()
                         .map(|cell| f64::from(cell.surface_area))
@@ -3071,9 +3207,8 @@ impl Model {
             // period's rate, and a loss layer takes its part of it (138k-cell plan with a curve number of
             // 70, 7.0.2). Gridded rain does not (Sugar Creek with 20 steps: a dry first row).
             let warm_rain = self
-                .precipitation
-                .as_ref()
-                .and_then(GriddedRain::warmup_rate)
+                .rain_for_area(i)
+                .and_then(|(rain, _)| rain.warmup_rate())
                 .filter(|_| step > area_steps);
             if let Some(rate) = warm_rain {
                 run.warm_rain(rate, warm_step_seconds)?;
@@ -3127,6 +3262,9 @@ impl Model {
         run.area_ramp = false;
         run.warm_steps = steps;
         run.area_warm_steps = area_steps;
+        if self.unramped_area_flow {
+            run.forcing.prepare_unramped_area_flow();
+        }
         run.region_warmup = warm_regions.map_or_else(Vec::new, |regions| regions.totals());
         if self.mesh_links.is_empty() {
             run.finish_start(summaries);
@@ -3303,6 +3441,15 @@ impl PriorState {
     pub(crate) fn velocity(&self) -> Vec<f64> {
         self.face_velocity.iter().map(|&v| f64::from(v)).collect()
     }
+}
+
+/// Only physical cells strictly below the authored pool level gain water at startup.
+fn pool_wets_cells(mesh: &Mesh, level: Option<f32>) -> bool {
+    level.is_some_and(|z| {
+        mesh.cells[..mesh.physical_cell_count]
+            .iter()
+            .any(|cell| z > cell.minimum_elevation)
+    })
 }
 
 /// Per-area initial water surfaces from the execution sidecar. After the steady boundary cards
@@ -4842,6 +4989,27 @@ impl VolumeTally {
     }
 }
 
+/// All areas and line types share one group on each output clock.
+fn check_shared_boundary_names<'a>(
+    external: impl Iterator<Item = &'a str>,
+    internal: impl Iterator<Item = &'a str>,
+) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let lines = external
+        .map(|name| (name, false))
+        .chain(internal.map(|name| (name, true)));
+    for (name, per_cell) in lines {
+        for dataset in fast_unsteady_results::twod::boundary_dataset_names(name, per_cell) {
+            if !seen.insert(dataset.clone()) {
+                return Err(format!(
+                    "duplicate dataset {dataset:?} in the shared boundary output"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn boundary_series(mesh: &Mesh, line: &BoundaryLine) -> BoundarySeries {
     let face_ids: Vec<_> = line.faces.iter().map(|face| face.index as i32).collect();
     let flow_cells: Option<Vec<_>> = matches!(line.kind, BoundaryKind::Flow { .. }).then(|| {
@@ -5262,6 +5430,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn river_exchange_never_selects_the_independent_area_summary() {
+        let mut model = flow_model(0, 0);
+        assert_eq!(model.independent_acres(true), None);
+        model.geometry.areas.push(two_cell_area());
+        assert!(model.independent_acres(true).unwrap() > 0.0);
+        assert_eq!(model.independent_acres(false), None);
+    }
+
+    #[test]
+    fn shared_boundary_names_include_derived_datasets_and_internal_lines() {
+        let check = |external: &[&str], internal: &[&str]| {
+            check_shared_boundary_names(external.iter().copied(), internal.iter().copied())
+        };
+        assert!(check(&["Out", "Out"], &[]).is_err());
+        assert!(check(&["Out", "Out - Stage per Face"], &[]).is_err());
+        assert!(check(&["Out"], &["Out - Flow per Face"]).is_err());
+        assert!(check(&["Out"], &["Out"]).is_err());
+        assert!(check(&["Mid - Flow per Cell"], &["Mid"]).is_err());
+        assert!(check(&[], &["Mid - Stage per Face", "Mid"]).is_err());
+        assert!(
+            check(
+                &["Out", "Mid - Flow per Face"],
+                &["Mid", "Out - Flow per Cell"]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn area_warmup_prescribes_fd_stage_only_if_supplied() {
         let model = Model {
             geometry: Geometry {
@@ -5271,7 +5468,9 @@ pub(crate) mod tests {
             cell_velocity_omitted: None,
             gravity: 32.174,
             precipitation: None,
+            area_records: Vec::new(),
             precipitation_group: false,
+            unramped_area_flow: false,
             infiltration: vec![None],
             evapotranspiration: None,
             pool_connection: None,
@@ -5375,7 +5574,9 @@ pub(crate) mod tests {
                 areas: vec![two_cell_area()],
             },
             precipitation: None,
+            area_records: Vec::new(),
             precipitation_group: false,
+            unramped_area_flow: false,
             infiltration: vec![None],
             evapotranspiration: None,
             pool_connection: None,
