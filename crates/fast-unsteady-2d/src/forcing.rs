@@ -1647,7 +1647,10 @@ impl<'a> FaceForcing<'a> {
             let (cell, _) = mesh.boundary_cell(face).unwrap();
             match initial {
                 InitialFaces::Pool(level) => level.max(mesh.cells[cell].minimum_elevation),
-                _ => stage[cell] as f32,
+                // An initially dry cell has not yet received the stage-line flood on
+                // this row, even when its first reported water surface already has.
+                InitialFaces::Dry => mesh.cells[cell].minimum_elevation,
+                InitialFaces::State => stage[cell] as f32,
             }
         })
     }
@@ -3295,6 +3298,10 @@ pub(crate) mod tests {
             forcing.unstepped_line_stages(0, &stage, InitialFaces::Pool(100.25), &mut samples);
         assert_eq!(lowest, Some(100.25));
         assert_eq!(samples, [[100.25, 0.0], [100.5, 0.0]]);
+        let lowest = forcing.unstepped_line_stages(0, &stage, InitialFaces::Dry, &mut samples);
+        let beds = [0, 1].map(|i| area.mesh.cells[i].minimum_elevation);
+        assert_eq!(lowest, Some(beds[0].min(beds[1])));
+        assert_eq!(samples, beds.map(|z| [z, 0.0]));
     }
 
     #[test]

@@ -119,6 +119,9 @@ pub struct Model {
     /// The plan's float32 `Gravity` (ft/s²), for `Face Shear Stress`; NaN when unreadable.
     pub(crate) gravity: f32,
     pub precipitation: Option<GriddedRain>,
+    /// Independent area records in geometry order. A missing record leaves that mesh dry.
+    /// Each record has one uniform stencil, local to the named mesh.
+    area_records: Vec<Option<GriddedRain>>,
     /// Native's per-area precipitation flag: the plan HDF holds the `Precipitation` group,
     /// whatever its mode or amount. The router refuses a normal-depth line when the group exists
     /// without a gridded record, because no HEC-RAS run confirms that case.
@@ -1108,6 +1111,18 @@ impl Model {
         Ok(())
     }
 
+    fn independent_acres(&self) -> Option<f64> {
+        (self.geometry.areas.len() > 1 && self.mesh_links.is_empty()).then(|| {
+            self.geometry
+                .areas
+                .iter()
+                .flat_map(|area| &area.mesh.cells[..area.mesh.physical_cell_count])
+                .map(|cell| f64::from(cell.surface_area))
+                .sum::<f64>()
+                / 43_560.0
+        })
+    }
+
     /// Assemble the native-layout result tree from a fixed-step development run.
     pub fn fixed_step_result_tree(
         &self,
@@ -1192,13 +1207,23 @@ impl Model {
         )
         .map_err(|error| error.to_string())?
         .unwrap_or(0.0);
-        add_coupled_run_summary(
-            &mut tree,
-            cores,
-            &volume,
-            output.pool_results.as_ref().map(|r| &r.volume),
-            max_wsel_error,
-        );
+        if let Some(acres) = self.independent_acres() {
+            fast_unsteady_results::twod::add_independent_run_summary(
+                &mut tree,
+                cores,
+                &volume,
+                max_wsel_error,
+                acres,
+            );
+        } else {
+            add_coupled_run_summary(
+                &mut tree,
+                cores,
+                &volume,
+                output.pool_results.as_ref().map(|r| &r.volume),
+                max_wsel_error,
+            );
+        }
         let iterations: Vec<_> = areas
             .iter()
             .zip(&output.areas)
@@ -1752,7 +1777,7 @@ impl Model {
         }
 
         let area_rain = if inputs.precipitation_hydrograph {
-            precipitation_hydrograph::read(bundle)?
+            Some(precipitation_hydrograph::read_all(bundle)?).filter(|records| !records.is_empty())
         } else {
             None
         };
@@ -1780,6 +1805,17 @@ impl Model {
             connection.check_boundaries(&boundaries[connection.area])?;
         }
         let n = geometry.areas.len();
+        if n > 1 && mesh_links.is_empty() && !coupled {
+            let mut seen = std::collections::BTreeSet::new();
+            for line in boundaries.iter().flatten() {
+                if !seen.insert(&line.name) {
+                    return Err(format!(
+                        "duplicate boundary line {:?} in the shared boundary output",
+                        line.name
+                    ));
+                }
+            }
+        }
         let areas = AreaControlReader { parameters, len: n };
         let requested = crate::additional_outputs::AdditionalOutputs::requested(parameters);
         let cell_velocity_omitted = if requested.cell_velocity {
@@ -1853,6 +1889,30 @@ impl Model {
         } else {
             plan_warmup_count.unwrap_or(0)
         };
+        if n > 1 && mesh_links.is_empty() && !coupled {
+            if initial_elevations.iter().any(Option::is_some)
+                || point_data
+                || restart.is_some()
+                || prior.is_some()
+            {
+                return Err(
+                    "independent areas require a computed start without authored elevations".into(),
+                );
+            }
+            if theta.iter().any(|&v| v != 1.0)
+                || warm.iter().any(|&v| v != 0.0)
+                || plan_warmup_count.unwrap_or(0) > 0
+            {
+                return Err(
+                    "independent diffusion-wave areas require theta 1 and no warm-up".into(),
+                );
+            }
+            if boundaries.iter().flatten().any(|line| {
+                matches!(&line.kind, BoundaryKind::Flow { series, .. } if series.at(0.0) != 0.0)
+            }) {
+                return Err("independent areas require zero initial imposed flow".into());
+            }
+        }
         let gate_flow_tolerance = same_mesh_links
             .iter()
             .any(|link| link.has_outlets() || link.breach_identity().is_some())
@@ -1873,16 +1933,38 @@ impl Model {
             ));
         }
         let native_courant = NativeCourantControls::read(h)?;
+        if n > 1 && mesh_links.is_empty() && !coupled && native_courant.is_some() {
+            return Err("independent areas require fixed steps".into());
+        }
         // Both clocks sample area rain at step end, with different rate rounding.
-        let mut precipitation = match area_rain {
-            Some(record) if native_courant.is_some() => Some(
-                GriddedRain::read_area_hydrograph_constant_rate(record, &geometry, start)?,
-            ),
-            Some(record) => Some(GriddedRain::read_area_hydrograph(record, &geometry, start)?),
-            None => GriddedRain::read_bundle(bundle, &geometry, start)?,
+        let mut area_records = Vec::new();
+        let mut precipitation = if let Some(records) = area_rain {
+            area_records.resize_with(n, || None);
+            for record in records {
+                let i = geometry
+                    .areas
+                    .iter()
+                    .position(|a| a.name == record.area)
+                    .ok_or_else(|| format!("unknown precipitation area {:?}", record.area))?;
+                area_records[i] = Some(if native_courant.is_some() {
+                    GriddedRain::read_area_hydrograph_constant_rate(record, &geometry, start)?
+                } else {
+                    GriddedRain::read_area_hydrograph(record, &geometry, start)?
+                });
+            }
+            // Single-mesh callers (including SWE-ELM) use the original one-stencil product.
+            if n == 1 {
+                area_records.pop().flatten()
+            } else {
+                None
+            }
+        } else {
+            GriddedRain::read_bundle(bundle, &geometry, start)?
         };
-        // An opt-in ensemble storm multiplier; unset (1) leaves the rain read unchanged.
-        if let Some(rain) = precipitation.as_mut() {
+        for rain in precipitation
+            .iter_mut()
+            .chain(area_records.iter_mut().flatten())
+        {
             rain.scale_depths(crate::precipitation::RainScale::current());
         }
         let precipitation_group = crate::precipitation::has_active_group(h)?;
@@ -2128,6 +2210,7 @@ impl Model {
             cell_velocity_omitted,
             gravity: plan_gravity(parameters),
             precipitation,
+            area_records,
             // An area-wide record is precipitation too for the line-stage rule.
             precipitation_group: precipitation_group || area_hydrograph,
             infiltration,
@@ -2174,11 +2257,24 @@ impl Model {
         Ok(model)
     }
 
+    /// The product and stencil used by mesh i on either clock.
+    fn rain_for_area(&self, i: usize) -> Option<(&GriddedRain, usize)> {
+        if self.area_records.is_empty() {
+            self.precipitation.as_ref().map(|rain| (rain, i))
+        } else {
+            self.area_records[i].as_ref().map(|rain| (rain, 0))
+        }
+    }
+
     /// Start the rain and the boundary series `seconds` later, over the initial water of the plan.
     /// For a probe ([`crate::step_stats::Probe`]): a run of such a model is not one of the plan.
     pub(crate) fn advance_forcing(&mut self, seconds: f64) {
         boundary::advance(&mut self.boundaries, &mut self.internal_lines, seconds);
-        if let Some(rain) = &mut self.precipitation {
+        for rain in self
+            .precipitation
+            .iter_mut()
+            .chain(self.area_records.iter_mut().flatten())
+        {
             rain.advance(seconds);
         }
     }
@@ -2419,7 +2515,10 @@ impl Model {
                 // stepping (`run_native_courant`) never retries a step.
                 let rain_snapshot: Option<Vec<RainState>> = options
                     .courant
-                    .filter(|_| options.rainfall.is_none() && self.precipitation.is_some())
+                    .filter(|_| {
+                        options.rainfall.is_none()
+                            && (self.precipitation.is_some() || !self.area_records.is_empty())
+                    })
                     .map(|_| {
                         runs.iter()
                             .filter_map(|run| run.rain.as_ref().map(|r| r.state.clone()))
@@ -2439,16 +2538,16 @@ impl Model {
                         if let Some(rainfall) = options.rainfall {
                             area.sources.fill(0.0);
                             rainfall(i, span.start + span.seconds * 0.5, &mut area.sources)?;
-                        } else if let Some(rain) = &self.precipitation {
+                        } else if let Some((rain, stencil)) = self.rain_for_area(i) {
                             area.rain_sources(
                                 rain,
-                                i,
+                                stencil,
                                 rain_hours,
                                 rain_hours + span.seconds / 3600.0,
                                 span.seconds,
                             )?;
                         }
-                        if options.rainfall.is_some() || self.precipitation.is_some() {
+                        if options.rainfall.is_some() || area.rain.is_some() {
                             for (rate, cell) in
                                 area.sources.iter_mut().zip(&area.geometry.mesh.cells)
                             {
@@ -2813,7 +2912,8 @@ impl Model {
             additional: self.additional,
             gravity: self.gravity,
             cell_velocity_input: Default::default(),
-            precipitation_flag: self.precipitation_group,
+            precipitation_flag: self.precipitation_group
+                && (self.area_records.is_empty() || self.rain_for_area(i).is_some()),
             loss: self.infiltration[i]
                 .as_ref()
                 .map(|layer| {
@@ -2826,10 +2926,10 @@ impl Model {
                     Ok::<_, String>(loss)
                 })
                 .transpose()?,
-            rain: self.precipitation.as_ref().map(|rain| RainDepths {
+            rain: self.rain_for_area(i).map(|(rain, stencil)| RainDepths {
                 step: vec![0.0; mesh.physical_cell_count],
                 total: vec![0.0; mesh.physical_cell_count],
-                state: rain.state(i),
+                state: rain.state(stencil),
             }),
             evapotranspiration: self.evapotranspiration.map(|potential| DryingDepths {
                 potential,
@@ -2839,7 +2939,7 @@ impl Model {
             }),
             velocity_envelope_started: vec![false; if summaries { mesh.faces.len() } else { 0 }],
             volume: VolumeTally {
-                rain_area: self.precipitation.as_ref().map(|_| {
+                rain_area: self.rain_for_area(i).map(|_| {
                     mesh.cells[..mesh.physical_cell_count]
                         .iter()
                         .map(|cell| f64::from(cell.surface_area))
@@ -3063,9 +3163,8 @@ impl Model {
             // period's rate, and a loss layer takes its part of it (138k-cell plan with a curve number of
             // 70, 7.0.2). Gridded rain does not (Sugar Creek with 20 steps: a dry first row).
             let warm_rain = self
-                .precipitation
-                .as_ref()
-                .and_then(GriddedRain::warmup_rate)
+                .rain_for_area(i)
+                .and_then(|(rain, _)| rain.warmup_rate())
                 .filter(|_| step > area_steps);
             if let Some(rate) = warm_rain {
                 run.warm_rain(rate, warm_step_seconds)?;
@@ -5222,6 +5321,7 @@ pub(crate) mod tests {
             cell_velocity_omitted: None,
             gravity: 32.174,
             precipitation: None,
+            area_records: Vec::new(),
             precipitation_group: false,
             infiltration: vec![None],
             evapotranspiration: None,
@@ -5326,6 +5426,7 @@ pub(crate) mod tests {
                 areas: vec![two_cell_area()],
             },
             precipitation: None,
+            area_records: Vec::new(),
             precipitation_group: false,
             infiltration: vec![None],
             evapotranspiration: None,

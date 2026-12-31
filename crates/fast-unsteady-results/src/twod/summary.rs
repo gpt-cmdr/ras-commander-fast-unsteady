@@ -122,6 +122,61 @@ pub fn add_coupled_run_summary(
     pool: Option<&PoolVolume>,
     max_wsel_error: f32,
 ) {
+    write_summary(tree, cores, areas, pool, max_wsel_error, None);
+}
+
+/// Independent areas have no exchange. Native writes the area balance at both
+/// summary paths and links each line into the shared boundary group on every clock.
+pub fn add_independent_run_summary(
+    tree: &mut ResultsTree,
+    cores: i32,
+    areas: &[(&str, VolumeAccounting)],
+    max_wsel_error: f32,
+    acres: f64,
+) {
+    for (area, volume) in areas {
+        super::add_area_volume_attributes(
+            tree,
+            area,
+            volume,
+            [volume.flux_in, volume.flux_out, 0.0, 0.0],
+        );
+    }
+    // Alias parents with no datasets of their own must be explicit groups.
+    let mut parents = std::collections::BTreeSet::new();
+    for dataset in &tree.datasets {
+        if let Some((series, rest)) = dataset.name.split_once("/2D Flow Areas/")
+            && let Some((_, name)) = rest.split_once("/Boundary Conditions/")
+        {
+            let parent = format!("{series}/Boundary Conditions");
+            tree.hard_links
+                .push((format!("{parent}/{name}"), dataset.name.clone()));
+            parents.insert(parent);
+        }
+    }
+    for parent in parents {
+        tree.group(&parent, vec![]);
+    }
+    let blocks = format!("{UNSTEADY}/Output/Output Blocks");
+    tree.hard_links.push((
+        format!("{blocks}/Computation Block/2D Global/2D Area(s)"),
+        format!("{UNSTEADY}/Geometry Info/2D Area(s)"),
+    ));
+    tree.hard_links.push((
+        format!("{blocks}/DSS Hydrograph Output/Summary Output"),
+        BASE_SUMMARY.to_owned(),
+    ));
+    write_summary(tree, cores, areas, None, max_wsel_error, Some(acres));
+}
+
+fn write_summary(
+    tree: &mut ResultsTree,
+    cores: i32,
+    areas: &[(&str, VolumeAccounting)],
+    pool: Option<&PoolVolume>,
+    max_wsel_error: f32,
+    independent_acres: Option<f64>,
+) {
     let summary = format!("{UNSTEADY}/Summary");
     tree.groups.retain(|(path, _)| path != &summary);
     tree.group(
@@ -145,6 +200,17 @@ pub fn add_coupled_run_summary(
     // Plan precipitation excess: acre-feet summed over areas; inches from the summed volume and
     // the summed physical cell area (each area's acres = acre-feet * 12 / inches).
     let mut precip: Option<(f32, f64)> = None;
+    // Include dry meshes in the plan depth, even if none of their cells received rain.
+    let mean_inches = independent_acres.filter(|&a| a > 0.0).and_then(|acres| {
+        let sum = areas
+            .iter()
+            .filter_map(|(_, v)| v.precipitation_excess.map(|v| v[0]))
+            .reduce(|a, b| a + b)?;
+        Some((f64::from(sum) * 12.0 / acres) as f32)
+    });
+    // For a mesh without a record, 7.0.2 leaves the inches field at the preceding
+    // value (the plan mean before the first mesh). Its actual rain volume is zero.
+    let mut last_inches = mean_inches;
     for (area, volume) in areas {
         total.error += volume.error;
         total.flux_in += volume.flux_in;
@@ -168,6 +234,12 @@ pub fn add_coupled_run_summary(
             let (sum, area_acres) = precip.get_or_insert((0.0, 0.0));
             *sum += acre_feet;
             *area_acres += acres;
+            if independent_acres.is_some() {
+                last_inches = Some(inches);
+            }
+        } else if let Some(inches) = last_inches {
+            attrs.push(attr_f32("Precip Excess (acre feet)", 0.0));
+            attrs.push(attr_f32("Precip Excess (inches)", inches));
         }
         attrs.extend([
             attr_f32("Vol Starting", volume.volume_start),
@@ -220,7 +292,9 @@ pub fn add_coupled_run_summary(
         attr_f32("Error Percent", percent),
     ];
     if let Some((acre_feet, acres)) = precip {
-        let inches = if acres > 0.0 {
+        let inches = if let Some(mean) = mean_inches {
+            mean
+        } else if acres > 0.0 {
             (f64::from(acre_feet) * 12.0 / acres) as f32
         } else {
             0.0

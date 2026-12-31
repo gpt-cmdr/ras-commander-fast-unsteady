@@ -41,7 +41,8 @@ pub use rows::BlockRows;
 pub use series::{Extremes, SeriesValues, StreamedRows};
 pub use summary::{
     AreaSummary, COMPUTE_MESSAGES_PATH, Extremum, add_area_summary, add_compute_messages,
-    add_coupled_run_summary, add_restarted_area_summary, add_run_summary,
+    add_coupled_run_summary, add_independent_run_summary, add_restarted_area_summary,
+    add_run_summary,
 };
 
 pub use warmup::{prepend_base_rows, warmup_days};

@@ -56,32 +56,60 @@ impl Storm {
         base_step_seconds: f64,
     ) -> Result<Option<Self>, String> {
         let start = parse_datetime(&bundle.summary.plan.simulation_start)?;
-        // The cumulative mean rain, inches, at the end of each record period.
-        let mut fallen = Vec::new();
-        let periods = match precipitation_hydrograph::read(bundle)? {
-            Some(record) => {
-                let depths = record.ordinates.iter();
-                let depths =
-                    depths.map(|&[day, depth]| (f64::from(day) * 86_400.0, f64::from(depth)));
-                Some(depths.collect())
-            }
-            None => precipitation::mean_depths(&bundle.h5, start)?,
-        };
-        let area_record = precipitation_hydrograph::present(bundle)?;
-        if let Some(periods) = &periods {
+        let area: f64 = geometry
+            .areas
+            .iter()
+            .flat_map(|area| &area.mesh.cells[..area.mesh.physical_cell_count])
+            .map(|cell| f64::from(cell.surface_area))
+            .sum();
+        // Each area can have its own clock. Interpolate its cumulative depth first,
+        // then average over the entire domain (including areas without a record).
+        let records = precipitation_hydrograph::read_all(bundle)?;
+        let area_record = !records.is_empty();
+        let mut storms = Vec::new();
+        if !area_record && let Some(periods) = precipitation::mean_depths(&bundle.h5, start)? {
+            storms.push((1.0, periods));
+        }
+        for record in records {
+            let mesh = &geometry
+                .areas
+                .iter()
+                .find(|a| a.name == record.area)
+                .ok_or_else(|| format!("unknown precipitation area {:?}", record.area))?
+                .mesh;
+            let surface: f64 = mesh.cells[..mesh.physical_cell_count]
+                .iter()
+                .map(|cell| f64::from(cell.surface_area))
+                .sum();
+            let depths = record
+                .ordinates
+                .iter()
+                .map(|&[day, depth]| (f64::from(day) * 86_400.0, f64::from(depth)));
+            storms.push((surface / area.max(1.0), depths.collect()));
+        }
+        for (weight, periods) in &mut storms {
             let length = match periods.as_slice() {
                 [(first, _), (second, _), ..] => second - first,
                 _ => 0.0,
             };
             let mut total = 0.0;
+            let mut fallen = Vec::new();
             fallen.extend(periods.first().map(|&(end, _)| (end - length, 0.0)));
-            for &(end, depth) in periods {
-                total += depth / 12.0;
-                // The last of two equal times holds.
-                fallen.retain(|&(t, _)| t < end);
+            for &(end, depth) in periods.iter() {
+                total += depth / 12.0 * *weight;
+                while fallen.last().is_some_and(|&(t, _)| t >= end) {
+                    fallen.pop();
+                }
                 fallen.push((end, total));
             }
+            *periods = fallen;
         }
+        let fallen = |t| {
+            storms
+                .iter()
+                .map(|(_, points)| interpolate(points, t))
+                .sum::<f64>()
+        };
         let mut internal: Vec<Vec<InternalLine>> = Vec::new();
         let lines =
             boundary::read_with_reach(bundle, geometry, true, area_record, Some(&mut internal))?;
@@ -94,12 +122,6 @@ impl Storm {
             })
             .collect();
         inflows.extend(internal.iter().flatten().map(|line| &line.series));
-        let area: f64 = geometry
-            .areas
-            .iter()
-            .flat_map(|area| &area.mesh.cells[..area.mesh.physical_cell_count])
-            .map(|cell| f64::from(cell.surface_area))
-            .sum();
         // A whole number of base steps, so a start taken from the storm keeps the plan's clock.
         let base = base_step_seconds;
         let stride = (window_seconds as f64 / POINTS / base).ceil().max(1.0) * base;
@@ -111,13 +133,13 @@ impl Storm {
                 .map(|series| series.at(t).max(0.0))
                 .sum::<f64>()
         };
-        let dry = interpolate(&fallen, 0.0);
+        let dry = fallen(0.0);
         for k in 0..points {
             let t = k as f64 * stride;
             if k > 0 && !inflows.is_empty() {
                 inflow_ft += flow_at(t - 0.5 * stride) * stride / area.max(1.0);
             }
-            water_ft.push(interpolate(&fallen, t) - dry + inflow_ft);
+            water_ft.push(fallen(t) - dry + inflow_ft);
         }
         let total = water_ft.last().copied().unwrap_or(0.0);
         Ok((total > 0.0).then_some(Self {

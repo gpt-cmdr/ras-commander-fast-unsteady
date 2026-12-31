@@ -816,6 +816,15 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
     }
     let areas = rows(bundle, AREAS)?;
     let two_mesh = areas != 1 && two_mesh_candidate(bundle, areas, two_d_only)?;
+    let independent = independent_dw(bundle, areas)?;
+    if areas > 1 && !independent && fast_unsteady_bundle::precipitation_hydrograph::present(bundle)?
+    {
+        out.push(refusal(
+            fast_unsteady_bundle::precipitation_hydrograph::OUT_OF_SCOPE,
+            "multiple areas with precipitation hydrographs must be independent diffusion-wave meshes",
+            "P4",
+        ));
+    }
     if two_mesh && areas > 2 {
         out.push(refusal_gated(
             Gate::MultipleAreas.name(),
@@ -826,7 +835,7 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
             Gate::MultipleAreas,
         ));
     }
-    if areas != 1 && !two_mesh {
+    if areas != 1 && !two_mesh && !independent {
         let lateral_dw = !two_d_only
             && !attached
             && !finite_volume
@@ -857,7 +866,7 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
             out.push(refusal(
                 "geometry.2d_multiple_areas",
                 format!(
-                    "{areas} 2D flow areas (qualified: one, or diffusion-wave areas joined only by SA/2D connections)"
+                    "{areas} 2D flow areas (qualified: one, independent 7.0 diffusion-wave areas, or diffusion-wave areas joined only by SA/2D connections)"
                 ),
                 "P4",
             ));
@@ -972,6 +981,20 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
     }
     let infiltration_layers = area_infiltration(&bundle.h5)?;
     let infiltration = infiltration_layers.iter().any(|a| a.layer.is_some());
+    if independent && courant {
+        out.push(refusal(
+            "geometry.2d_multiple_areas",
+            "independent areas require fixed steps: Courant face flows missed the native tolerance",
+            "P4",
+        ));
+    }
+    if infiltration && independent {
+        out.push(refusal(
+            "geometry.2d_multiple_areas",
+            "infiltration on independent diffusion-wave areas has no native comparison",
+            "P4",
+        ));
+    }
     let scope = rain_courant_scope(
         bundle,
         two_d_only,
@@ -2743,6 +2766,15 @@ pub fn rain_courant_admitted(bundle: &Bundle) -> Result<(bool, bool), String> {
     Ok((scope.rain && inside, scope.courant && inside))
 }
 
+/// With no exchange structure, all meshes advance on the same plan clock.
+fn independent_dw(bundle: &Bundle, areas: u64) -> Result<bool, String> {
+    Ok(areas >= 2
+        && fast_unsteady_bundle::precipitation_hydrograph::multi_area_dw(bundle)
+        && rows(bundle, STRUCTURES)? == 0
+        && rows(bundle, STORAGE)? == 0
+        && !crate::precipitation::has_active_group(&bundle.h5)?)
+}
+
 /// Two or more 2D areas joined only by SA/2D connections between different areas, in a
 /// 2D-only diffusion-wave plan. Such a plan goes on to [`build`], where `MeshLink::read_all`
 /// admits only the qualified connection forms; the model steps any number of areas and links
@@ -3058,7 +3090,8 @@ fn build_with_startup(
         }
         let admit = Admissions {
             ic_point_levels: options.ic_point_levels && !allow_breach,
-            precipitation_hydrograph: options.precipitation_hydrograph,
+            precipitation_hydrograph: options.precipitation_hydrograph
+                || fast_unsteady_bundle::precipitation_hydrograph::multi_area_dw(bundle),
             same_mesh_connections: options.same_mesh_connections,
             same_mesh_above_last_knot: options.same_mesh_above_last_knot,
             advanced_convergence: options.advanced_convergence,
@@ -3301,8 +3334,18 @@ fn two_d_route(
     let links = model.mesh_link_count() as u64;
     let areas = rows(bundle, AREAS)?;
     if areas >= 2 {
-        // `precheck` passed only DW plans whose structures all join two different areas; the
-        // reader has refused every connection other than the qualified forms.
+        if !swe && links == 0 && independent_dw(bundle, areas)? {
+            return Ok(Ok(Route {
+                engine,
+                accounts_structures: false,
+                accounts_storage_areas: false,
+                accounts_lateral_inflows: false,
+                accounts_calibration_regions: model.writes_calibration_regions(),
+                accounts_breach: false,
+                counts: RouteCounts::default(),
+                detail: format!("{areas} independent diffusion-wave 2D flow areas"),
+            }));
+        }
         if swe || links == 0 || links != structures {
             return rejected(
                 engine,

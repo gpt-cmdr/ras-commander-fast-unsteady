@@ -28,14 +28,38 @@ pub fn present(bundle: &Bundle) -> Result<bool, String> {
 /// Read the 7.0 US customary area precipitation record for the one-area reader.
 /// A missing group is harmless. A present empty or ambiguous group is a refusal.
 pub fn read(bundle: &Bundle) -> Result<Option<AreaPrecipitation>, String> {
+    let mut records = read_all(bundle)?;
+    if records.len() > 1 {
+        return Err("expected exactly one precipitation hydrograph on the 2D area".into());
+    }
+    Ok(records.pop())
+}
+
+/// The plan portion of the disconnected diffusion-wave form. Geometry and
+/// controls are checked by the 2D route before a solve can be admitted.
+pub fn multi_area_dw(bundle: &Bundle) -> bool {
+    let summary = &bundle.summary;
+    let plan = &summary.plan_parameters;
+    summary.ruleset == Some(RuleSet::Hecras70)
+        && summary.written_by == RuleSet::Hecras70
+        && summary.units_system == "US Customary"
+        && summary.cross_sections == 0
+        && plan.get("2D Only").and_then(Value::as_text) == Some("True")
+        && matches!(plan.get("2D Equation Set"), Some(Value::Texts(sets))
+            if sets.len() > 1 && sets.iter().all(|s| s == "Diffusion Wave"))
+}
+
+/// Read every named area record. HDF member order need not be mesh order.
+pub fn read_all(bundle: &Bundle) -> Result<Vec<AreaPrecipitation>, String> {
     let h = &bundle.h5;
     if !h.exists(PATH)? {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let (groups, datasets) = h.members(PATH)?;
-    let [dataset] = datasets.as_slice() else {
+    let multiple = multi_area_dw(bundle);
+    if datasets.is_empty() || (!multiple && datasets.len() != 1) {
         return Err("expected exactly one precipitation hydrograph on the 2D area".into());
-    };
+    }
     if !groups.is_empty() {
         return Err("precipitation hydrograph group has unexpected children".into());
     }
@@ -52,7 +76,7 @@ pub fn read(bundle: &Bundle) -> Result<Option<AreaPrecipitation>, String> {
         Some(RuleSet::Hecras66) => equation == Some("Diffusion Wave"),
         None => false,
     };
-    if !equation_admitted
+    if !(multiple || equation_admitted)
         || bundle.summary.units_system != "US Customary"
         || bundle.summary.cross_sections != 0
         || plan.get("2D Only").and_then(Value::as_text) != Some("True")
@@ -63,13 +87,62 @@ pub fn read(bundle: &Bundle) -> Result<Option<AreaPrecipitation>, String> {
         );
     }
 
+    let mut records = Vec::with_capacity(datasets.len());
+    let mut seen = std::collections::BTreeSet::new();
+    let nodes = if multiple {
+        h.compound_strings(
+            "Geometry/GeomPreprocess/Node Info/Node Attributes",
+            &["Type", "Name"],
+        )?
+    } else {
+        Vec::new()
+    };
+    for dataset in datasets {
+        let record = read_record(bundle, &dataset, &nodes)?;
+        if !seen.insert(record.area.clone()) {
+            return Err(format!(
+                "duplicate precipitation hydrograph for {:?}",
+                record.area
+            ));
+        }
+        if dataset.strip_prefix("2D: ") != Some(&record.area) {
+            return Err("precipitation hydrograph does not name a single 2D area".into());
+        }
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn read_record(
+    bundle: &Bundle,
+    dataset: &str,
+    nodes: &[Vec<String>],
+) -> Result<AreaPrecipitation, String> {
+    let h = &bundle.h5;
     let path = format!("{PATH}/{dataset}");
     let attrs = h.attrs(&path)?;
     let attr = |key| attrs.get(key).and_then(Value::as_text);
     let area = attr("2D Flow Area").filter(|s| !s.is_empty());
-    let Some(area) = area.filter(|area| dataset.strip_prefix("2D: ") == Some(*area)) else {
+    let Some(area) = area else {
         return Err("precipitation hydrograph does not name a single 2D area".into());
     };
+    if multi_area_dw(bundle) {
+        if attrs.contains_key("BC Line") || attr("Data Type") != Some("PER-CUM") {
+            return Err(
+                "independent areas require an area-wide PER-CUM precipitation record".into(),
+            );
+        }
+        let number = attrs.get("Node Index").and_then(Value::as_f64);
+        if !nodes
+            .iter()
+            .enumerate()
+            .any(|(i, node)| node == &["2D Area", area] && number == Some((i + 1) as f64))
+        {
+            return Err(format!(
+                "unknown 2D area or mismatched precipitation Node Index for {area:?}"
+            ));
+        }
+    }
     // In this compiled group native handles both labels as interval depths.
     if !matches!(attr("Data Type"), Some("PER-CUM" | "INST-VAL"))
         || attr("Interval") != Some("Days")
@@ -91,10 +164,10 @@ pub fn read(bundle: &Bundle) -> Result<Option<AreaPrecipitation>, String> {
     }
     let ordinates = values.as_chunks::<2>().0.to_vec();
     // A regular series can begin late. Its first depth is unread even across a long gap.
-    if attr("Data Type") == Some("INST-VAL")
+    if (multi_area_dw(bundle) || attr("Data Type") == Some("INST-VAL"))
         && regular_interval_hours(ordinates.iter().map(|row| row[0] * 24.0)).is_none()
     {
-        return Err("INST-VAL area precipitation requires regular elapsed-day ordinates".into());
+        return Err("area precipitation requires regular elapsed-day ordinates".into());
     }
     let [first_day, first_depth] = ordinates[0];
     if first_day < 0.0
@@ -106,11 +179,11 @@ pub fn read(bundle: &Bundle) -> Result<Option<AreaPrecipitation>, String> {
     {
         return Err("precipitation hydrograph requires a regular series or a dry first ordinate for a delayed irregular series, and increasing times with finite nonnegative depths".into());
     }
-    Ok(Some(AreaPrecipitation {
+    Ok(AreaPrecipitation {
         area: area.to_owned(),
         start_date: start_date.to_owned(),
         ordinates,
-    }))
+    })
 }
 
 /// Relative tolerance on record times, which are binary32 products of the record interval.
@@ -177,12 +250,11 @@ pub fn first_ordinate_warning(area: &str, ordinates: &[[f32; 2]]) -> Option<Stri
 /// The [`first_ordinate_warning`] of the plan's area record. Nothing without a record, and nothing
 /// when the record does not read: that refusal is reported by the capability check.
 pub fn warnings(bundle: &Bundle) -> Vec<String> {
-    match read(bundle) {
-        Ok(Some(record)) => first_ordinate_warning(&record.area, &record.ordinates)
-            .into_iter()
-            .collect(),
-        _ => Vec::new(),
-    }
+    read_all(bundle)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|record| first_ordinate_warning(&record.area, &record.ordinates))
+        .collect()
 }
 
 #[cfg(test)]

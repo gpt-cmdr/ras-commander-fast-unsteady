@@ -501,12 +501,11 @@ impl GriddedRain {
         geometry: &Geometry,
         origin: Instant,
     ) -> Result<usize, String> {
-        let [area] = geometry.areas.as_slice() else {
-            return Err("precipitation hydrograph requires exactly one 2D flow area".into());
-        };
-        if area.name != record.area {
-            return Err("precipitation hydrograph must name the computed area".into());
-        }
+        let area = geometry
+            .areas
+            .iter()
+            .find(|area| area.name == record.area)
+            .ok_or("precipitation hydrograph must name the computed area")?;
         let start = parse_datetime(&record.start_date)?;
         if start < origin
             || (start > origin

@@ -1620,10 +1620,13 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
                 "P3",
             ));
         } else if g == crate::precipitation_hydrograph::GROUP && admit.precipitation_hydrograph {
-            use crate::precipitation_hydrograph::{KEY, OUT_OF_SCOPE, read};
-            f.push(match read(b) {
-                Ok(Some(_)) => ok(KEY, "2D area-wide rainfall excess (admitted by opt-in)"),
-                Ok(None) => refuse(OUT_OF_SCOPE, "missing precipitation hydrograph", "P4"),
+            use crate::precipitation_hydrograph::{KEY, OUT_OF_SCOPE, read_all};
+            f.push(match read_all(b) {
+                Ok(records) if !records.is_empty() => ok(
+                    KEY,
+                    format!("{} area precipitation hydrograph(s)", records.len()),
+                ),
+                Ok(_) => refuse(OUT_OF_SCOPE, "missing precipitation hydrograph", "P4"),
                 Err(detail) => refuse(OUT_OF_SCOPE, detail, "P4"),
             });
         } else if g == crate::precipitation_hydrograph::GROUP
