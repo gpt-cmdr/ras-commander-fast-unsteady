@@ -4847,6 +4847,96 @@
     }
    ],
    "note": "Reference output digest matched the retained PERF-1 comparison."
+  },
+  {
+   "row": 282,
+   "project": "Chippewa_2D (independent DW, two areas, split outlets)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "f1612419d4f0869871ec3b1c268176d3fcd36d854213be4f8e499f3a4ed1be96",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Reference output digest matched the retained independent-area comparisons."
+  },
+  {
+   "row": 283,
+   "project": "Chippewa_2D (independent DW, three areas, split outlets)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "10291a56eeb4cb8aa968d4cbcda887ed3aa48e5e2347ea5eaa62ff9efeef6cf2",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Reference output digest matched the retained independent-area comparisons."
+  },
+  {
+   "row": 284,
+   "project": "Chippewa_2D (independent DW, two areas, rain on b only)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "3fcc5e303d2fbfbf6d31a104ec6fe172d1e98b6613e0adfbbb808f879fa6bfc0",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Reference output digest matched the retained independent-area comparisons."
+  },
+  {
+   "row": 285,
+   "project": "Chippewa_2D (independent DW, three areas, rain on a only)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "435086e72d389f3da3b369694ad55770285823c6ae970d2039328475c141b980",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Reference output digest matched the retained independent-area comparisons."
+  },
+  {
+   "row": 286,
+   "project": "Chippewa_2D (independent DW, two areas, mixed outlets)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "62ac75658aadbaaa2dc18f7823c0cac2902290c4e24ea3d166e5294627fdffa2",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Reference output digest matched the retained independent-area comparisons."
+  },
+  {
+   "row": 287,
+   "project": "Chippewa_2D (independent DW, two areas, mixed outlets, dry)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "39ba1a975402fa6fc028af8822fdffeef6909bf07d4f4ca72900a65fc8671352",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Reference output digest matched the retained independent-area comparisons."
   }
  ]
 }
