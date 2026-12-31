@@ -176,7 +176,21 @@ fn sibling_flag_admits_matching_geometry_with_provenance_and_unqualified_disclos
         write_channel_with_sibling_x(&native_dir, RELEASE_70, "CHANNEL", FAKE_TWO_XS, 3);
 
     // 1. Without --x-from-sibling-plan, mismatched .x## short ID is refused (exit 2).
-    let (code, body, _) = run_cli(&["capabilities", text(&sibling_hdf), "--solver", "faer"]);
+    let (code, body, stderr) = run_cli(&["capabilities", text(&sibling_hdf), "--solver", "faer"]);
+    let (matrix_code, matrix, matrix_err) =
+        run_cli(&["capabilities", text(&sibling_hdf), "--all-solvers"]);
+    assert_eq!(matrix_code, code);
+    assert_eq!(matrix, body);
+    assert_eq!(matrix_err, stderr);
+    assert!(
+        stderr.contains("Re-prepare this plan in HEC-RAS to replace Channel.x01"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("--x-from-sibling-plan") && stderr.contains("same geometry"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(text(&sibling_dir)));
     assert_eq!(code, Some(2), "{body}");
     assert_eq!(body["verdict"], "invalid");
     assert!(

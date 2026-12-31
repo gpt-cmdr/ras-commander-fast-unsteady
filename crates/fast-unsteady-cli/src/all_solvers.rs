@@ -343,7 +343,7 @@ fn with_keys(args: &Args, keys: &[String]) -> Args {
 }
 
 /// Hint discovery is optional. Keep the underlying refusal and explain a failed probe.
-fn hints_for(b: &Bundle, args: &Args, caps: &CapabilityReport) -> Option<opt_in_hints::Hints> {
+fn hints_for(b: &Bundle, args: &Args, caps: &mut CapabilityReport) -> Option<opt_in_hints::Hints> {
     capability_hints(b, args, caps).unwrap_or_else(|e| {
         eprintln!("fast-unsteady: hint: opt-in probe failed: {e}");
         None
@@ -370,14 +370,14 @@ fn required_keys(
             keys.push(opt_in_hints::RULESET_FLAG.into());
         }
         let mut trial = with_keys(args, &keys);
-        let Assessment { caps, .. } = assess_capabilities(b, &mut trial)?;
+        let Assessment { mut caps, .. } = assess_capabilities(b, &mut trial)?;
         if caps.is_supported() {
             break;
         }
         if correction_refused(&caps) {
             return Ok(Vec::new());
         }
-        let Some(next) = hints_for(b, &trial, &caps) else {
+        let Some(next) = hints_for(b, &trial, &mut caps) else {
             return Ok(Vec::new());
         };
         hints = next;
@@ -407,6 +407,15 @@ fn assess(
 ) -> Result<(), (u8, String)> {
     // Start every solver from the caller's grants. admit() may add warning keys for this row.
     if backend.is_resident() {
+        if plan.has_1d {
+            let key = route::admission::AMG_ROUTE_UNQUALIFIED;
+            row.reason_key = Some(key.into());
+            row.refusals.push(json!({
+                "key": key, "support": "refused", "planned": "P4b",
+                "detail": "Full GPU requires a 2D-only plan. It cannot step 1D reaches or exchange flow with them."
+            }));
+            return Ok(());
+        }
         args.vram_flag = Some(backend.name().into());
         args.resolve_vram();
     } else {
@@ -423,9 +432,10 @@ fn assess(
         Err(refusal) => {
             row.reason_key = Some(refusal.key.into());
             row.refusals.push(setting_refusal_entry(&refusal));
-            // The individual command stops before admission in this case. Preserve its refusal,
-            // but test the relevant grant on this bundle before offering it as a remedy.
-            if args.vram_flag.is_none() || args.no_opt_in_hints || !backend.available() {
+            // The individual command stops before admission. Try the missing
+            // grant even in a CPU-only build, where the host check already
+            // prevents selection. A failed trial can expose a harder refusal.
+            if args.vram_flag.is_none() || args.no_opt_in_hints {
                 return Ok(());
             }
             let key = if plan.swe() {
@@ -445,9 +455,11 @@ fn assess(
             resident_key = Some(key);
         }
     }
-    let Assessment { caps, route, .. } = assess_capabilities(b, &mut args)?;
+    let Assessment {
+        mut caps, route, ..
+    } = assess_capabilities(b, &mut args)?;
     let hints = if !args.no_opt_in_hints && !caps.is_supported() && !correction_refused(&caps) {
-        hints_for(b, &args, &caps)
+        hints_for(b, &args, &mut caps)
     } else {
         None
     };
@@ -456,12 +468,18 @@ fn assess(
         .map(|h| required_keys(b, &args, h))
         .transpose()?
         .unwrap_or_default();
-    if let Some(key) = resident_key {
-        if caps.is_supported() || !keys.is_empty() {
-            keys.insert(0, key.into());
-        }
+    if let Some(key) = resident_key
+        && (caps.is_supported() || !keys.is_empty())
+    {
+        keys.insert(0, key.into());
     } else {
-        row.exit_code = capability_exit_code(&caps);
+        // A grant cannot fix a rejected model. Report the underlying refusal
+        // even when a resident request initially stopped at the consent check.
+        row.exit_code = if backend.is_resident() && !backend.available() {
+            3
+        } else {
+            capability_exit_code(&caps)
+        };
         if caps.is_supported() {
             row.status = Status::Supported;
             row.qualified = qualified(b, &args, &caps, route, row.solver);
@@ -470,16 +488,7 @@ fn assess(
             // specific feature that prevented the route from admitting them.
             row.reason_key = caps
                 .refusals()
-                .find(|f| {
-                    !matches!(
-                        f.key.as_str(),
-                        "plan.2d_only"
-                            | "geometry.2d_flow_areas"
-                            | "geometry.no_cross_sections"
-                            | "geometry.bc_lines"
-                            | "geometry.2d_mesh_authoring"
-                    )
-                })
+                .find(|f| !dispatch::provisional_2d_key(&f.key))
                 .or_else(|| caps.refusals().next())
                 .map(|f| f.key.clone());
         }
@@ -518,7 +527,11 @@ pub(crate) fn report(b: &Bundle, args: &Args) -> Result<(Value, u8), (u8, String
         let mut row = Row::new(backend, unavailable(backend, &gpu, &plan));
         assess(b, args.clone(), backend, &plan, &mut row)?;
         if let Some(key) = &row.reason_key {
-            row.plain_reason = Some(plain_reason(key, row.status == Status::SupportedWithOptIn));
+            row.plain_reason = Some(if backend.is_resident() && plan.has_1d {
+                "Full GPU requires a 2D-only plan."
+            } else {
+                plain_reason(key, row.status == Status::SupportedWithOptIn)
+            });
         }
         rows.push(row);
     }

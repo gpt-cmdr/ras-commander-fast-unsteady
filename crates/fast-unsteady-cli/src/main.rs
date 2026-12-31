@@ -744,6 +744,8 @@ impl Args {
                 Some("gpu-amg-vram") => dispatch::SolverChoice::GpuAmgVram,
                 _ => dispatch::SolverChoice::Default,
             },
+            resident_plan_probe: self.all_solvers
+                && self.backend.as_deref() == Some("gpu-amg-vram"),
             allow_unqualified_ruleset: self.allow_unqualified_ruleset || ruleset,
             allow_unqualified_rain: has(fast_unsteady_2d::route::UNQUALIFIED_RAIN),
             allow_unqualified_adaptive: has(fast_unsteady_2d::route::UNQUALIFIED_ADAPTIVE),
@@ -1647,13 +1649,16 @@ fn record_run_with_warning(report: &mut serde_json::Value, args: &Args) {
 fn capability_hints(
     b: &Bundle,
     args: &Args,
-    caps: &CapabilityReport,
+    caps: &mut CapabilityReport,
 ) -> Result<Option<opt_in_hints::Hints>, String> {
     let candidates: Vec<&str> = dispatch::UNQUALIFIED_FEATURE_KEYS
         .iter()
         .copied()
         .filter(|key| !args.allow_unqualified.iter().any(|k| k == key))
         .collect();
+    // find finishes with the exact grants it suggests. Keep that trial's typed
+    // rejection so neither the broad search nor a failed elimination sets the verdict.
+    let mut model_rejection = None;
     let hints = opt_in_hints::find(
         &hint_probe(caps),
         &candidates,
@@ -1662,6 +1667,10 @@ fn capability_hints(
             let options = args.dispatch_options_with(keys, ruleset);
             let (mut caps, route) = dispatch::assess(b, options)?;
             plan_restart(b, route, &mut caps, args.ic_oracle.as_deref(), options);
+            model_rejection = caps
+                .refusals()
+                .find(|f| f.key == fast_unsteady_2d::route::MODEL_REJECTED)
+                .cloned();
             Ok(hint_probe(&caps))
         },
     )?;
@@ -1674,11 +1683,41 @@ fn capability_hints(
             hints.known_differences.insert(key.clone(), what);
         }
     }
+    // Only refine the diagnostics of an already refused plan. A probe must
+    // never grant features or replace independent refusals with trial results.
+    if let Some(rejection) = model_rejection {
+        caps.features.retain(|f| {
+            matches!(f.support, Support::Supported)
+                || !(dispatch::provisional_2d_key(&f.key) || hints.admits.contains_key(&f.key))
+        });
+        if !caps.refusals().any(|f| f.key == rejection.key) {
+            caps.features.push(rejection);
+        }
+    } else if plan.two_d
+        && caps
+            .refusals()
+            .any(|f| !dispatch::provisional_2d_key(&f.key))
+    {
+        // A built route settled these bundle markers. Keep the actual gates
+        // and their grants, including any still-unresolved structural refusal.
+        caps.features.retain(|f| {
+            matches!(f.support, Support::Supported)
+                || !dispatch::provisional_2d_key(&f.key)
+                || !hints.admits.contains_key(&f.key)
+        });
+        hints
+            .admits
+            .retain(|key, _| !dispatch::provisional_2d_key(key));
+    }
     Ok(Some(hints))
 }
 
 /// The hints for a refused plan on stderr, unless the caller declined them.
-fn print_hints(b: &Bundle, args: &Args, caps: &CapabilityReport) -> Option<opt_in_hints::Hints> {
+fn print_hints(
+    b: &Bundle,
+    args: &Args,
+    caps: &mut CapabilityReport,
+) -> Option<opt_in_hints::Hints> {
     if args.no_opt_in_hints {
         return None;
     }
@@ -2735,7 +2774,9 @@ fn run_command(
                     Err((code, e)) => fail(code, e),
                 };
             }
-            let Assessment { caps, restart, .. } = match assess_capabilities(&b, &mut args) {
+            let Assessment {
+                mut caps, restart, ..
+            } = match assess_capabilities(&b, &mut args) {
                 Ok(result) => result,
                 Err((code, e)) => return fail(code, e),
             };
@@ -2747,6 +2788,11 @@ fn run_command(
                 print(&report);
                 ExitCode::SUCCESS
             } else {
+                let hints = if !caps.is_supported() && !correction_refused(&caps) {
+                    print_hints(&b, &args, &mut caps)
+                } else {
+                    None
+                };
                 let mut report = serde_json::to_value(&caps).unwrap();
                 if !restart.is_null() {
                     report["restart_write"] = restart;
@@ -2768,10 +2814,7 @@ fn run_command(
                         sibling.sidecar_short_id, sibling.plan_short_id,
                     );
                 }
-                if !caps.is_supported()
-                    && !correction_refused(&caps)
-                    && let Some(hints) = print_hints(&b, &args, &caps)
-                {
+                if let Some(hints) = hints {
                     opt_in_hints::annotate(&mut report, &hints);
                 }
                 print(&report);
@@ -2938,7 +2981,7 @@ fn run_command(
                 Err(e) => return fail(1, e),
             };
             let Some(route) = route else {
-                return refused_by(&b, &args, &caps);
+                return refused_by(&b, &args, caps);
             };
             if writer.as_ref().is_some_and(|w| w.member.is_some())
                 && !matches!(route, Route::TwoD(engine) if engine.standalone())
@@ -4453,8 +4496,8 @@ fn run_command(
 }
 
 /// A plan the capability report refuses: nothing was written.
-fn refused_by(b: &Bundle, args: &Args, caps: &CapabilityReport) -> ExitCode {
-    print_hints(b, args, caps);
+fn refused_by(b: &Bundle, args: &Args, mut caps: CapabilityReport) -> ExitCode {
+    print_hints(b, args, &mut caps);
     print(&json!({
         "schema": "fast-unsteady-solve/v1",
         "verdict": "refused",
@@ -4516,7 +4559,7 @@ fn take_steps(mut args: Args, require_intel_libm: bool, probe: step_stats::Probe
         Err(e) => return fail(1, e),
     };
     let Some(planned) = planned else {
-        return refused_by(&b, &args, &caps);
+        return refused_by(&b, &args, caps);
     };
     warn_unqualified(&args);
     let Route::TwoD(engine) = planned else {

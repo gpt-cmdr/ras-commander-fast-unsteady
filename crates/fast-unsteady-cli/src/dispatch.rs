@@ -144,6 +144,8 @@ pub struct Options {
     /// The FV 1D backend `solve` will run (`--solver`); `capabilities` predicts what that backend
     /// rejects.
     pub solver: SolverChoice,
+    /// In the matrix the resident backend's availability is a separate host fact.
+    pub resident_plan_probe: bool,
     /// Admit a rule set that is not yet qualified on the plan's 2D-only route
     /// (`--allow-unqualified-ruleset`). For qualification runs; the reports and the result file
     /// record it.
@@ -1315,7 +1317,7 @@ fn two_d(
             .compound_number("Geometry/Structures/Gate Groups/Attributes", "Method")?
             .iter()
             .all(|&method| method == 4.0);
-    if route::Backend::default_available().is_none() {
+    if !options.resident_plan_probe && route::Backend::default_available().is_none() {
         pre.push(refuse(
             "route.backend_unavailable",
             "this build has no 2D linear-solver backend (build with faer or mkl-link)",
@@ -1437,7 +1439,9 @@ fn two_d(
                     ));
                 }
             }
-            if let Some(feature) = two_d_backend_unavailable(options.solver) {
+            if !options.resident_plan_probe
+                && let Some(feature) = two_d_backend_unavailable(options.solver)
+            {
                 features.push(feature);
             }
             if !two_d_only && !r.accounts_breach {
