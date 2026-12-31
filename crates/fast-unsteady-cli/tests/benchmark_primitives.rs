@@ -52,6 +52,39 @@ fn parse_single_receipt(stdout: &str, stderr: &str) -> Value {
     })
 }
 
+#[cfg(all(feature = "faer", feature = "gpu-amg"))]
+#[test]
+fn hybrid_cpu_delegation_reports_no_device_or_device_memory() {
+    use channel::{Scratch, plan, text, wave, write_plan};
+    let tmp = Scratch::new("hybrid-cpu");
+    let hdf = write_plan(&tmp.path("in"), &plan(&wave(500.0)));
+    let out = tmp.path("out.hdf");
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "solve",
+            text(&hdf),
+            "--solver",
+            "gpu-amg",
+            "--out",
+            text(&out),
+        ],
+        &[("FAST_UNSTEADY_GPU_AMG_MIN_N", "4096")],
+    );
+    assert!(matches!(code, Some(0 | 4)), "{stdout} {stderr}");
+    let receipt = parse_single_receipt(&stdout, &stderr);
+    let engine = &receipt["engine_report"];
+    assert_eq!(engine["solver_requested"], "gpu-amg");
+    assert_eq!(engine["solver"], "amg");
+    assert_eq!(engine["gpu_amg"]["gpu_solves"], 0);
+    assert!(engine["gpu_amg"]["cpu_delegated_solves"].as_u64().unwrap() > 0);
+    assert_eq!(receipt.get("device"), Some(&Value::Null));
+    assert_eq!(
+        receipt["memory"].get("peak_device_bytes"),
+        Some(&Value::Null)
+    );
+    assert!(stderr.contains("min_n=4096"), "{stderr}");
+}
+
 fn base_output_rows(hdf: &Path) -> u64 {
     let h5 = H5::open(hdf).unwrap_or_else(|e| panic!("open {}: {e}", hdf.display()));
     let shape = h5
