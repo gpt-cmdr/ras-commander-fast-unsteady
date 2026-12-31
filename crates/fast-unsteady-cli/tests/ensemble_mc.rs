@@ -8,7 +8,7 @@ mod common;
 use channel::{LONG, PARAMETERS, SWE_KEY, Scratch, WIDE, plan, set, swe, text, wave, write_plan};
 use fast_unsteady_2d::geometry::Geometry;
 use fast_unsteady_bundle::{Bundle, hdf::H5, pool::Pool};
-use fast_unsteady_h5::build::{F32, attr_str, compound_type, contiguous, f32_dataset};
+use fast_unsteady_h5::build::{F32, compound_type, contiguous, f32_dataset};
 use fast_unsteady_h5::{Attr, File, H5Type};
 use std::path::Path;
 use std::sync::Arc;
@@ -76,17 +76,7 @@ fn storm(n: f32, cn: f32, change_bed: bool) -> File {
         &[1],
         property,
     ));
-    file.datasets.push(f32_dataset(
-        "Event Conditions/Unsteady/Boundary Conditions/Precipitation Hydrographs/2D: Mesh",
-        &[3, 2],
-        &[0., 0., 1. / 24., 3., 2. / 24., 1.5],
-        vec![
-            attr_str("Data Type", "PER-CUM"),
-            attr_str("2D Flow Area", "Mesh"),
-            attr_str("Interval", "Days"),
-            attr_str("Start Date", "01JAN2020 00:00:00"),
-        ],
-    ));
+    channel::area_rain(&mut file);
     file
 }
 

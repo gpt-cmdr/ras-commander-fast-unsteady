@@ -319,6 +319,38 @@ pub(super) fn unconnected_warmup(model: &Model) -> bool {
         && model.bridges.is_empty()
 }
 
+/// Before the first sweep the whole area is active, with no cell selected for
+/// either maximum (Chippewa_2D p02, unramped area rain on both clocks, 7.0.2).
+pub(super) fn initial_iteration(model: &Model) -> AreaIteration {
+    if model.unramped_area_flow {
+        AreaIteration {
+            residual: (0.0, -1),
+            correction: (0.0, -1),
+            percent_active: 100.0,
+            ..AreaIteration::default()
+        }
+    } else {
+        AreaIteration::default()
+    }
+}
+
+type StartingState = (Vec<f64>, Vec<f64>);
+
+/// An unramped pool starts at the authored water surface with still faces on both clocks.
+pub(super) fn starting_state(model: &Model) -> Result<Option<StartingState>, String> {
+    let area = &model.geometry.areas[0];
+    if let Some(stage) = model.unramped_swe_stage()? {
+        return Ok(Some((stage, vec![0.0; area.mesh.faces.len()])));
+    }
+    Ok(model
+        .prior
+        .as_ref()
+        .map(|prior| (prior.stage(&area.mesh), prior.velocity()))
+        .or_else(|| {
+            super::step::off_centred_start(first_step_theta(model), area, &model.boundaries[0])
+        }))
+}
+
 /// The weighting factor of the first step a run takes: its warm-up's, or its own without one.
 pub(super) fn first_step_theta(model: &Model) -> f64 {
     let setup = &model.areas[0];
@@ -664,11 +696,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     let step_seconds = clock.seconds();
     let last_row = last_base_row(model.start, model.end, model.output_seconds);
     let times = axis(model.start, last_row, model.output_seconds)?;
-    let start = model
-        .prior
-        .as_ref()
-        .map(|prior| (prior.stage(&area.mesh), prior.velocity()))
-        .or_else(|| super::step::off_centred_start(first_step_theta(model), area, boundaries));
+    let start = starting_state(model)?;
     let mut engine = SweElm::new_from(
         &bundle.h5,
         area,
@@ -761,7 +789,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     };
     let steps = area_warmup + model.connection_warmup_steps;
     let ramp_hours = crate::model::ramp_hours(setup.warm_seconds, setup.ramp_fraction);
-    let mut diagnostic = AreaIteration::default();
+    let mut diagnostic = initial_iteration(model);
     if steps == 0
         && let Some(pool) = &mut pool
     {
@@ -1225,6 +1253,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
                         || unconnected_warmup(model),
                     warm_section: unconnected_warmup(model),
                     unstepped: steps == 0 && model.plan_warmup_count == 0,
+                    unramped_pool: k == 0 && model.unramped_area_pool(),
                     precipitation: model.precipitation_group,
                 },
             );
@@ -1532,18 +1561,24 @@ pub(crate) struct LineRules {
     /// value split over the line, the line at its lowest face stage, and each normal-depth face
     /// at its invert while it carries no flow (HEC-RAS 7.0.2, m012k benchmark SWE-ELM run).
     unstepped: bool,
+    /// A wet pool with unramped imposed flow sets the still outlet's first-row stage.
+    /// Flooding from an initial stage line alone leaves that report at the invert.
+    unramped_pool: bool,
     /// Native's per-area precipitation flag (`Model::precipitation_group`): it selects the
     /// normal-depth line stage rule ([`crate::forcing::normal_depth_line_stage`]).
     precipitation: bool,
 }
 
 impl LineRules {
-    /// The first row of a Courant-stepped area.
-    pub(super) fn courant_start(model: &Model) -> Self {
+    /// Both the base and adaptive blocks use the same boundary rules.
+    pub(super) fn courant(model: &Model, initial: bool) -> Self {
+        let warmed = initial && unconnected_warmup(model);
         Self {
-            flows_at_start: unconnected_warmup(model),
-            warm_section: unconnected_warmup(model),
-            ..Self::default()
+            flows_at_start: warmed,
+            warm_section: warmed,
+            unstepped: initial && model.unramped_area_flow,
+            unramped_pool: initial && model.unramped_area_pool(),
+            precipitation: model.unramped_area_flow,
         }
     }
 
@@ -1630,6 +1665,7 @@ pub(super) fn record_row(
         flows_at_start,
         warm_section,
         unstepped,
+        unramped_pool,
         precipitation,
     } = rules;
     let mesh = &area.mesh;
@@ -1659,7 +1695,7 @@ pub(super) fn record_row(
                     }
                     Prescription::NormalDepth(_) => {
                         let outward = f64::from(face.outward_sign) * discharge(face.index);
-                        let elevation = if outward == 0.0 {
+                        let elevation = if outward == 0.0 && !unramped_pool {
                             invert
                         } else {
                             (stage[face.cell] as f32).max(invert)
@@ -2391,6 +2427,55 @@ mod tests {
         }
         assert_eq!(bits(&serial.totals), bits(&parallel.totals));
         assert!(serial.totals[0] > 0.0 && serial.volumes.iter().sum::<f64>() > 0.0);
+    }
+
+    #[cfg(feature = "faer")]
+    #[test]
+    fn a_flooded_outlet_reports_its_invert_unless_an_unramped_pool_sets_the_stage() {
+        use crate::boundary::{BoundaryFace, BoundaryKind, BoundaryLine};
+        use crate::swe_elm::test_strip::{EAST, Plan, strip};
+
+        let area = strip();
+        let lines = [BoundaryLine {
+            name: "Outlet".into(),
+            kind: BoundaryKind::NormalDepth {
+                energy_slope: 0.001,
+            },
+            faces: vec![BoundaryFace {
+                index: EAST,
+                fraction: 1.0,
+            }],
+        }];
+        let plan = Plan::new("rain-outlet");
+        let engine = plan.engine_with(&area, &lines);
+        // Both starts have 2 ft of water over the outlet cell. With zero imposed
+        // flow a stage line can flood the cell, but the still outlet reports its invert.
+        for (unramped_pool, expected) in [(false, 0.0), (true, 2.0)] {
+            let mut output = AreaOutput::for_run(&area.mesh, &lines, 1, false);
+            record(
+                &mut output,
+                &area,
+                &engine,
+                AdditionalOutputs::default(),
+                20.0,
+                true,
+                true,
+                true,
+                None,
+                LineRules {
+                    unstepped: true,
+                    precipitation: true,
+                    unramped_pool,
+                    ..LineRules::default()
+                },
+            );
+            let line = &output.boundaries[0];
+            for block in [&line.base, &line.hydrograph] {
+                assert_eq!(block.total, [[expected, 0.0]]);
+                assert_eq!(block.stages, [expected]);
+                assert_eq!(block.flows, [0.0]);
+            }
+        }
     }
 
     /// An envelope-only output records the extrema a full one does and keeps no row by cells or

@@ -990,10 +990,11 @@ def _settled_area(fa, fb, name: str, wse_tol: float, flow_rel_tol: float,
     if over_a:
         found["unconverged"].append(
             f"{name}: the baseline did not converge, {over_a} of {steps} steps "
-            f"accepted over its {tol:g} ft tolerance")
+            f"accepted over its {tol:g} {UNITS['length']} tolerance")
     if over_b:
         found["unstable candidate"].append(
-            f"{name}: the candidate accepted {over_b} of {steps_b} steps over the {tol:g} ft tolerance")
+            f"{name}: the candidate accepted {over_b} of {steps_b} steps over the "
+            f"{tol:g} {UNITS['length']} tolerance")
 
     turns, swing = _turns(wa, cells, tol)
     turns_b, swing_b = _turns(wb, cells, tol)
@@ -1021,8 +1022,8 @@ def _settled_area(fa, fb, name: str, wse_tol: float, flow_rel_tol: float,
     bad = np.flatnonzero(settled & (worst > wse_tol))
     if bad.size:
         found["different"].append(
-            f"{name}: {bad.size} settled cell(s) differ by more than {wse_tol:g} ft "
-            f"(largest {worst[bad].max():.6g} ft, cell {int(bad[np.argmax(worst[bad])])})")
+            f"{name}: {bad.size} settled cell(s) differ by more than {wse_tol:g} {UNITS['length']} "
+            f"(largest {worst[bad].max():.6g} {UNITS['length']}, cell {int(bad[np.argmax(worst[bad])])})")
     else:
         out["explained"].append(f"{base}/Water Surface")
 
@@ -1222,8 +1223,8 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
             if settled["status"] == "pass" and outside:
                 settled["status"] = "fail"
                 settled["reasons"].append(
-                    f"{len(outside)} other 2D water-level dataset(s) differ by more than {wse_tol} ft "
-                    f"at settled cells (first: {outside[0].removeprefix(TS + '/')})")
+                    f"{len(outside)} other 2D water-level dataset(s) differ by more than "
+                    f"{wse_tol} {UNITS['length']} at settled cells (first: {outside[0].removeprefix(TS + '/')})")
             unsettled_ok.append(l2_fail[-1])
     graded = []
     for path, rec in argmin_rule.items():
@@ -1365,7 +1366,8 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
     return rep
 
 
-def _settled_markdown(st: dict, fmt) -> list[str]:
+def _settled_markdown(st: dict, fmt, units: dict) -> list[str]:
+    ft, cfs = units["length"], units["flow"]
     if not st["areas"]:
         return ["", f"Settled 2D cells: {'; '.join(st['reasons'])}."] if st["reasons"] else []
     lines = ["", "## Settled 2D cells", "",
@@ -1374,15 +1376,15 @@ def _settled_markdown(st: dict, fmt) -> list[str]:
     if st.get("flow_over"):
         lines += ["", "Flow series over the flow tolerance. One that is over it only at faces of ungraded cells "
                   "is not graded.", "",
-                  "| Flow series | Largest difference (cfs) | Peak (cfs) | Graded |", "|---|---:|---:|---|"]
+                  f"| Flow series | Largest difference ({cfs}) | Peak ({cfs}) | Graded |", "|---|---:|---:|---|"]
         lines += [f"| `{r['path'].removeprefix(TS + '/')}` | {fmt(r['max_abs_cfs'])} | {fmt(r['peak_cfs'])} | "
                   f"{'yes' if r['graded'] else 'no'} |" for r in st["flow_over"]]
     for a in st["areas"]:
-        tol = f"{a['tolerance_ft']:g} ft"
+        tol = f"{a['tolerance_ft']:g} {ft}"
         lines += ["", f"{a['area']}: steps accepted over {tol}: baseline {a['baseline_steps_over']}, "
                   f"candidate {a['candidate_steps_over']}, of {a['steps']}. Flip-flop cells: baseline "
                   f"{a['flip_flop']}, candidate {a['candidate_flip_flop']}, in both {a['flip_flop_in_both']}.",
-                  "", "| Cells | Number | Over the WSE tolerance | Largest difference (ft) | Graded |",
+                  "", f"| Cells | Number | Over the WSE tolerance | Largest difference ({ft}) | Graded |",
                   "|---|---:|---:|---:|---|"]
         for key, title in (("settled", "Settled"), ("flip_flop", "Flip-flop"),
                            ("beside", f"Within {SETTLED_FACES} faces of a flip-flop cell")):
@@ -1391,8 +1393,8 @@ def _settled_markdown(st: dict, fmt) -> list[str]:
         if a["not_graded_over"]:
             lines += ["", f"Ungraded cells over the WSE tolerance, largest first "
                       f"({len(a['not_graded_over'])} of {a['not_graded_over_count']}):", "",
-                      "| Cell | Kind | Largest difference (ft) | Turns, baseline / candidate | "
-                      "Largest turn (ft), baseline / candidate |", "|---:|---|---:|---:|---:|"]
+                      f"| Cell | Kind | Largest difference ({ft}) | Turns, baseline / candidate | "
+                      f"Largest turn ({ft}), baseline / candidate |", "|---:|---|---:|---:|---:|"]
             lines += [f"| {c['cell']} | {c['kind']} | {fmt(c['max_abs_ft'])} | {c['turns_baseline']} / "
                       f"{c['turns_candidate']} | {fmt(c['swing_baseline_ft'])} / "
                       f"{fmt(c['swing_candidate_ft'])} |" for c in a["not_graded_over"]]
@@ -1499,7 +1501,7 @@ def markdown(rep: dict, label: str, noise_floor: str | None) -> str:
                       f"{'pass' if r['pass'] else 'fail'} |" for r in floor["series"][:20]]
             if len(floor["series"]) > 20:
                 lines += ["", f"The first 20 of {len(floor['series'])}; `report.json` has them all."]
-    lines += _settled_markdown(rep["settled_2d"], fmt)
+    lines += _settled_markdown(rep["settled_2d"], fmt, units)
     rule = m.get("argmin_threshold", {})
     if rule.get("graded"):
         lines += ["", "### Argmin-threshold rule", "",

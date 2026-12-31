@@ -1,5 +1,7 @@
 //! Boundary-condition lines from the pre-solve Event Conditions tree.
 
+pub mod constants;
+
 use crate::geometry::{Geometry, rows};
 use crate::hydro::{InflowSeries, Transfer};
 use crate::mesh::Mesh;
@@ -468,6 +470,7 @@ pub(crate) fn read_with_reach(
             });
         }
     }
+    constants::apply(&mut boundaries, internal)?;
     Ok(boundaries)
 }
 
