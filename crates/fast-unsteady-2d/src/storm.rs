@@ -68,7 +68,21 @@ impl Storm {
         let area_record = !records.is_empty();
         let mut storms = Vec::new();
         if !area_record && let Some(periods) = precipitation::mean_depths(&bundle.h5, start)? {
-            storms.push((1.0, periods));
+            let length = match periods.as_slice() {
+                [(first, _), (second, _), ..] => second - first,
+                _ => 0.0,
+            };
+            let mut total = 0.0;
+            let mut fallen = Vec::new();
+            fallen.extend(periods.first().map(|&(end, _)| (end - length, 0.0)));
+            for (end, depth) in periods {
+                total += depth / 12.0;
+                while fallen.last().is_some_and(|&(t, _)| t >= end) {
+                    fallen.pop();
+                }
+                fallen.push((end, total));
+            }
+            storms.push((1.0, fallen));
         }
         for record in records {
             let mesh = &geometry
@@ -81,33 +95,13 @@ impl Storm {
                 .iter()
                 .map(|cell| f64::from(cell.surface_area))
                 .sum();
-            let depths = record
-                .ordinates
-                .iter()
-                .map(|&[day, depth]| (f64::from(day) * 86_400.0, f64::from(depth)));
-            storms.push((surface / area.max(1.0), depths.collect()));
-        }
-        for (weight, periods) in &mut storms {
-            let length = match periods.as_slice() {
-                [(first, _), (second, _), ..] => second - first,
-                _ => 0.0,
-            };
-            let mut total = 0.0;
-            let mut fallen = Vec::new();
-            fallen.extend(periods.first().map(|&(end, _)| (end - length, 0.0)));
-            for &(end, depth) in periods.iter() {
-                total += depth / 12.0 * *weight;
-                while fallen.last().is_some_and(|&(t, _)| t >= end) {
-                    fallen.pop();
-                }
-                fallen.push((end, total));
-            }
-            *periods = fallen;
+            let curve = precipitation::area_storm_curve(&record.ordinates, base_step_seconds)?;
+            storms.push((surface / area.max(1.0), curve));
         }
         let fallen = |t| {
             storms
                 .iter()
-                .map(|(_, points)| interpolate(points, t))
+                .map(|(weight, points)| weight * interpolate(points, t))
                 .sum::<f64>()
         };
         let mut internal: Vec<Vec<InternalLine>> = Vec::new();
@@ -185,6 +179,33 @@ mod tests {
         assert_eq!(burst.water_at(1e9), 1.8);
         // Steady rain has no peak.
         assert_eq!(storm(&[0.0, 0.1, 0.2, 0.3]).peak_start(60.0), 0.0);
+    }
+
+    #[test]
+    fn delayed_area_rain_uses_the_second_ordinate_from_zero_then_stops() {
+        for anchor in [0.0, 9.0] {
+            let rows = [[1.0 / 24.0, anchor], [2.0 / 24.0, 1.0]];
+            let curve = precipitation::area_storm_curve(&rows, 60.0).unwrap();
+            // One of two equal areas is dry. The other receives two inches.
+            for (seconds, inches) in [(0.0, 0.0), (3600.0, 0.5), (7200.0, 1.0), (9000.0, 1.0)] {
+                assert!((0.5 * interpolate(&curve, seconds) * 12.0 - inches).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn storm_uses_whole_steps_ending_in_each_period() {
+        let rows = [[0.0, 0.0], [1.0 / 24.0, 1.0], [2.0 / 24.0, 4.0]];
+        let curve = precipitation::area_storm_curve(&rows, 2400.0).unwrap();
+        // Steps ending at minutes 40, 80 and 120 use rates 1, 4 and 4 inches per hour.
+        for (seconds, inches) in [
+            (2400.0, 2.0 / 3.0),
+            (4800.0, 10.0 / 3.0),
+            (7200.0, 6.0),
+            (9600.0, 6.0),
+        ] {
+            assert!((interpolate(&curve, seconds) * 12.0 - inches).abs() < 1e-6);
+        }
     }
 
     #[test]

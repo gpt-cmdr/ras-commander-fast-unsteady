@@ -1111,8 +1111,8 @@ impl Model {
         Ok(())
     }
 
-    fn independent_acres(&self) -> Option<f64> {
-        (self.geometry.areas.len() > 1 && self.mesh_links.is_empty()).then(|| {
+    fn independent_acres(&self, two_d_only: bool) -> Option<f64> {
+        (two_d_only && self.geometry.areas.len() > 1 && self.mesh_links.is_empty()).then(|| {
             self.geometry
                 .areas
                 .iter()
@@ -1207,7 +1207,9 @@ impl Model {
         )
         .map_err(|error| error.to_string())?
         .unwrap_or(0.0);
-        if let Some(acres) = self.independent_acres() {
+        // The reader verifies that 2D Only agrees with the absence of cross sections.
+        // A river-coupled plan can have several areas without any mesh-to-mesh links.
+        if let Some(acres) = self.independent_acres(bundle.summary.cross_sections == 0) {
             fast_unsteady_results::twod::add_independent_run_summary(
                 &mut tree,
                 cores,
@@ -1806,15 +1808,13 @@ impl Model {
         }
         let n = geometry.areas.len();
         if n > 1 && mesh_links.is_empty() && !coupled {
-            let mut seen = std::collections::BTreeSet::new();
-            for line in boundaries.iter().flatten() {
-                if !seen.insert(&line.name) {
-                    return Err(format!(
-                        "duplicate boundary line {:?} in the shared boundary output",
-                        line.name
-                    ));
-                }
-            }
+            check_shared_boundary_names(
+                boundaries.iter().flatten().map(|line| line.name.as_str()),
+                internal_lines
+                    .iter()
+                    .flatten()
+                    .map(|line| line.name.as_str()),
+            )?;
         }
         let areas = AreaControlReader { parameters, len: n };
         let requested = crate::additional_outputs::AdditionalOutputs::requested(parameters);
@@ -4892,6 +4892,27 @@ impl VolumeTally {
     }
 }
 
+/// All areas and line types share one group on each output clock.
+fn check_shared_boundary_names<'a>(
+    external: impl Iterator<Item = &'a str>,
+    internal: impl Iterator<Item = &'a str>,
+) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let lines = external
+        .map(|name| (name, false))
+        .chain(internal.map(|name| (name, true)));
+    for (name, per_cell) in lines {
+        for dataset in fast_unsteady_results::twod::boundary_dataset_names(name, per_cell) {
+            if !seen.insert(dataset.clone()) {
+                return Err(format!(
+                    "duplicate dataset {dataset:?} in the shared boundary output"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn boundary_series(mesh: &Mesh, line: &BoundaryLine) -> BoundarySeries {
     let face_ids: Vec<_> = line.faces.iter().map(|face| face.index as i32).collect();
     let flow_cells: Option<Vec<_>> = matches!(line.kind, BoundaryKind::Flow { .. }).then(|| {
@@ -5309,6 +5330,35 @@ pub(crate) mod tests {
         let mut tree = ResultsTree::default();
         add_area_bridges(&mut tree, &[], &dss, 1800).unwrap();
         assert!(tree.groups.is_empty() && tree.datasets.is_empty());
+    }
+
+    #[test]
+    fn river_exchange_never_selects_the_independent_area_summary() {
+        let mut model = flow_model(0, 0);
+        assert_eq!(model.independent_acres(true), None);
+        model.geometry.areas.push(two_cell_area());
+        assert!(model.independent_acres(true).unwrap() > 0.0);
+        assert_eq!(model.independent_acres(false), None);
+    }
+
+    #[test]
+    fn shared_boundary_names_include_derived_datasets_and_internal_lines() {
+        let check = |external: &[&str], internal: &[&str]| {
+            check_shared_boundary_names(external.iter().copied(), internal.iter().copied())
+        };
+        assert!(check(&["Out", "Out"], &[]).is_err());
+        assert!(check(&["Out", "Out - Stage per Face"], &[]).is_err());
+        assert!(check(&["Out"], &["Out - Flow per Face"]).is_err());
+        assert!(check(&["Out"], &["Out"]).is_err());
+        assert!(check(&["Mid - Flow per Cell"], &["Mid"]).is_err());
+        assert!(check(&[], &["Mid - Stage per Face", "Mid"]).is_err());
+        assert!(
+            check(
+                &["Out", "Mid - Flow per Face"],
+                &["Mid", "Out - Flow per Cell"]
+            )
+            .is_ok()
+        );
     }
 
     #[test]

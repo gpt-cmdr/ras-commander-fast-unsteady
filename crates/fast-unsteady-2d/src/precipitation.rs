@@ -140,6 +140,46 @@ fn leading_depths(ordinates: &[[f32; 2]]) -> (Vec<f32>, bool) {
     (depths, one_interval_late || first == 0.0)
 }
 
+/// Cumulative feet for storm advice. Each period covers the whole base steps
+/// ending in it. Row 0 anchors the interval length, never the start of rainfall.
+pub(super) fn area_storm_curve(
+    ordinates: &[[f32; 2]],
+    step_seconds: f64,
+) -> Result<Vec<(f64, f64)>, String> {
+    let rain = GriddedRain::area_hydrograph_fixed_steps(ordinates, 1)?;
+    let Some(rates) = rain.period_rates else {
+        // Irregular single-area records use cumulative interpolation in the solver.
+        let mut curve = Vec::new();
+        if rain.times[0] > 0.0 {
+            curve.push((0.0, 0.0));
+        }
+        curve.extend(
+            rain.times
+                .into_iter()
+                .zip(rain.cumulative_ft)
+                .map(|(hour, depth)| (f64::from(hour) * 3600.0, f64::from(depth))),
+        );
+        return Ok(curve);
+    };
+    let mut curve = vec![(0.0, 0.0)];
+    let (mut previous, mut depth) = (0.0, 0.0);
+    for (&hour, &rate) in rates.hours.iter().zip(&rates.feet_per_second).skip(1) {
+        // Round the candidate step end to binary32 hours as in PeriodRates::rate_at.
+        // Keep just the last step of each constant-rate span, even for long plans.
+        let mut step = (f64::from(hour) * 3600.0 / step_seconds).floor();
+        if ((step + 1.0) * step_seconds / 3600.0) as f32 <= hour {
+            step += 1.0;
+        }
+        let end = step * step_seconds;
+        if end > previous {
+            depth += (end - previous) * rate;
+            curve.push((end, depth));
+            previous = end;
+        }
+    }
+    Ok(curve)
+}
+
 /// A gridded rain record as the engine reads it, before any mesh interpolation.
 struct Record {
     /// Record times in seconds from the simulation start.

@@ -17,10 +17,20 @@ const RAIN: &str = "Event Conditions/Unsteady/Boundary Conditions/Precipitation 
 const BASE: &str = "Results/Unsteady/Output/Output Blocks/Base Output";
 
 fn add_rain(plan: &mut File, label: &str, area: &str, node: i32, depth: f32) {
+    add_periods(
+        plan,
+        label,
+        area,
+        node,
+        &[[0., 0.], [1. / 48., depth], [1. / 24., depth]],
+    );
+}
+
+fn add_periods(plan: &mut File, label: &str, area: &str, node: i32, rows: &[[f32; 2]]) {
     plan.datasets.push(f32_dataset(
         &format!("{RAIN}/2D: {label}"),
-        &[3, 2],
-        &[0., 0., 1. / 48., depth, 1. / 24., depth],
+        &[rows.len() as u64, 2],
+        rows.as_flattened(),
         vec![
             attr_str("2D Flow Area", area),
             attr_i32("Node Index", node),
@@ -87,6 +97,25 @@ fn write_pair(scratch: &Scratch, name: &str, file: &File) -> std::path::PathBuf 
     let header = std::fs::read_to_string(&bc).unwrap();
     std::fs::write(bc, header.replace("3.1E+38", "3.1E+38\r\n3.1E+38")).unwrap();
     plan
+}
+
+#[test]
+fn advice_weights_a_delayed_record_over_the_whole_domain() {
+    let scratch = Scratch::new("delayed-advice");
+    let mut file = pair();
+    add_periods(
+        &mut file,
+        "Area",
+        "Area",
+        2,
+        &[[1. / 24., 0.], [2. / 24., 1.]],
+    );
+    let path = write_pair(&scratch, "delayed", &file);
+    let bundle = fast_unsteady_bundle::Bundle::open(&path, None).unwrap();
+    let features = fast_unsteady_2d::features::PlanFeatures::read(&bundle).unwrap();
+    let storm = features.storm.unwrap().unwrap();
+    assert!((storm.water_at(3600.0) * 12.0 - 0.5).abs() < 1e-6);
+    assert!((storm.rain_ft * 12.0 - 1.0).abs() < 1e-6);
 }
 
 #[test]

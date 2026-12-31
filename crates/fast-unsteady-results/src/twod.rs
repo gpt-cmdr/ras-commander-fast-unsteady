@@ -22,7 +22,7 @@ mod rows;
 mod series;
 mod summary;
 mod warmup;
-pub use boundary::{BoundarySamples, BoundarySeries, add_boundary_lines};
+pub use boundary::{BoundarySamples, BoundarySeries, add_boundary_lines, boundary_dataset_names};
 pub use bridge::{BRIDGE_VARIABLES, BridgeSample, BridgeSeries, add_2d_bridges};
 pub use connection::{PoolGeometry, PoolResult, PoolSample, PoolVolume, add_pool_connection};
 pub use courant::{
