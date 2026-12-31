@@ -10,6 +10,7 @@ mod lateral;
 #[cfg(test)]
 mod redo_tests;
 mod regions;
+mod resident_plan;
 pub(crate) mod slab;
 pub(crate) mod warmup_rows;
 pub(crate) use regions::RegionRun;

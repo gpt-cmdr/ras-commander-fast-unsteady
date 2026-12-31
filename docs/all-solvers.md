@@ -93,10 +93,20 @@ Use the row's `opt_in_keys` to construct the command. An individual `opt_in`
 report may address only the first refusal. The matrix follows newly exposed
 requirements and tests the complete set on the same bundle, including the
 equation-specific grant for a resident GPU request that stopped before admission.
+If those grants expose a model build failure, both capability reports show
+`route.model_rejected` with the reader's detail. Plan facts such as `2D Only`
+drop out of the refusals once a probe settles them. A probe never grants consent.
 `--no-opt-in-hints` skips these extra checks and leaves blocked rows refused.
 No recommendation grants an opt-in. The matrix uses the same qualification
 table as the solve receipt. A supported solver can be unqualified. Only a
 completed solve can account for events during the run, such as repeated steps.
+
+Full GPU requires a 2D-only plan. A 1D or coupled plan gets
+`solver.amg_route_unqualified` even when the GPU grant is missing.
+A compatible diffusion-wave plan needs `solver.gpu_dw_vram` plus any
+listed plan grants. A CPU-only build can report this requirement while
+`available_on_host` stays false and the solver remains ineligible for
+recommendation. The individual command still refuses a missing backend.
 
 The host check uses the compiled backend list, the linked Intel MKL runtime
 version and the configured CUDA device's plugin, ABI and FP64 checks.

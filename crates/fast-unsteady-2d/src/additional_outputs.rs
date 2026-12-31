@@ -82,7 +82,6 @@ impl AdditionalOutputs {
 
     /// Whether any requested additional output requires host per-step DW state rather than
     /// output-interval readback on the VRAM-resident diffusion-wave path.
-    #[cfg(any(feature = "gpu-amg", test))]
     pub(crate) fn needs_host_dw(self) -> bool {
         self.face_flow
             || self.face_water_surface

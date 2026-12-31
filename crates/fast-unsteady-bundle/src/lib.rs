@@ -65,6 +65,8 @@ pub enum BundleError {
     Invalid(Vec<Check>),
 }
 
+const EXECUTION_SHORT_ID_CHECK: &str = "execution sidecar: plan short ID matches";
+
 impl std::fmt::Display for BundleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -75,7 +77,13 @@ impl std::fmt::Display for BundleError {
                 let failed: Vec<_> = c
                     .iter()
                     .filter(|c| !c.ok)
-                    .map(|c| c.item.as_str())
+                    .map(|c| {
+                        if c.item == EXECUTION_SHORT_ID_CHECK && !c.detail.is_empty() {
+                            c.detail.as_str()
+                        } else {
+                            c.item.as_str()
+                        }
+                    })
                     .collect();
                 write!(f, "invalid bundle; failed checks: {}", failed.join(", "))
             }
@@ -579,30 +587,27 @@ impl Bundle {
                 && !id.is_empty()
                 && !plan.plan_short_id.is_empty()
             {
+                let file = x_path.file_name().unwrap_or_default().to_string_lossy();
                 let hint = match plan_geometry_number.as_deref() {
                     Some(n) if !geometry_suffix_matches => {
                         format!("This plan uses .g{n}. Remove --x or pass --x {n} to select .x{n}.")
                     }
                     Some(_) => format!(
                         "Preparing plan {id:?} in HEC-RAS likely overwrote the shared file for \
-                         this geometry. Re-prepare this plan in HEC-RAS."
+                         this geometry. Re-prepare this plan in HEC-RAS to replace {file}."
                     ),
                     None => "Check --x and the plan's geometry filename.".to_owned(),
                 };
                 format!(
-                    ".x{geometry_number} has short ID {id:?}, but this plan's short ID is {:?}. \
-                     {hint} The --x-from-sibling-plan flag permits reuse only if the geometry \
-                     and schematic checks pass. Any such run is unqualified.",
+                    "{file} has short ID {id:?}, but this plan's short ID is {:?}. \
+                     {hint} Use --x-from-sibling-plan only for a sibling plan on the same geometry \
+                     and only if the geometry and schematic checks pass. Any such run is unqualified.",
                     plan.plan_short_id
                 )
             } else {
                 id.to_owned()
             };
-            check(
-                "execution sidecar: plan short ID matches",
-                execution_short_id_matches,
-                detail,
-            );
+            check(EXECUTION_SHORT_ID_CHECK, execution_short_id_matches, detail);
             None
         };
 
