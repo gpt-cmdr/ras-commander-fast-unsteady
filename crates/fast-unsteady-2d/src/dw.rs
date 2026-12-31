@@ -278,13 +278,16 @@ pub fn outer2_skip_from_env() -> Result<Outer2Skip, String> {
 /// `|r|_1`. Once an outer iteration has taken at least one solve and closed its residual
 /// within the volume tolerance, if the dual certificate for the next outer iteration is below
 /// `kappa` times the stage tolerance, the next correction cannot move any stage by the stage
-/// tolerance, so the gate ends the step without a further outer iteration (**G2**).
+/// tolerance, so the gate ends the step without a further outer iteration (**G2**). Because
+/// the certificate bounds stage movement rather than residual volume, skipping an outer polish
+/// pass can retain up to `volume_tolerance` times cell area of unpolished residual; steps
+/// running under [`STRICT_VOLUME_ENV`] therefore keep the gate closed.
 ///
 /// The gate never skips the unconditional first solve of a step with a nonzero residual:
 /// skipping that solve leaves the step's net forcing unintegrated and causes secular mass loss
 /// on gentle inflows. Steps with zero residual already exit without a solve; steps with
-/// interior structure transfers, volume-limited withdrawals, moving gates or a pending
-/// nonlinear collapse never take the gate.
+/// interior structure transfers, volume-limited withdrawals, moving gates, strict volume
+/// checking, or a pending nonlinear collapse never take the gate.
 pub const FENCHEL_GATE_ENV: &str = "FAST_UNSTEADY_2D_FENCHEL_GATE";
 
 /// Scale `kappa` of the gate's stage-tolerance threshold (`0 < kappa <= 1`, default 1).
@@ -740,8 +743,9 @@ impl<'a> DiffusionWave<'a> {
         self.beds = beds;
     }
 
-    /// Whether dry cells count in the volume test ([`STRICT_VOLUME_ENV`]). Off, as in HEC-RAS,
-    /// unless the caller asks: the engine reads no variable for it.
+    /// Whether dry cells count in the volume test and pass 0 is always re-tested post-solve
+    /// ([`STRICT_VOLUME_ENV`]). Off, as in HEC-RAS, unless the caller asks: the engine reads no
+    /// variable for it.
     pub fn set_strict_volume(&mut self, on: bool) {
         self.strict_volume = on;
     }
@@ -1361,9 +1365,11 @@ impl<'a> DiffusionWave<'a> {
             };
             // Opt-in Fenchel dual gate (G2): eligible only on plain steps (no interior
             // structures, volume-limited withdrawals, moving gates, ASPIN block, pre-solve
-            // acceptance, or native iteration cap). Never skips the first solve (inner == 0),
-            // because dropping a nonzero initial residual discards that step's net forcing.
+            // acceptance, strict volume checking, or native iteration cap). Never skips the
+            // first solve (inner == 0), because dropping a nonzero initial residual discards
+            // that step's net forcing.
             let gate_open = self.fenchel.is_some()
+                && !self.strict_volume
                 && interior.is_none()
                 && held.is_empty()
                 && limits.is_empty()
@@ -2441,10 +2447,10 @@ pub(crate) fn empty_grid_record(solves: usize, outer: usize) -> AreaIteration {
     }
 }
 
-/// `1` ends a diffusion-wave step only when the volume residual of every cell is within the
-/// tolerance. HEC-RAS, and this engine by default, test the cells whose water stands above
-/// their bed: a cell that drains or receives water while dry can keep a larger residual. Not
-/// native parity: it changes results, so it acts only together with the opt-in
+/// `1` ends a diffusion-wave step only when the post-solve volume residual of every cell (wet and
+/// dry) is within the tolerance, rather than keeping HEC-RAS's wet-only mask and pre-solve pass-0
+/// acceptance. A cell can still retain up to `volume_tolerance * max(A_i, 0.1 * surface_area)` per
+/// step. Not native parity: it changes results, so it acts only together with the opt-in
 /// `route::UNQUALIFIED_STRICT_VOLUME`, which a run then records, and is refused without it. The
 /// standalone diffusion-wave loops on the host have it; every other route refuses it.
 pub const STRICT_VOLUME_ENV: &str = "FAST_UNSTEADY_STRICT_VOLUME";
@@ -4193,5 +4199,43 @@ mod strict_volume_and_fenchel_tests {
         assert_eq!(gate_lim.fenchel_counts.g2, 0);
         assert_eq!(out_gate.stage, out_base.stage);
         assert_eq!(out_gate.discharge, out_base.discharge);
+    }
+
+    /// Combining `strict_volume` with `fenchel_gate` must keep G2 closed so strict volume
+    /// checking never degrades conservation by skipping outer-iteration polish solves.
+    #[test]
+    fn strict_volume_closes_fenchel_g2_gate() {
+        let area = two_cell_area();
+        let controls = StepControls {
+            seconds: 10.0,
+            theta: 1.0,
+            stage_tolerance: 1e-4,
+            volume_tolerance: 1e-4,
+            max_iterations: 20,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        };
+        let terms = [
+            FaceTerm::Closed,
+            FaceTerm::Closed,
+            FaceTerm::Interior { conductance: 10.0 },
+        ];
+        let previous = [102.0, 101.0];
+
+        let mut strict_only = DiffusionWave::new(&area, Box::new(SkylineSolver::new())).unwrap();
+        strict_only.set_strict_volume(true);
+        let out_strict = strict_only
+            .step(&previous, &terms, &[0.0, 0.0], controls)
+            .unwrap();
+
+        let mut both = DiffusionWave::new(&area, Box::new(SkylineSolver::new())).unwrap();
+        both.set_strict_volume(true);
+        both.set_fenchel_gate(Some(1.0));
+        let out_both = both.step(&previous, &terms, &[0.0, 0.0], controls).unwrap();
+
+        assert_eq!(both.fenchel_counts.g2, 0);
+        assert_eq!(both.diagnostics().outer, strict_only.diagnostics().outer);
+        assert_eq!(out_both.stage, out_strict.stage);
+        assert_eq!(out_both.discharge, out_strict.discharge);
     }
 }
