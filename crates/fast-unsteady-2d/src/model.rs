@@ -123,6 +123,8 @@ pub struct Model {
     /// whatever its mode or amount. The router refuses a normal-depth line when the group exists
     /// without a gridded record, because no HEC-RAS run confirms that case.
     pub(crate) precipitation_group: bool,
+    /// An area rain record and imposed flow at time zero, before any ramp or warm-up.
+    pub(crate) unramped_area_flow: bool,
     /// The loss layer's parameters, read-only: the storms of an ensemble hold one copy.
     pub(crate) infiltration: Vec<Option<Arc<InfiltrationLoss>>>,
     /// Constant evapotranspiration of a fixed-step diffusion-wave plan with gridded rain; the
@@ -1703,7 +1705,7 @@ impl Model {
         };
         // A lateral-coupled layout with storage-area pools lists its pools and areas together.
         let coupled_pools = coupled && h.exists("Geometry/Storage Areas/Attributes")?;
-        let initial_elevations = if direct {
+        let mut initial_elevations = if direct {
             direct::initial_elevations(bundle, geometry.areas.len())?
         } else if coupled_pools && restart.is_none() {
             interleaved_area_elevations(bundle, geometry.areas.len())?
@@ -1860,17 +1862,37 @@ impl Model {
             .transpose()?;
         let start = parse_datetime(&bundle.summary.plan.simulation_start)?;
         let area_hydrograph = area_rain.is_some();
-        // A zero-ramp start with imposed flow needs a first-row discharge and stage rule.
-        if area_hydrograph
-            && warm == [0.0]
-            && boundaries.iter().flatten().any(|line| {
-                matches!(&line.kind, BoundaryKind::Flow { series, .. } if series.at(0.0) != 0.0)
-            })
-        {
-            return Err(format!(
-                "{}: a zero-ramp start with nonzero imposed flow is outside the area precipitation form",
-                precipitation_hydrograph::OUT_OF_SCOPE
-            ));
+        let mut unramped_area_flow = false;
+        if area_hydrograph && warm == [0.0] {
+            for line in boundaries.iter().flatten() {
+                let BoundaryKind::Flow { series, .. } = &line.kind else {
+                    continue;
+                };
+                let flow = series.at(0.0);
+                // An initially dry withdrawal can diverge after the first row. SWE-ELM
+                // also books the withdrawn volume differently from HEC-RAS (ND-2).
+                if flow < 0.0
+                    && (equation == "SWE-ELM"
+                        || !pool_wets_cells(&geometry.areas[0].mesh, initial_elevations[0]))
+                {
+                    return Err(format!(
+                        "{}: an initial withdrawal with area precipitation requires diffusion wave and an initial pool",
+                        precipitation_hydrograph::OUT_OF_SCOPE
+                    ));
+                }
+                unramped_area_flow |= flow != 0.0;
+            }
+            if unramped_area_flow
+                && (connection_warmup_steps > 0 || prior.is_some() || restart.is_some())
+            {
+                return Err(format!(
+                    "{}: zero-ramp imposed flow with area precipitation requires a fresh start without warm-up steps",
+                    precipitation_hydrograph::OUT_OF_SCOPE
+                ));
+            }
+            if unramped_area_flow && equation == "SWE-ELM" {
+                initial_elevations = area_initial_elevations(bundle, geometry.areas.len())?;
+            }
         }
         let native_courant = NativeCourantControls::read(h)?;
         // Both clocks sample area rain at step end, with different rate rounding.
@@ -2130,6 +2152,7 @@ impl Model {
             precipitation,
             // An area-wide record is precipitation too for the line-stage rule.
             precipitation_group: precipitation_group || area_hydrograph,
+            unramped_area_flow,
             infiltration,
             evapotranspiration,
             pool_connection,
@@ -2201,6 +2224,19 @@ impl Model {
             apply_point_levels(mesh, &mut stage, levels)?;
         }
         Ok(stage)
+    }
+
+    /// A stage boundary can wet cells even in the absence of an initial pool.
+    pub(crate) fn unramped_area_pool(&self) -> bool {
+        self.unramped_area_flow
+            && pool_wets_cells(&self.geometry.areas[0].mesh, self.initial_elevations[0])
+    }
+
+    /// The SWE-ELM area rain start uses the same pool and boundary seed as diffusion wave.
+    pub(crate) fn unramped_swe_stage(&self) -> Result<Option<Vec<f64>>, String> {
+        self.unramped_area_flow
+            .then(|| self.starting_stage(0))
+            .transpose()
     }
 
     /// The authored pool for first-row flow reporting on a plain initial elevation start.
@@ -3119,6 +3155,9 @@ impl Model {
         run.area_ramp = false;
         run.warm_steps = steps;
         run.area_warm_steps = area_steps;
+        if self.unramped_area_flow {
+            run.forcing.prepare_unramped_area_flow();
+        }
         run.region_warmup = warm_regions.map_or_else(Vec::new, |regions| regions.totals());
         if self.mesh_links.is_empty() {
             run.finish_start(summaries);
@@ -3295,6 +3334,15 @@ impl PriorState {
     pub(crate) fn velocity(&self) -> Vec<f64> {
         self.face_velocity.iter().map(|&v| f64::from(v)).collect()
     }
+}
+
+/// Only physical cells strictly below the authored pool level gain water at startup.
+fn pool_wets_cells(mesh: &Mesh, level: Option<f32>) -> bool {
+    level.is_some_and(|z| {
+        mesh.cells[..mesh.physical_cell_count]
+            .iter()
+            .any(|cell| z > cell.minimum_elevation)
+    })
 }
 
 /// Per-area initial water surfaces from the execution sidecar. After the steady boundary cards
@@ -5223,6 +5271,7 @@ pub(crate) mod tests {
             gravity: 32.174,
             precipitation: None,
             precipitation_group: false,
+            unramped_area_flow: false,
             infiltration: vec![None],
             evapotranspiration: None,
             pool_connection: None,
@@ -5327,6 +5376,7 @@ pub(crate) mod tests {
             },
             precipitation: None,
             precipitation_group: false,
+            unramped_area_flow: false,
             infiltration: vec![None],
             evapotranspiration: None,
             pool_connection: None,

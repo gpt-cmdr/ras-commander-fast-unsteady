@@ -69,10 +69,23 @@ area-wide record in a US customary 7.0 diffusion-wave or standalone SWE-ELM plan
 compiled times are elapsed days from simulation start. Each step applies one rate uniformly
 across the physical cells. Rainfall stops after the last ordinate on fixed and Courant steps.
 The form requires one 2D area without storage areas or global precipitation. Only diffusion
-wave allows opted-in same-mesh connections with this record. A zero-ramp start requires
-every imposed flow hydrograph to start at zero.
+wave allows opted-in same-mesh connections with this record. An area record also selects
+the precipitation form of the reported normal-depth line stage.
 
-An area record also selects the precipitation form of the reported normal-depth line stage.
+With no initial ramp or warm-up steps, a fresh start may have nonzero imposed inflow.
+Row 0 reports that flow on the boundary line and divides it among its faces at their
+initial cell stages. The mesh starts at rest. A normal-depth outlet reports zero flow
+and the initial pool level raised to each face invert, or the inverts for a dry start.
+The line reports the lowest of those stages. The first hydraulic step then applies the
+outlet and the first rain rate. A withdrawal at time zero requires diffusion wave with
+an initial pool above at least one physical cell bed. Restart, prior-water-surface and
+combined warm-up starts remain outside this zero-ramp form with imposed flow. See the
+[one-core comparisons](2d-rain-adaptive.md#area-rain-with-inflow-at-time-zero).
+
+Flooding from a stage boundary alone leaves a still normal-depth outlet at its inverts
+on row 0. In a fixed-step SWE-ELM variant of Chippewa_2D p02, a 679 ft stage on
+Downstream flooded the cells at Upstream. The five outlet faces reported their inverts
+and the outlet line reported 667.67474 ft with zero discharge (HEC-RAS 7.0.2).
 
 On regular records, the second ordinate sets the first rate back to simulation start, even
 when the first ordinate is later than one interval. Use a zero second depth for a dry lead.
