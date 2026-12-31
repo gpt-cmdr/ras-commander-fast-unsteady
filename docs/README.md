@@ -128,6 +128,7 @@ copies of your project and grades the comparison on a transparent parity ladder:
 
 | Page | Covers |
 |---|---|
+| [Solver coverage](solver-coverage.md) | Which solver runs each plan type, the opt-in keys and what was measured. |
 | [Known Gaps](known-gaps.md) | Refused features, scope-guard keys, solver/platform limits, and open work. |
 | [HEC-RAS 2025 Explicit Scheme](ras2025-explicit.md) | Opt-in `--physics ras2025-explicit`: the scheme, what it refuses, and how close it comes to HEC-RAS 2025. |
 | [Shared warm-up](warmup-fork.md) | `solve-ensemble --warmup-fork`: when storms share an SWE-ELM warm-up, and what the receipt records. |

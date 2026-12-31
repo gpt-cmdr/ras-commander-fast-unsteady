@@ -195,7 +195,8 @@ hydrograph of a stage line whose `Use Initial Stage` is off.
 SWE-ELM area by broad-crested lateral weirs. This route uses fixed steps, unit theta and computed
 initial conditions. The separate area warm-up and `Use Velocity into 2D` settings must be zero. The
 same discharge enters both continuity equations with opposite signs. The SWE-ELM face velocity
-uses the wetted crest area. The CLI refuses coupled SWE-ELM by default and marks opt-in runs as
+uses the wetted crest area. The CLI takes this key with a warning on oneMKL unless
+`--qualified-only` is set. Other admitted solvers need it explicitly. All these runs are
 `unqualified`. The same key admits the SWE-LIA forms that are not at L2
 (`plan.2d_equation_set` under [Major gaps](#major-gaps)).
 
@@ -1057,8 +1058,8 @@ correction of that stage state and has not been measured again.
 `capabilities` reads the FD 1D model that `solve` reads and reports its refusals, so the two
 commands give one verdict on a plan (ContExp p04 reports `geometry.xs_minor_loss` as supported at both; the
 ScienceBase Toro Negro and Rio Grande Manati plans whose `.rst` restart header is the legacy
-"Version 4.1.0" one report `ic.restart_file` at both; an FV plan with a stage hydrograph reports
-`route.solve_rejected` at both on a build whose FV backend is not the linked oneMKL one).
+"Version 4.1.0" one report `ic.restart_file` at both; an FV plan with a stage hydrograph on faer needs
+`solver.faer_fv_stage` at both).
 Critical-boundary time slicing combined with storage areas, pump stations, lateral or inline
 structures, operation rules or a computed-start warm-up is predicted at model build from the
 boundary ordinates and reported as `bc.critical_flow` at both commands; a plan whose boundaries
@@ -1206,6 +1207,12 @@ agreement and the isolated outlier count side by side.
 - SI plans require full output. See [profile restrictions](output-and-ensembles.md) for
   lossy outputs, external links and recovery of a staged result.
 
+See [Solver coverage](solver-coverage.md) for the full plan and solver matrix.
+
+- **FV downstream stage on faer** requires the explicit key `solver.faer_fv_stage`
+  even when faer is the only direct solver built. This standalone route uses scalar math and
+  a different residual reduction order. The synthetic comparison with oneMKL covers four wet
+  steps. No native grade carries over. Use linked oneMKL for the reference path.
 - **faer** (`--solver faer`) is not bitwise against HEC-RAS on SWE-ELM and some 1D finite-volume
   plans. It misses L2 on SWE-ELM Chippewa p02 and on the 1D finite-volume river-crossing plan 3R p01
   (0.0111 ft WSE; 6.7% relative discharge). The river-crossing plans JH p01 and JH p02 meet L2 under
@@ -1278,11 +1285,14 @@ agreement and the isolated outlier count side by side.
 - **AMG solvers (`--solver amg`, `--solver gpu-amg`) are opt-in, experimental and capped at L2.**
   A run with either solver reports an accuracy tier of `unqualified` for now: the earlier L2 entry
   for `gpu-amg` on the diffusion wave came from a build that was never distributed, and it returns
-  only with the release grade of the exact shipped plugin file. Neither is the default and neither
-  is a speed option. They run on the 2D diffusion wave and
-  coupled diffusion wave engines only; SWE-ELM and every 1D route are refused
-  (`solver.amg_route_unqualified`), because the AMG comparisons on SWE-ELM (Chippewa p02 off by
-  0.371 ft, a Bald Eagle SWE plan failing at 1e-6) are outside L2. `gpu-amg` needs a build with the
+  only with the release grade of the exact shipped plugin file.
+  CPU AMG runs on standalone and FD lateral diffusion wave. Standalone SWE-ELM requires
+  the explicit key `solver.amg_swe_elm`. Earlier comparisons missed L2
+  (0.371 ft stage error in one case and a failure at 1e-6 in another). The key admits
+  neither SWE-LIA nor coupled SWE. All AMG solvers refuse pure 1D
+  (`solver.amg_route_unqualified`). Hybrid `gpu-amg` also handles direct and FV lateral
+  diffusion wave and, with `solver.gpu_swe`, standalone SWE-ELM, SWE-LIA and coupled
+  SWE-ELM. The other plan keys still apply. `gpu-amg` needs a build with the
   `gpu-amg` feature and the CUDA plugin at run time; a GPU failure ends the run and nothing falls
   back. The tolerance the CPU AMG solver stops at is 1e-10 and the GPU hybrid's is 1e-9, and
   **the GPU solver accepts a solve when its squared residual is within 1.05 times the squared
@@ -1361,13 +1371,11 @@ agreement and the isolated outlier count side by side.
   - **How to run it.** `--solver gpu-amg-vram` with `--allow-unqualified-feature solver.gpu_swe`
     (or `FAST_UNSTEADY_GPU_SWE=1`) steps a single-area SWE plan on the device
     ([gpu-swe-vram.md](gpu-swe-vram.md)). Fixed or Courant stepping, uniform or gridded rain, and
-    a storage-area connection without a breach are supported.
-  - **What it refuses.** It refuses, by name, Coriolis, wind, the 6.6 SWE rules,
-    mesh-to-mesh connections, reference lines, calibration regions and the
-    additional face outputs. Same-mesh connections run: a breach cut faces upload
-    their crest tables before the step that reads them (fu_gpu_swe_set_cut_faces),
-    and interior outlets ride those ordered cut faces; a plugin without that export
-    refuses a changing crest by name.
+    host-evaluated storage-area flows are supported subject to the plan's own gates.
+  - **Limits.** The resident driver refuses the 6.6 SWE rules and two-mesh links.
+    Coriolis, uniform wind, bridge drag and extra outputs depend on plugin extensions.
+    A same-mesh breach needs `fu_gpu_swe_set_cut_faces` to upload the changed crest tables
+    before the step reads them. A plugin without that export refuses a changing crest.
   - **Parity.** Against HEC-RAS 7.0.2 (harness/compare.py, GTX 1660 Ti, Linux), the device run is
     at L2 wherever the host oneMKL run is:
     - all six SWE-LIA fixtures of the equation-set work (max WSE 0 to 0.00518799 ft);

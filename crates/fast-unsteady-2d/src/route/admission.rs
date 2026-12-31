@@ -421,12 +421,32 @@ impl RouteCounts {
 /// Refusal key for an AMG solver (`amg`, `gpu-amg`) on a route it is not qualified for.
 pub const AMG_ROUTE_UNQUALIFIED: &str = "solver.amg_route_unqualified";
 
-/// CPU AMG retains its original qualification boundary. CUDA hybrid solves only
+/// CPU AMG runs without a feature key on these diffusion-wave engines. CUDA hybrid solves only
 /// the 2D SPD system. The river keeps its own solver and retry checkpoints.
 /// SWE additionally requires the GPU SWE opt-in in dispatch and solve_with.
 const AMG_ADMITTED_ENGINES: [Engine; 2] = [Engine::DiffusionWave, Engine::CoupledDiffusionWave];
 
+/// The default verdict for callers that have not opted in to experimental CPU SWE-ELM.
 pub fn solver_refusal(engine: Engine, backend: Backend) -> Option<Refusal> {
+    solver_refusal_with_amg_swe(engine, backend, false)
+}
+
+/// The CPU SWE-ELM opt-in waives only this engine/backend pair.
+pub fn solver_refusal_with_amg_swe(
+    engine: Engine,
+    backend: Backend,
+    allow_amg_swe: bool,
+) -> Option<Refusal> {
+    if backend == Backend::Amg && engine == Engine::SweElm {
+        return (!allow_amg_swe).then(|| refusal(
+            AMG_ROUTE_UNQUALIFIED,
+            format!(
+                "--solver amg on {} had a 0.371 ft stage error in a prior comparison. For experimental runs use --allow-unqualified-feature {}",
+                engine.name(), super::UNQUALIFIED_AMG_SWE
+            ),
+            "P4b",
+        ));
+    }
     if backend == Backend::GpuAmg
         && matches!(
             engine,
@@ -456,11 +476,11 @@ pub fn solver_refusal(engine: Engine, backend: Backend) -> Option<Refusal> {
     (!admitted).then(|| {
         refusal(
             AMG_ROUTE_UNQUALIFIED,
-            format!(
-                "--solver {} is not qualified on {}; use mkl (the default) or faer",
-                backend.name(),
-                engine.name()
-            ),
+            if backend.is_resident() {
+                format!("--solver {} cannot run {}. The resident driver has no reach exchange or coupling retries. Use gpu-amg, mkl or faer", backend.name(), engine.name())
+            } else {
+                format!("--solver {} is not qualified on {}. Use mkl or faer", backend.name(), engine.name())
+            },
             "P4b",
         )
     })
@@ -856,6 +876,33 @@ mod amg_solver_tests {
                     refused.detail
                 );
                 assert!(refused.detail.contains(engine.name()), "{}", refused.detail);
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_swe_opt_in_only_changes_standalone_elm() {
+        for engine in ENGINES {
+            for backend in [
+                Backend::Mkl,
+                Backend::Faer,
+                Backend::Amg,
+                Backend::GpuAmg,
+                Backend::GpuAmgVram,
+            ] {
+                let before = solver_refusal(engine, backend);
+                let after = super::solver_refusal_with_amg_swe(engine, backend, true);
+                if (engine, backend) == (Engine::SweElm, Backend::Amg) {
+                    assert!(
+                        before
+                            .unwrap()
+                            .detail
+                            .contains(crate::route::UNQUALIFIED_AMG_SWE)
+                    );
+                    assert!(after.is_none());
+                } else {
+                    assert_eq!(before, after);
+                }
             }
         }
     }

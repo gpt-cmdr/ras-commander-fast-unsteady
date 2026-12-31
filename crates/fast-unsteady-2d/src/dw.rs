@@ -2556,8 +2556,7 @@ pub(crate) fn jacobi_solver_with_pool(
 }
 
 /// Opt-in double-pairwise aggregation AMG-FCG backend (`--solver amg`). Experimental, capped at
-/// L2, and never the default. Nothing routes to it in this tree: the CLI option and the refusal of
-/// the SWE-ELM route (`solver.amg_route_unqualified`) arrive with the routing change.
+/// L2, and never the default. Standalone SWE-ELM requires the separate CPU AMG opt-in.
 pub fn amg_solver() -> Box<dyn LinearSolver> {
     Box::new(fast_unsteady_linalg::amg::AmgSpdSolver::for_diffusion_wave())
 }

@@ -21,6 +21,7 @@ markdown_extensions:
 nav:
   - Overview: README.md
   - Parity & Scope:
+      - Solver Coverage: solver-coverage.md
       - Known Gaps: known-gaps.md
       - HEC-RAS 2025 Explicit Scheme: ras2025-explicit.md
       - Omitted Outputs: omitted-outputs.md

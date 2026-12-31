@@ -70,7 +70,7 @@ pub fn solve_mesh_lateral_with_stop(
     coupling: &mut dyn MeshLateral,
     stop_end: Option<SimInstant>,
 ) -> Result<PlanResult, String> {
-    solve_plan(bundle, solver, false, Some(coupling), stop_end)
+    solve_plan(bundle, solver, false, Some(coupling), stop_end, false)
 }
 
 /// Runs the supported finite-volume plan and constructs its HDF results tree.
@@ -84,7 +84,7 @@ pub fn solve_with_stop(
     solver: &mut dyn LinearSolver,
     stop_end: Option<SimInstant>,
 ) -> Result<PlanResult, String> {
-    solve_plan(bundle, solver, false, None, stop_end)
+    solve_plan(bundle, solver, false, None, stop_end, false)
 }
 
 /// Runs a native-bundle crossing comparison through the experimental FV coupling.
@@ -101,7 +101,31 @@ pub fn solve_crossings_with_stop(
     solver: &mut dyn LinearSolver,
     stop_end: Option<SimInstant>,
 ) -> Result<PlanResult, String> {
-    solve_plan(bundle, solver, true, None, stop_end)
+    solve_plan(bundle, solver, true, None, stop_end, false)
+}
+
+/// Explicitly opt in to scalar arithmetic and faer for a standalone downstream stage.
+/// No native accuracy grade applies. Coupled and custom solvers retain their existing guard.
+#[cfg(feature = "faer")]
+pub fn solve_faer_with_stage(bundle: &Bundle, crossings: bool) -> Result<PlanResult, String> {
+    solve_faer_stage_with_stop(bundle, crossings, None)
+}
+
+/// [`solve_faer_with_stage`] stopping early at `stop_end` when set.
+#[cfg(feature = "faer")]
+pub fn solve_faer_stage_with_stop(
+    bundle: &Bundle,
+    crossings: bool,
+    stop_end: Option<SimInstant>,
+) -> Result<PlanResult, String> {
+    solve_plan(
+        bundle,
+        &mut crate::DefaultSolver::default(),
+        crossings,
+        None,
+        stop_end,
+        true,
+    )
 }
 
 /// The encroachment feature in `caps`, as a refusal message, whatever its support class.
@@ -124,6 +148,7 @@ fn solve_plan(
     rated: bool,
     mut mesh: Option<&mut dyn MeshLateral>,
     stop_end: Option<SimInstant>,
+    allow_faer_stage: bool,
 ) -> Result<PlanResult, String> {
     let model_phase = phases::enter(Phase::Model);
     let caps = fast_unsteady_bundle::capability::assess(bundle)?;
@@ -195,8 +220,11 @@ fn solve_plan(
     let prescribed_stage = boundaries
         .iter()
         .any(|bc| matches!(bc, Some(Boundary::StageHydrograph { .. })));
-    if prescribed_stage && !Arithmetic::for_linked_mkl(true, solver.name()).is_native() {
-        return Err("FV downstream stage hydrographs require the linked oneMKL backend".into());
+    if prescribed_stage
+        && !allow_faer_stage
+        && !Arithmetic::for_linked_mkl(true, solver.name()).is_native()
+    {
+        return Err("FV downstream stage hydrographs require linked oneMKL or the standalone faer stage opt-in".into());
     }
     let mut schedule = Schedule::read(&bundle.summary)?;
     if let Some(cap_end) = stop_end {

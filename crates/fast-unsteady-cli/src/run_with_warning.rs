@@ -231,7 +231,10 @@ fn feature_stance(key: &str, plan: &Plan) -> Stance {
         ),
         // This includes structure-free SWE-ELM at theta in [0.5, 1].
         // Extending the resident solver does not authorize automatic GPU selection.
-        route::UNQUALIFIED_GPU_SWE => Choice,
+        route::UNQUALIFIED_GPU_SWE | dispatch::FAER_FV_STAGE => Choice,
+        route::UNQUALIFIED_AMG_SWE => {
+            stop("CPU AMG on SWE-ELM had a 0.371 ft stage error in a prior comparison")
+        }
         // Rules, solvers, partial runs, other physics, and the name of a restart file, without
         // which the plan runs and the file is not written.
         route::UNQUALIFIED_ITERATION_CAP
@@ -376,6 +379,7 @@ mod tests {
         "restart.write_time_name",
         "solver.gpu_dw_vram",
         "solver.gpu_swe",
+        "solver.faer_fv_stage",
         "solver.fenchel_gate",
         "solver.strict_volume",
         "run.slab_checkpoint",

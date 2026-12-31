@@ -12,6 +12,9 @@
 #[path = "common/channel.rs"]
 mod channel;
 mod common;
+#[cfg(feature = "faer")]
+#[path = "common/fv_channel.rs"]
+mod fv_channel;
 
 use fast_unsteady_bundle::hdf::H5;
 use fast_unsteady_h5::build::{
@@ -177,6 +180,41 @@ fn assert_valid_progress_stream(stderr: &str, label: &str) {
             .is_some_and(|s| s.is_finite() && s >= 0.0),
         "{label}: last line wall_seconds >= 0: {last}"
     );
+}
+
+#[cfg(feature = "faer")]
+#[test]
+fn opted_in_fv_stage_honors_the_stop_and_reports_two_steps() {
+    let dir = channel::Scratch::new("fv-stage-benchmark");
+    let plan = fv_channel::write(&dir.path("input"));
+    let out = dir.path("out.hdf");
+    let hours = 4.0 / 3600.0;
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "solve",
+            channel::text(&plan),
+            "--out",
+            channel::text(&out),
+            "--solver",
+            "faer",
+            "--allow-unqualified-feature",
+            "solver.faer_fv_stage",
+            "--stop-after-hours",
+            &hours.to_string(),
+            "--progress",
+        ],
+        &[],
+    );
+    assert!(matches!(code, Some(0 | 4)), "{stdout} {stderr}");
+    let receipt = parse_single_receipt(&stdout, &stderr);
+    assert_computed_benchmark_fields(&receipt, "fv-stage");
+    assert_valid_progress_stream(&stderr, "fv-stage");
+    assert_eq!(receipt["engine_report"]["solver"], "faer");
+    assert_eq!(receipt["engine_report"]["accuracy_tier"], "unqualified");
+    assert_eq!(receipt["engine_report"]["simulation_steps"], 2);
+    assert_eq!(parse_progress_lines(&stderr).last().unwrap()["steps"], 2);
+    assert!((receipt["truncated_hours"].as_f64().unwrap() - hours).abs() < 1e-12);
+    assert_eq!(base_output_rows(&out), 3);
 }
 
 /// Minimal synthetic 1-hour 1D FD bundle (10-minute computation and output intervals).

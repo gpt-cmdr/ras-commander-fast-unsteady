@@ -474,10 +474,12 @@ ensemble plans still apply. A legacy plugin receives the four-column table.
 - Reference lines, calibration regions, additional face output and shear stress through optional
   area and friction readback. Shear uses the same host output calculation as the CPU engine.
 
-The resident engine refuses 6.6, changing mesh crests, prescribed interior outlets,
-two-mesh connections and boundary faces shared by two lines. A plugin must provide the
-exports for the requested features. For CPU-admitted plans with these features or FD lateral
-exchange, select `--solver gpu-amg --allow-unqualified-feature solver.gpu_swe`. The hybrid
+A [same-mesh breach](solver-coverage.md#breaches-and-gpu-limits) can change the crest
+tables when the plugin exports `fu_gpu_swe_set_cut_faces`. The host uploads the new tables
+before the step uses them. Interior outlets use the same ordered faces.
+The resident engine refuses 6.6, two-mesh connections and boundary faces shared by two lines.
+For host-supported features missing on the device or for FD lateral exchange,
+select `--solver gpu-amg --allow-unqualified-feature solver.gpu_swe`. The hybrid
 solver assembles the pressure system on the host and uses the configured GPU size threshold.
 All GPU SWE paths remain experimental. Admission alone conveys no accuracy grade.
 
