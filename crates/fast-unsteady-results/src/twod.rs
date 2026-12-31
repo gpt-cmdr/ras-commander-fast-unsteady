@@ -22,7 +22,7 @@ mod rows;
 mod series;
 mod summary;
 mod warmup;
-pub use boundary::{BoundarySamples, BoundarySeries, add_boundary_lines};
+pub use boundary::{BoundarySamples, BoundarySeries, add_boundary_lines, boundary_dataset_names};
 pub use bridge::{BRIDGE_VARIABLES, BridgeSample, BridgeSeries, add_2d_bridges};
 pub use connection::{PoolGeometry, PoolResult, PoolSample, PoolVolume, add_pool_connection};
 pub use courant::{
@@ -41,7 +41,8 @@ pub use rows::BlockRows;
 pub use series::{Extremes, SeriesValues, StreamedRows};
 pub use summary::{
     AreaSummary, COMPUTE_MESSAGES_PATH, Extremum, add_area_summary, add_compute_messages,
-    add_coupled_run_summary, add_restarted_area_summary, add_run_summary,
+    add_coupled_run_summary, add_independent_run_summary, add_restarted_area_summary,
+    add_run_summary,
 };
 
 pub use warmup::{prepend_base_rows, warmup_days};

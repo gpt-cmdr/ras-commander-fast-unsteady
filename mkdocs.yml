@@ -40,6 +40,7 @@ nav:
       - 1D Pool Networks: 1d-pool-network.md
       - Same-Mesh Connections: same-mesh-connections.md
       - 2D Coupled Multiple Areas: 2d-coupled-multiple-areas.md
+      - Independent 2D Areas: 2d-independent-areas.md
       - 2D Rain & Adaptive Timestep: 2d-rain-adaptive.md
       - Rain at the Record Edges: rain-tail-parity.md
       - 2D Infiltration: 2d-infiltration.md

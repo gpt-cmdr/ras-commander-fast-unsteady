@@ -26,6 +26,16 @@ pub struct BoundarySeries {
     pub adaptive: BoundarySamples,
 }
 
+/// The three names exported for a line, both locally and in the shared boundary group.
+pub fn boundary_dataset_names(name: &str, per_cell: bool) -> [String; 3] {
+    let unit = if per_cell { "Cell" } else { "Face" };
+    [
+        name.to_owned(),
+        format!("{name} - Stage per Face"),
+        format!("{name} - Flow per {unit}"),
+    ]
+}
+
 pub fn add_boundary_lines(
     tree: &mut ResultsTree,
     area: &str,
@@ -71,9 +81,12 @@ fn write(
             line.name
         ));
     }
-    let root = format!(
-        "{block}/2D Flow Areas/{area}/Boundary Conditions/{}",
-        line.name
+    let [root, stage, flow] = boundary_dataset_names(
+        &format!(
+            "{block}/2D Flow Areas/{area}/Boundary Conditions/{}",
+            line.name
+        ),
+        line.per_cell,
     );
     tree.datasets.push(f32_dataset(
         &root,
@@ -87,7 +100,7 @@ fn write(
         ],
     ));
     tree.datasets.push(f32_dataset(
-        &format!("{root} - Stage per Face"),
+        &stage,
         &[rows as u64, faces as u64],
         &samples.stages,
         vec![
@@ -102,7 +115,7 @@ fn write(
             .as_ref()
             .ok_or_else(|| format!("internal boundary line {:?}: no cells", line.name))?;
         tree.datasets.push(f32_dataset(
-            &format!("{root} - Flow per Cell"),
+            &flow,
             &[rows as u64, faces as u64],
             &samples.flows,
             vec![
@@ -122,7 +135,7 @@ fn write(
         flow_attrs.push(attr_i32_array("Cells", cells));
     }
     tree.datasets.push(f32_dataset(
-        &format!("{root} - Flow per Face"),
+        &flow,
         &[rows as u64, faces as u64],
         &samples.flows,
         flow_attrs,

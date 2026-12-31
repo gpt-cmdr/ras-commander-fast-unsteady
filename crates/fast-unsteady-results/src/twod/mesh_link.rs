@@ -74,21 +74,25 @@ pub fn add_area_volume_attributes(
     volume: &VolumeAccounting,
     [external_in, external_out, internal_in, internal_out]: [f32; 4],
 ) {
-    tree.group(
-        &format!("{BASE_SUMMARY}/2D Flow Areas/{area}"),
-        vec![
-            attr_str("Vol Accounting", "Volume Accounting in Acre Feet"),
-            attr_f32("Vol Accounting Starting Volume", volume.volume_start),
-            attr_f32("Vol Accounting Ending Volume", volume.volume_end),
-            attr_f32("Vol Accounting External Inflow", external_in),
-            attr_f32("Vol Accounting External Outflow", external_out),
-            attr_f32("Vol Accounting Internal Inflow", internal_in),
-            attr_f32("Vol Accounting Internal Outflow", internal_out),
-            attr_f32("Vol Acct. Inflow from Net Precip", 0.0),
-            attr_f32("Vol Accounting Error", volume.error),
-            attr_f32("Vol Accounting Error Percentage", volume.error_percent),
-        ],
-    );
+    let mut attrs = vec![
+        attr_str("Vol Accounting", "Volume Accounting in Acre Feet"),
+        attr_f32("Vol Accounting Starting Volume", volume.volume_start),
+        attr_f32("Vol Accounting Ending Volume", volume.volume_end),
+        attr_f32("Vol Accounting External Inflow", external_in),
+        attr_f32("Vol Accounting External Outflow", external_out),
+        attr_f32("Vol Accounting Internal Inflow", internal_in),
+        attr_f32("Vol Accounting Internal Outflow", internal_out),
+        attr_f32(
+            "Vol Acct. Inflow from Net Precip",
+            volume.precipitation_excess.map_or(0.0, |v| v[0]),
+        ),
+        attr_f32("Vol Accounting Error", volume.error),
+        attr_f32("Vol Accounting Error Percentage", volume.error_percent),
+    ];
+    if let Some([_, inches]) = volume.precipitation_excess {
+        attrs.push(attr_f32("Cum Net Precip Inches", inches));
+    }
+    tree.group(&format!("{BASE_SUMMARY}/2D Flow Areas/{area}"), attrs);
 }
 
 /// Write the connection datasets on the three fixed-step output clocks. `start` is the
