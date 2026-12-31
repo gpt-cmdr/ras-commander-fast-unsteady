@@ -63,6 +63,13 @@ struct Piece {
     crest: [f32; 2],
 }
 
+impl Piece {
+    /// The water line of each side over this piece, of the two [`WeirFace::half_lines`] gives.
+    fn lines(&self, face: &WeirFace, lines: &[[[f32; 2]; 2]; 2]) -> [[f32; 2]; 2] {
+        [0, 1].map(|side| lines[side][usize::from(self.stations[0] >= middle(face.stretch[side]))])
+    }
+}
+
 /// A mesh face that ends at a face point of the crest: its cells and minimum elevation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PointFace {
@@ -265,17 +272,30 @@ impl EquationOverflow {
 
     /// The highest submergence of a crest piece under more than [`DROWNED_HEAD`]: the lower water
     /// over the higher one, both above the crest, at most 1 (a sloping piece wet over part of its
-    /// length can have the higher mean depth on the lower side). 0 without such a piece.
+    /// length can have the higher mean depth on the lower side). Level water on both sides passes
+    /// no flow and counts as 1. 0 without such a piece.
     pub(crate) fn submergence(&self, water: WeirWater) -> f32 {
-        self.faces
-            .iter()
-            .flat_map(|face| self.face_flow(face, water).1)
-            .filter(|piece| piece.mean_head > DROWNED_HEAD)
-            .map(|piece| {
-                let crest = (piece.sill[0] + piece.sill[1]) * 0.5;
-                ((piece.mean_tail - crest) / piece.mean_head).min(1.0)
-            })
-            .fold(0.0, f32::max)
+        let mut highest = 0.0_f32;
+        for face in &self.faces {
+            for piece in self.face_flow(face, water).1 {
+                if piece.mean_head > DROWNED_HEAD {
+                    let crest = (piece.sill[0] + piece.sill[1]) * 0.5;
+                    highest = highest.max(((piece.mean_tail - crest) / piece.mean_head).min(1.0));
+                }
+            }
+            let lines = [0, 1].map(|side| face.half_lines(side, water));
+            for piece in &face.pieces {
+                let mean = |[slope, level]: [f32; 2]| {
+                    let [start, end] = piece.stations.map(|x| slope * x + level);
+                    (start + end) * 0.5
+                };
+                let [head, tail] = piece.lines(face, &lines).map(mean);
+                if head == tail && head - mean(piece.crest) > DROWNED_HEAD {
+                    highest = 1.0;
+                }
+            }
+        }
+        highest
     }
 
     /// The wet pieces of one face with their flow, and the face's flow from head water to tail
@@ -285,9 +305,7 @@ impl EquationOverflow {
         let mut total = 0.0_f32;
         let mut wet = Vec::new();
         for piece in &face.pieces {
-            let [head, tail] = [0, 1].map(|side| {
-                lines[side][usize::from(piece.stations[0] >= middle(face.stretch[side]))]
-            });
+            let [head, tail] = piece.lines(face, &lines);
             let mean = |[slope, level]: [f32; 2]| {
                 let [start, end] = piece.stations.map(|x| slope * x + level);
                 (start + end) * 0.5

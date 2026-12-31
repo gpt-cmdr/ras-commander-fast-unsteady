@@ -715,4 +715,6 @@ For a 292k-cell watershed plan (about 292k cells, gridded rain with curve-number
   read-back rows only. A withdrawing imposed-flow line is split at the last read-back
   stage on the fixed-step path rather than the step-start stage (the device step does
   not limit withdrawals); the Courant path splits it at the step-start stage like the
-  host driver, still without the withdrawal limit.
+  host driver, still without the withdrawal limit. A plan with rain and a flow line that withdraws
+  is refused, because the limit there counts the rain of the step
+  ([the rule](2d-rain-adaptive.md#flow-lines-that-withdraw-water-under-rain)).

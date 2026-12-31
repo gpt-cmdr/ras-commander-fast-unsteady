@@ -28,6 +28,11 @@ use std::sync::Arc;
 pub(crate) const MANNING_ENGLISH_SCALE: f64 = 0.6729843849755062; // 0.3048^(1/3)
 const GRADIENT_ROOT_FLOOR: f64 = 1e-6;
 const MINIMUM_FACE_RADIUS_FT: f64 = 1e-6;
+/// The least flow area behind the velocity of a face that withdraws water, ft². HEC-RAS 7.0.2
+/// takes the rain of a step out of a cell that was dry at its start and reports the flow over
+/// this area (0.5787 cfs as 5.787e19 ft/s on derived Chippewa_2D p02), so the Courant clock halves
+/// its step.
+const MINIMUM_WITHDRAWAL_AREA: f64 = 1e-20;
 const MINIMUM_NORMAL_SLOPE: f64 = 1e-10;
 
 /// The FD end-section stage applied to the faces of an internal reach connection.
@@ -161,8 +166,21 @@ struct Withdrawal {
     requested: f64,
 }
 
-/// A withdrawal through a storage connection and what its cell can give: the solve sets the flow
-/// again at the stages that enter each later outer iteration.
+impl Withdrawal {
+    fn limit(&self, volume_rate: f64) -> VolumeLimit {
+        let sign = f64::from(self.sign);
+        VolumeLimit {
+            face: self.face,
+            cell: self.cell,
+            sign,
+            wanted: sign * self.requested,
+            volume_rate,
+        }
+    }
+}
+
+/// A withdrawal through a storage connection or a flow line and what its cell can give: the solve
+/// sets the flow again at the stages that enter each later outer iteration.
 ///
 /// On derived BaldEagle p02 HEC-RAS 7.0.2 takes two to four outer iterations, all on the cell at
 /// the toe of the spillway, as soon as water from the next cell reaches the cell it empties. With
@@ -173,9 +191,9 @@ pub(crate) struct VolumeLimit {
     pub cell: usize,
     /// Outward sign of the stored face normal.
     pub sign: f64,
-    /// The outflow the connection asks for.
+    /// The outflow the connection or line asks for.
     pub wanted: f64,
-    /// The cell's start-of-step volume per second.
+    /// The cell's start-of-step volume per second, with the rain of the step under a flow line.
     pub volume_rate: f64,
 }
 
@@ -231,6 +249,8 @@ fn face_inflow(
 
 /// Native withdrawal limit (rule R2), all in double: the requested rate, capped by the
 /// cell's volume per second plus the inflow through its other faces; nothing from a dry cell.
+/// Rain on the cell in this step counts as volume (`volume_rate`), so a cell that is dry at the
+/// start gives what falls on it.
 pub(crate) fn limited_withdrawal(requested: f64, volume_rate: f64, inflow: f64) -> f64 {
     if volume_rate <= 0.0 {
         return 0.0;
@@ -1000,14 +1020,29 @@ impl<'a> FaceForcing<'a> {
 
     /// Native volume limit on flow-boundary withdrawals (rule R2). Each withdrawing face is
     /// capped at its cell's start-of-step volume per second plus the inflow into the cell
-    /// through its other faces in the previous accepted step (`discharge`). A face whose cell
-    /// is already dry takes nothing. The limited double replaces the face term; the request
-    /// is kept for the boundary report.
-    pub(crate) fn limit_withdrawals(&mut self, discharge: &[f64], seconds: f64) {
+    /// through its other faces in the previous accepted step (`discharge`) and the water the step
+    /// itself puts on the cell (`sources`, ft³/s, the rain a loss layer leaves; empty for none).
+    /// A face whose cell is dry and gets no rain takes nothing. The limited double replaces the
+    /// face term; the request is kept for the boundary report.
+    ///
+    /// On derived Chippewa_2D p02 with rain, HEC-RAS 7.0.2 empties a cell of its stored 0.445 cfs
+    /// and of the 0.579 cfs of rain in the same step. The limits returned let the solve count the
+    /// inflow again at each outer iteration, as for a storage connection.
+    pub(crate) fn limit_withdrawals(
+        &mut self,
+        discharge: &[f64],
+        seconds: f64,
+        sources: &[f64],
+    ) -> Vec<VolumeLimit> {
+        let mut limits = Vec::new();
         for i in 0..self.withdrawals.len() {
             let w = self.withdrawals[i];
-            self.limit_withdrawal(w, discharge, seconds);
+            let source = sources.get(w.cell).copied().unwrap_or(0.0);
+            if let Some(volume_rate) = self.limit_withdrawal(w, discharge, seconds, source) {
+                limits.push(w.limit(volume_rate));
+            }
         }
+        limits
     }
 
     /// The same limit on the water a storage area takes back through its connection: the
@@ -1035,23 +1070,23 @@ impl<'a> FaceForcing<'a> {
                 sign,
                 requested: request,
             };
-            if let Some(volume_rate) = self.limit_withdrawal(withdrawal, discharge, seconds) {
+            if let Some(volume_rate) = self.limit_withdrawal(withdrawal, discharge, seconds, 0.0) {
                 self.connection_requests.push((face, request));
-                limits.push(VolumeLimit {
-                    face,
-                    cell,
-                    sign: f64::from(sign),
-                    wanted: f64::from(sign) * request,
-                    volume_rate,
-                });
+                limits.push(withdrawal.limit(volume_rate));
             }
         }
         limits
     }
 
-    /// Cap one withdrawal. The cell's start-of-step volume per second, or `None` when the flow
-    /// takes nothing out of the cell.
-    fn limit_withdrawal(&mut self, w: Withdrawal, discharge: &[f64], seconds: f64) -> Option<f64> {
+    /// Cap one withdrawal. The cell's start-of-step volume per second with `source`, or `None`
+    /// when the flow takes nothing out of the cell.
+    fn limit_withdrawal(
+        &mut self,
+        w: Withdrawal,
+        discharge: &[f64],
+        seconds: f64,
+        source: f64,
+    ) -> Option<f64> {
         let area = self.area;
         let mesh = &area.mesh;
         let sign = f64::from(w.sign);
@@ -1069,13 +1104,14 @@ impl<'a> FaceForcing<'a> {
         )
         .0;
         let inflow = other_face_inflow(mesh, w.cell, w.face, discharge);
-        let allowed = limited_withdrawal(wanted, volume / seconds, inflow);
+        let volume_rate = volume / seconds + source;
+        let allowed = limited_withdrawal(wanted, volume_rate, inflow);
         if allowed != wanted {
             self.terms[w.face] = FaceTerm::Flux {
                 discharge: sign * allowed,
             };
         }
-        Some(volume / seconds)
+        Some(volume_rate)
     }
 
     pub(crate) fn add_connection_flow(&mut self, face: usize, inflow_cfs: f64) {
@@ -2313,7 +2349,11 @@ pub(crate) fn distribute_flow(
         set_face(FlowFace {
             face,
             discharge,
-            area: if equal.is_some() { 0.0 } else { face_area },
+            area: match equal {
+                _ if flow < 0.0 => face_area.max(MINIMUM_WITHDRAWAL_AREA),
+                Some(_) => 0.0,
+                None => face_area,
+            },
             elevation,
             stage,
         });
@@ -3391,7 +3431,8 @@ pub(crate) mod tests {
         let half = (1.0_f64 / 2.0) as f32;
         for face in &faces {
             assert_eq!(face.discharge, -f64::from(-2.0e-5_f32 * half));
-            assert_eq!(face.area, 0.0);
+            // The least area HEC-RAS divides a withdrawal by.
+            assert_eq!(face.area, MINIMUM_WITHDRAWAL_AREA);
             assert_eq!(
                 face.stage,
                 Some(area.mesh.faces[face.face].minimum_elevation)
@@ -3465,6 +3506,44 @@ pub(crate) mod tests {
         assert_eq!(limited_withdrawal(1.0e-4, 8.0e-6, 2.0e-7), 8.0e-6 + 2.0e-7);
         // A dry cell gives nothing, even with inflow through its other faces.
         assert_eq!(limited_withdrawal(1.0e-4, 0.0, 1.1e-14), 0.0);
+    }
+
+    /// HEC-RAS 7.0.2, derived Chippewa_2D p02 whose flow line withdraws water under rain.
+    #[test]
+    fn a_flow_line_takes_the_rain_of_the_step_out_of_a_dry_cell() {
+        let area = two_cell_area();
+        let bed = |cell: usize| f64::from(area.mesh.cells[cell].minimum_elevation);
+        let dry = [bed(0), bed(1)];
+        let line = BoundaryLine {
+            kind: BoundaryKind::Flow {
+                series: crate::boundary::Hydrograph::from_points(vec![0.0, 1.0], vec![-4.0; 2]),
+                energy_slope: 0.001,
+            },
+            ..line([1.0, 1.0])
+        };
+        let lines = [line];
+        let mut forcing = FaceForcing::new(&area, &lines).unwrap();
+        let mut take = |rain: &[f64]| {
+            forcing.update(&dry, 0.0, 1.0).unwrap();
+            let limits = forcing.limit_withdrawals(&[0.0; 3], 10.0, rain);
+            let flow = |face: usize| match forcing.terms[face] {
+                FaceTerm::Flux { discharge } => discharge,
+                _ => panic!("a flow line imposes a flux"),
+            };
+            let flows = [flow(0), flow(1)];
+            let velocity = [0, 1].map(|face| forcing.velocity(face, flows[face]));
+            (flows, velocity, limits)
+        };
+        // Without rain a dry mesh gives nothing and has no Courant number.
+        let (flows, velocity, _) = take(&[0.0; 2]);
+        assert_eq!((flows, velocity), ([0.0; 2], [0.0; 2]));
+        // The line asks 2 cfs of each cell: cell 0 gives its 0.5 cfs of rain, cell 1 all 2 cfs.
+        let (flows, velocity, limits) = take(&[0.5, 3.0]);
+        assert_eq!(flows, [0.5, 2.0]);
+        assert_eq!(velocity, flows.map(|flow| flow / 1e-20));
+        // The solve may set each flow again, up to what the line asks for.
+        let known: Vec<_> = limits.iter().map(|l| (l.wanted, l.volume_rate)).collect();
+        assert_eq!(known, [(2.0, 0.5), (2.0, 3.0)]);
     }
 
     #[test]

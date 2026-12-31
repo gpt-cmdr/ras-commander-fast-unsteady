@@ -89,6 +89,11 @@ fn a_drowned_weir_crest_is_reported_with_the_hour_it_began() {
     assert!(warning.contains("(at most 1.000)"), "{warning}");
     step(&weir, 0.0, [104.0, 99.0]);
     assert_eq!(weir.drowned_warning(), None);
+    // Level water passes no flow and is drowned all the same, except in a film.
+    step(&weir, 1.0, [100.005, 100.005]);
+    assert_eq!(weir.drowned_warning(), None);
+    step(&weir, 2.0, [104.0, 104.0]);
+    assert!(weir.drowned_warning().unwrap().contains("(at most 1.000)"));
     // Overflow through the mesh has no submergence.
     let (mesh, _) = link(101.0, false, false);
     step(&mesh, 1.0, [104.0, 103.9]);

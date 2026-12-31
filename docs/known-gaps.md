@@ -1241,6 +1241,13 @@ agreement and the isolated outlier count side by side.
     thread). An area step is one step of one 2D area. The volume error reported for each whole run is
     within 0.01 acre-ft of the one HEC-RAS 7.0.2 reports. That compares totals of whole runs and says
     nothing about a single cell or step.
+- **A 2D flow line that asks for more water than its cells hold** misses L2 on flow. On three derived
+  Chippewa_2D plans under rain one face is 0.4 to 4.9 % off, with water surfaces within 0.0084 ft
+  ([figures](2d-rain-adaptive.md#flow-lines-that-withdraw-water-under-rain)). The run gives no warning.
+- **BaldEagle with rain, Courant steps and a weir-equation dam** misses L2 on one tail-water value of a
+  levee that carries no flow (3.4 ft), with `--follow-ras-exactly`; every cell is within 0.0074 ft. By
+  default the engine takes 1,195 unconverged steps again and differs by up to 4.14 ft
+  ([figures](same-mesh-connections.md#courant-steps-without-gates)).
 - **Multirate stepping was withdrawn.** This opt-in mode (`solver.multirate_screening`) could return
   wrong results without a message. If the options, the environment or a `solve-dag` node still ask
   for it, `capabilities`, `solve`, `time`, `solve-ensemble`, `solve-dag` and `advise` end with exit

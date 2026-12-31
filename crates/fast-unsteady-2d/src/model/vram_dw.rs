@@ -2280,7 +2280,7 @@ pub(super) fn rebuild_step_forcing(
         &[],
     )?;
     if let Some(prev_q) = prev_discharge_for_withdrawal {
-        forcing.limit_withdrawals(prev_q, step_seconds);
+        forcing.limit_withdrawals(prev_q, step_seconds, &[]);
     }
     if let Some(links) = links {
         links.set_step_flows(forcing);
@@ -2505,6 +2505,15 @@ impl Model {
         ])
     }
 
+    /// Whether a flow line takes water out of a mesh that gets rain.
+    fn withdraws_under_rain(&self) -> bool {
+        self.precipitation.is_some()
+            && self.boundaries.iter().flatten().any(|line| {
+                matches!(&line.kind, BoundaryKind::Flow { series, .. }
+                    if series.has_negative_ordinate())
+            })
+    }
+
     fn resident_form_refusal(&self, courant: bool) -> Option<String> {
         let rules_ok = if courant {
             courant_vram_rules_supported(self.rules)
@@ -2518,6 +2527,12 @@ impl Model {
             ),
             (self.geometry.areas.len() != 1, "more than one 2D area"),
             (self.evapotranspiration.is_some(), "evapotranspiration"),
+            (
+                // The device limits a withdrawal by the stored water and the inflow of the step
+                // before ([`FaceForcing::limit_withdrawals`] also counts the rain of the step).
+                self.withdraws_under_rain(),
+                "a flow line that withdraws water under rain",
+            ),
             (self.pool_connection.is_some(), "a storage-area connection"),
             (!self.mesh_links.is_empty(), "a two-mesh (2D to 2D) link"),
             (!self.bridges.is_empty(), "a bridge"),
@@ -3893,7 +3908,7 @@ impl Model {
                     setup.warm_theta * warm_step,
                     &[],
                 )?;
-                forcing.limit_withdrawals(&state.discharge, warm_step);
+                forcing.limit_withdrawals(&state.discharge, warm_step, &[]);
             }
             collect_step_bcs(
                 area,
@@ -4033,7 +4048,7 @@ impl Model {
                 setup.warm_theta * warm_step,
                 &[],
             )?;
-            forcing.limit_withdrawals(&state.discharge, warm_step);
+            forcing.limit_withdrawals(&state.discharge, warm_step, &[]);
             forcing.accept_flow_stages();
         }
         output.iterations.push(last_diag);
@@ -5830,6 +5845,12 @@ impl Model {
             ),
             (self.rules.rain_last, "rain after boundary terms"),
             (
+                // The device limits a withdrawal by the stored water and the inflow of the step
+                // before ([`FaceForcing::limit_withdrawals`] also counts the rain of the step).
+                self.withdraws_under_rain(),
+                "a flow line that withdraws water under rain",
+            ),
+            (
                 !fixed_step_vram_rules_supported(self.rules),
                 "an assumed rule that changes the device arithmetic",
             ),
@@ -6687,7 +6708,7 @@ mod tests {
                 forcing
                     .update_with_ramp(&stage, time, 1.0, None, seconds, &[])
                     .unwrap();
-                forcing.limit_withdrawals(&still.discharge, seconds);
+                forcing.limit_withdrawals(&still.discharge, seconds, &[]);
                 let mut flux = Vec::new();
                 forcing
                     .device_boundary_faces(&mut Vec::new(), &mut flux)

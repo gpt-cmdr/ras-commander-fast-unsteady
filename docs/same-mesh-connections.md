@@ -474,9 +474,10 @@ instead of through the mesh faces. On diffusion wave it runs by default in the f
 - **Heads.** On each side the water surface is two straight lines: from the face point at the start
   of the face to the cell stage at its middle, and on to the face point at its end. This is the rule
   of a connection between two meshes. Neighbouring faces that border the same cell share one stretch,
-  and its middle is where the cell stage counts. The stage at a face point is the water surface of the
-  mesh face that runs from it away from the crest, read with the bed limits of its two cells; at the
-  ends of the connection too. Where a third cell lies between the two, the higher of its two faces counts.
+  and its middle is where the cell stage counts. Each side has its own stage at a face point: the water
+  surface of the other mesh face of that side's cell that meets the point, read with the bed limits of the
+  two cells of that face. The same holds at the ends of the connection. Where that face is on the area's
+  perimeter or dry, the cell stage counts.
 - **Which stage the face points read.** The first evaluation of a step reads the face points at the
   stage the *previous* step began with, every later one at the stage this step began with.
 - **Flow.** The crest is cut at its profile points and at the middle of the face; a cut keeps the slope
@@ -547,7 +548,8 @@ HEC-RAS 7.0.2 against itself, on derived Chippewa_2D p02 crests:
 
 The engine's figures are with `--follow-ras-exactly`. No engine can match a
 result that its own program does not repeat, so these are not counted as parity, and the default form does
-not hide them: when a crest piece under more than 0.01 ft of water reaches a submergence of 0.95, the run
+not hide them: when a crest piece under more than 0.01 ft of water reaches a submergence of 0.95 (level water on both
+sides is 1), the run
 ends with a warning that names the connection and the hour, and lists `geometry.same_mesh_experimental`
 under `unqualified_features_used`. In all eight such pairs the warning's hour comes before the first row on
 which HEC-RAS parts from itself. Every run without the warning, below, is L2.
@@ -929,7 +931,22 @@ initial loss in these runs.
 
 One BaldEagle plan with a rain hydrograph and Courant steps (dam overflow 196,142 cfs, 9 h) is 0.0149 ft off in
 6 cells at the flood front, with the step times equal. HEC-RAS stops at its iteration limit on 678 of its 862
-steps, so the run is no measure of parity.
+steps, so the run is no measure of parity. The same plan for 7 h with a 20 s interval (57,486 cfs) with
+`--follow-ras-exactly` takes the same 6,480 step times bit for bit and has every cell within 0.0074 ft and flows within
+4.5e-4, but **misses L2 on one of the 4,042 tail-water values** of the Upper Levee, by 3.4 ft where that segment carries
+no flow: a segment's stage is the mean of its two cells when both are wet, and one of them wets a row later in the
+engine. By default the engine takes 1,195 steps again that did not converge
+([converged steps](converged-steps.md)). It then warns, and 3,531 of 24,718 cells differ by more than 0.01 ft, up to
+4.14 ft.
+
+Run times, one core, on one Windows workstation that did other work meanwhile, HEC-RAS and then the engine:
+
+| Plans | HEC-RAS | Engine |
+|---|---:|---:|
+| BaldEagle, Courant, 14 h, 1 cfs more inflow / stock inflow | 289 s / 373 s | 130 s / 131 s |
+| BaldEagle, Courant, 24 h, stock inflow | 905 s | 325 s |
+| BaldEagle, Courant, 7 h, rain, exact / default | 2,977 s | 206 to 310 s / 1,465 s |
+| 44 Chippewa_2D plans, each (start-up included) | 4.5 to 23 s | 0.1 to 0.6 s |
 
 Not compared: gridded rain with Courant steps or a loss layer beside a connection without gates, a
 deficit-and-constant or Green-Ampt layer there, Courant steps after an initial-condition ramp-up, a breach under

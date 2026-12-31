@@ -819,6 +819,11 @@ impl<'a> DiffusionWave<'a> {
         self.active_structures = cells;
     }
 
+    /// Whether [`Self::set_conserve_drying`] is on.
+    pub(crate) fn conserves_drying(&self) -> bool {
+        self.conserve_drying
+    }
+
     /// The limited withdrawals of the next step; that step takes them.
     pub(crate) fn set_volume_limits(&mut self, limits: Vec<VolumeLimit>) {
         self.volume_limits = limits;

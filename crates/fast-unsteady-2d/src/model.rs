@@ -3869,14 +3869,21 @@ impl AreaRun<'_> {
                 }
             }
         }
-        self.forcing
-            .limit_withdrawals(&self.state.discharge, seconds);
+        let mut limits =
+            self.forcing
+                .limit_withdrawals(&self.state.discharge, seconds, &self.sources);
+        // The drying-cell correction moves water by its own rule and solves with fixed flows.
+        if self.engine.conserves_drying() {
+            limits.clear();
+        }
         if self.storage_connected {
-            let limits = self.forcing.limit_connection_withdrawals(
+            limits.extend(self.forcing.limit_connection_withdrawals(
                 connection_flows,
                 &self.state.discharge,
                 seconds,
-            );
+            ));
+        }
+        if !limits.is_empty() {
             self.engine.set_volume_limits(limits);
         }
         // A device-stepped area solves under the same prepared boundary faces and sources;
@@ -4051,6 +4058,21 @@ impl AreaRun<'_> {
                 )
             })
             .collect()
+    }
+
+    /// Join the last evaluation of each weir-equation crest to the record of drowned crests.
+    fn record_submergence(&self, hour: f32) {
+        if self.crest_point_stage.is_empty() {
+            return;
+        }
+        let water = crate::same_mesh_weir::WeirWater {
+            stage: &self.gate_stage,
+            start: &self.crest_point_stage,
+            beds: self.engine.beds(),
+        };
+        for link in &self.same_mesh {
+            link.record_submergence(water, hour);
+        }
     }
 
     fn record_starting_state(&mut self, index: usize, initial: bool) {

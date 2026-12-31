@@ -1130,9 +1130,9 @@ impl SameMeshLink {
             .collect()
     }
 
-    /// Keep the highest submergence of the accepted steps and the hour it first reached
-    /// [`DROWNED_FROM`]. Hour 0 starts the run's record.
-    fn record_submergence(&self, water: WeirWater, hour: f32) {
+    /// Keep the highest submergence of the accepted steps, and of the pieces of a step taken in
+    /// pieces, and the hour it first reached [`DROWNED_FROM`]. Hour 0 starts the run's record.
+    pub(crate) fn record_submergence(&self, water: WeirWater, hour: f32) {
         let Some(weir) = self.equation_overflow.as_ref().and_then(|w| w.as_dw()) else {
             return;
         };

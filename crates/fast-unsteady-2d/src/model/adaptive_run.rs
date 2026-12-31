@@ -582,6 +582,10 @@ impl Model {
                 }
                 return Ok(step_courant);
             }
+            // The rows of the step's end record the last piece.
+            for run in runs.iter() {
+                run.record_submergence(span.end as f32);
+            }
         }
     }
 

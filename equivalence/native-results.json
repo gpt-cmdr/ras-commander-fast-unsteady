@@ -5072,6 +5072,57 @@
     }
    ],
    "note": "44 one-core HEC-RAS 7.0.2 results, held: every plan of the row without a drowned crest."
+  },
+  {
+   "row": 285,
+   "project": "Chippewa_2D (flow line that withdraws water, with and without rain, fixed and Courant steps, derived)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "caf3a25ef4dea783626993fa00fa2f52fc3df9678a891c70e525714518371cad",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "f6edf21b3476019d7db3e458162300d1f99d0ec3c9c793583b096b9648a0ed9b",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "019f97d9b866b21b432d2ab1ad4da7a481775b5e75fe9f0c96e31b206e4b1e85",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "0879625ccf15f308ddd315f8f4f637a5fed334ee73f89cadf0f02a7fe5d0a7dc",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "8deeb633f79a7fa9bde44c9a2bff186a0da205ca20821607443186c7190851ca",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "bd0e1bcfa0c7fe9ee4fffaea0b9d0b65ed5ba1643fa9983837490e9d1aee4a23",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "d63e6688c47dd0b0a6c1fd7f16b3db43fef9b839e33a2832074835cb7aba097f",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "270f481d8039babae71bd73fb02149549591880c15505fec6558bc591fdc506f",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "a4571a348f084850a890a78058fd6f1dff5763d8db9262e0a400a8120f7cf832",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "3629d11dbcaa79211538c6cdfdd0478ea3f891bcd060f8221f01461f4c222608",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "10 one-core HEC-RAS 7.0.2 results, held: every plan of the row that is counted."
   }
  ]
 }
