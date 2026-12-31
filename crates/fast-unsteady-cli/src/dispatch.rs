@@ -572,7 +572,7 @@ pub fn is_fv(b: &Bundle) -> bool {
         == Some("Finite Volume")
 }
 
-fn has_2d(b: &Bundle) -> Result<bool, String> {
+pub(crate) fn has_2d(b: &Bundle) -> Result<bool, String> {
     Ok(b.h5
         .members("Geometry")?
         .0

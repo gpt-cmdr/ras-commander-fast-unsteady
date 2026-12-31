@@ -714,3 +714,47 @@ fn sibling_x_reaches_pack_geometry_and_checkpoint() {
     assert!(!String::from_utf8_lossy(&result.stderr).contains("invalid bundle"));
     assert!(pack.is_file());
 }
+
+#[test]
+fn matrix_uses_the_named_sibling_for_every_solver() {
+    let scratch = Scratch::new("matrix-sibling");
+    let dir = scratch.path("in");
+    let hdf = write_channel_with_sibling_x(&dir, RELEASE_70, "SIBLING", FAKE_TWO_XS, 3);
+    std::fs::rename(dir.join("Channel.x01"), dir.join("Channel.x02")).unwrap();
+    let base = ["capabilities", text(&hdf), "--x", "02"];
+    let (code, _, _) = run_cli(&[&base[..], &["--all-solvers"]].concat());
+    assert_eq!(code, Some(2));
+    let flags = [&base[..], &["--x-from-sibling-plan"]].concat();
+    let (code, matrix, _) = run_cli(&[&flags[..], &["--all-solvers"]].concat());
+    assert_eq!(code, Some(0), "{matrix}");
+    for row in matrix["solvers"].as_array().unwrap() {
+        let solver = row["solver"].as_str().unwrap();
+        let (code, single, _) = run_cli(&[&flags[..], &["--solver", solver]].concat());
+        assert_eq!(row["exit_code"], code.unwrap());
+        assert_eq!(row["qualified"], false);
+        if single.get("features").is_some() {
+            assert_eq!(
+                single["sibling_execution_sidecar"]["sidecar_short_id"],
+                "SIBLING"
+            );
+            assert_eq!(
+                single["sibling_execution_sidecar"]["sidecar_geometry_number"],
+                "02"
+            );
+        }
+        assert_eq!(
+            row["unqualified_keys"],
+            single
+                .get("unqualified_features_used")
+                .cloned()
+                .unwrap_or(serde_json::json!([]))
+        );
+    }
+    assert!(
+        matrix["solvers"][1]["unqualified_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == SIBLING_KEY)
+    );
+}

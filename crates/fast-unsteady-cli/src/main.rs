@@ -10,6 +10,7 @@
 
 mod accuracy_tier;
 mod advise;
+mod all_solvers;
 mod dag;
 mod describe;
 mod dispatch;
@@ -143,13 +144,27 @@ USAGE:
   fast-unsteady inspect <PLAN_HDF> [--x XNN] [--x-from-sibling-plan]
       Open the pre-solve bundle (<project>.p##.tmp.hdf, or a completed <project>.p##.hdf),
       validate it, identify the .b## and .x## sidecars and print a JSON report.
-  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--x-from-sibling-plan] [--ruleset 6.6|7.0] [--allow-unqualified-ruleset] [--solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram]
+  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--x-from-sibling-plan] [--ruleset 6.6|7.0] [--allow-unqualified-ruleset]
+        [--all-solvers | --solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram]
         [--allow-unqualified-feature KEY]... [--qualified-only] [--no-opt-in-hints]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused. Exit 4
       when the plan is supported but requests outputs the engine does not produce (a restart or
       initial-conditions file, a DSS record without a writer, Write Detailed, Computation Level
       Output, additional HDF output variables, the unsteady encroachment analysis); the report's
       omitted_outputs record lists them (docs/omitted-outputs.md).
+      --all-solvers opens the bundle once. Its JSON schema is fast-unsteady-solver-matrix/v1
+      with ruleset, prepared_by, plan_summary, solvers and recommended. Each solver row has
+      status (supported, supported_with_opt_in or refused), opt_in_keys, plain_reason, reason_key,
+      available_on_host, unavailable_reason, qualified and the individual exit_code and diagnostics.
+      Exit 0 when any available solver can run the plan, including with the listed opt-ins.
+      Exit 3 with the full matrix if none can. Input and bundle errors retain their usual codes.
+      Do not combine with --solver. In matrix mode --allow-unqualified KEY and --allow-experimental KEY
+      are aliases for --allow-unqualified-feature KEY. Each requires one explicit feature key.
+      recommended is null or a solver and a hint of at most 10 words
+      based on plan and host facts. Prefer supported over opt-in and skip unavailable solvers.
+      Prefer Intel MKL for 1D and coupled plans, Pure Rust for 2D-only plans below 8,000 cells and for
+      standalone diffusion wave, and GPU for standalone diffusion wave from 292,000 cells.
+      See docs/all-solvers.md.
       --solver names the FV 1D backend a later solve will use, so a plan that backend rejects
       (a stage hydrograph on faer) is refused here as it is by solve. So is a plan whose route,
       solver or structures do not have a correction flag of solve that is given here.
@@ -585,6 +600,9 @@ impl OutputProfile {
     }
 }
 
+const SMALL_MESH_LIMIT: u64 = 8_000;
+
+#[derive(Clone)]
 struct Args {
     positional: Vec<String>,
     x: Option<String>,
@@ -596,6 +614,7 @@ struct Args {
     ic_oracle: Option<PathBuf>,
     backend: Option<String>,
     auto_solver: bool,
+    all_solvers: bool,
     /// A `--solver` value that names an AMG solver and the VRAM-resident path; refused before the
     /// model is read.
     vram_flag: Option<String>,
@@ -645,8 +664,24 @@ impl Args {
         }
     }
 
+    fn resolve_vram(&mut self) {
+        // The one VRAM-resident request that runs: the exact solver value with an opt-in of the
+        // diffusion-wave or the SWE engine (the SWE one also by its environment switch), in either
+        // flag order. It becomes the backend; every other such value stays a recorded request for
+        // `run` to refuse before the model is read. The dispatcher refuses a SWE plan without the
+        // SWE opt-in.
+        if self.vram_flag.as_deref() == Some("gpu-amg-vram")
+            && (self.allow_unqualified.iter().any(|key| {
+                key == fast_unsteady_2d::route::UNQUALIFIED_GPU_DW_VRAM
+                    || key == fast_unsteady_2d::route::UNQUALIFIED_GPU_SWE
+            }) || fast_unsteady_2d::route::gpu_swe_env())
+        {
+            self.backend = self.vram_flag.take();
+        }
+    }
+
     fn select_small_mesh_solver(&mut self, cells: u64) {
-        if self.auto_solver && cfg!(feature = "faer") && (1..8_000).contains(&cells) {
+        if self.auto_solver && cfg!(feature = "faer") && (1..SMALL_MESH_LIMIT).contains(&cells) {
             self.backend = Some("faer".into());
             self.switches.force_direct = true;
         }
@@ -835,6 +870,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         ic_oracle: None,
         backend: None,
         auto_solver: false,
+        all_solvers: false,
         vram_flag: None,
         repeat: 20,
         threads: 1,
@@ -888,6 +924,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         match s.as_str() {
             "--x" => a.x = Some(it.next().ok_or("--x needs a value")?.clone()),
             "--x-from-sibling-plan" => a.x_from_sibling_plan = true,
+            "--all-solvers" => a.all_solvers = true,
             "--out" => a.out = Some(it.next().ok_or("--out needs a value")?.into()),
             "--placeholder" => a.placeholder = true,
             "--allow-unqualified-ruleset" => a.allow_unqualified_ruleset = true,
@@ -1135,19 +1172,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
             p => a.positional.push(p.to_owned()),
         }
     }
-    // The one VRAM-resident request that runs: the exact solver value with an opt-in of the
-    // diffusion-wave or the SWE engine (the SWE one also by its environment switch), in either
-    // flag order. It becomes the backend; every other such value stays a recorded request for
-    // `run` to refuse before the model is read. The dispatcher refuses a SWE plan without the
-    // SWE opt-in.
-    if a.vram_flag.as_deref() == Some("gpu-amg-vram")
-        && (a.allow_unqualified.iter().any(|key| {
-            key == fast_unsteady_2d::route::UNQUALIFIED_GPU_DW_VRAM
-                || key == fast_unsteady_2d::route::UNQUALIFIED_GPU_SWE
-        }) || fast_unsteady_2d::route::gpu_swe_env())
-    {
-        a.backend = a.vram_flag.take();
+    if a.all_solvers && solver_seen {
+        return Err(
+            "--all-solvers cannot be combined with --solver, --backend or --fv-backend".into(),
+        );
     }
+    a.resolve_vram();
     // An explicit backend is a direct request regardless of flag order.
     a.switches.force_direct |= direct;
     check_output_policy(
@@ -1439,6 +1469,85 @@ fn admit(b: &Bundle, args: &mut Args) -> Result<(CapabilityReport, Option<Route>
     Ok((caps, route))
 }
 
+/// The admission, requested outputs and corrections shared by inspect and both capability reports.
+/// The matrix verifies the source once after its last assessment.
+struct Assessment {
+    caps: CapabilityReport,
+    route: Option<Route>,
+    restart: serde_json::Value,
+}
+
+fn assess_capabilities(b: &Bundle, args: &mut Args) -> Result<Assessment, (u8, String)> {
+    let (mut caps, route) = admit(b, args).map_err(|e| (1, e))?;
+    let options = args.dispatch_options();
+    if let Some(Route::TwoD(engine)) = route
+        && engine.standalone()
+        && b.summary.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras70)
+    {
+        match fast_unsteady_2d::route::reference_output_requested() {
+            Ok(true) => caps.omitted_outputs.entries.retain(|entry| {
+                if entry.family != omitted_outputs::FAMILY_REFERENCE_OUTPUT {
+                    return true;
+                }
+                // Keep an omission if preprocessing assigned no locations.
+                let path = match entry.output {
+                    omitted_outputs::REFERENCE_LINES_OUTPUT => {
+                        "Geometry/Reference Lines/Internal Faces"
+                    }
+                    omitted_outputs::REFERENCE_POINTS_OUTPUT => {
+                        return !b
+                            .h5
+                            .compound_number("Geometry/Reference Points/Attributes", "Cell Index")
+                            .is_ok_and(|cells| cells.iter().any(|&cell| cell >= 0.0));
+                    }
+                    _ => return true,
+                };
+                !b.h5
+                    .shape(path)
+                    .is_ok_and(|s| s.is_some_and(|dims| dims.first().is_some_and(|n| *n > 0)))
+            }),
+            Ok(false) => {}
+            Err(e) => return Err((2, e)),
+        }
+    }
+    let restart = plan_restart(b, route, &mut caps, args.ic_oracle.as_deref(), options);
+    let dss = dss_out::plan(b, &caps.omitted_outputs, args.dss_run(false));
+    caps.omitted_outputs.settle_dss_output(&dss.missing());
+    if !args.all_solvers
+        && let Err(e) = b.h5.verify_source()
+    {
+        return Err((1, e));
+    }
+    // As `solve` refuses it, with the same key and detail.
+    if caps.is_supported()
+        && let Some(route) = route
+        && let Err(e) = refuse_corrections(b, route, args)
+    {
+        let (key, detail) = solve_rejection(route.name(), &e);
+        caps.features.push(Feature {
+            key: key.to_owned(),
+            detail,
+            support: Support::Refused {
+                planned: "unknown".to_owned(),
+            },
+        });
+        caps.verdict = "refused";
+    }
+    Ok(Assessment {
+        caps,
+        route,
+        restart,
+    })
+}
+
+fn capability_exit_code(caps: &CapabilityReport) -> u8 {
+    if caps.is_supported() {
+        caps.omitted_outputs.exit_code()
+    } else {
+        3
+    }
+}
+
 /// Applies `--correct-bc-node-index` to a bundle no other run uses.
 fn apply_line_correction(b: &mut Arc<Bundle>, args: &Args) -> Result<(), String> {
     if args.corrections.bc_node_index {
@@ -1465,16 +1574,19 @@ fn warn_unqualified(args: &Args) {
     }
 }
 
+fn warning_records(args: &Args) -> Vec<serde_json::Value> {
+    args.run_with_warning
+        .iter()
+        .map(|(key, known)| json!({"key": key, "known": known}))
+        .collect()
+}
+
 /// Adds to a report the features the plan runs with although they are not qualified.
 fn record_run_with_warning(report: &mut serde_json::Value, args: &Args) {
     if args.run_with_warning.is_empty() {
         return;
     }
-    report["run_with_warning"] = args
-        .run_with_warning
-        .iter()
-        .map(|(key, known)| json!({"key": key, "known": known}))
-        .collect();
+    report["run_with_warning"] = serde_json::Value::Array(warning_records(args));
     report["share_results"] = json!(run_with_warning::invitation());
 }
 
@@ -1631,17 +1743,21 @@ fn refused_at_solve(libm: &Option<serde_json::Value>, route: Route, detail: Stri
     ExitCode::from(3)
 }
 
+fn setting_refusal_entry(refusal: &solver_env::SettingRefusal) -> serde_json::Value {
+    json!({
+        "key": refusal.key,
+        "detail": refusal.detail,
+        "support": "refused",
+        "planned": "unknown",
+    })
+}
+
 /// A solver setting that cannot be used, a request for the VRAM-resident path or for the withdrawn
 /// multirate mode: refused before the model is read, exit 3, nothing written. `solve`,
 /// `capabilities` and the batch commands print the typed entry in their usual report shape; `time`
 /// and `advise` follow their other refusals (a line on stderr).
 fn setting_refused(cmd: &str, refusal: &solver_env::SettingRefusal) -> ExitCode {
-    let entry = json!({
-        "key": refusal.key,
-        "detail": refusal.detail,
-        "support": "refused",
-        "planned": "unknown",
-    });
+    let entry = setting_refusal_entry(refusal);
     eprintln!(
         "fast-unsteady: refused: {}: {}",
         refusal.key, refusal.detail
@@ -2025,6 +2141,20 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
+    // Desktop's two spellings grant one named feature each. Keep every other command,
+    // including the individual capability check, on its existing argument grammar.
+    if argv.first().is_some_and(|cmd| cmd == "capabilities")
+        && argv.iter().any(|s| s == "--all-solvers")
+    {
+        for flag in &mut argv {
+            if matches!(
+                flag.as_str(),
+                "--allow-unqualified" | "--allow-experimental"
+            ) {
+                *flag = "--allow-unqualified-feature".into();
+            }
+        }
+    }
     if let Some(i) = argv.iter().position(|s| s == "--events") {
         if !matches!(
             argv.first().map(String::as_str),
@@ -2174,6 +2304,9 @@ fn run_command(
         Ok(a) => a,
         Err(e) => return fail(2, format!("{e}\n\n{USAGE}")),
     };
+    if args.all_solvers && cmd != "capabilities" {
+        return fail(2, "--all-solvers is for capabilities");
+    }
     // Keep every research result in the Mode 2 namespace. The Mode 1 admission
     // guard still refuses batch calls and any request missing the physics grant.
     if cmd == "solve"
@@ -2444,65 +2577,19 @@ fn run_command(
             if args.corrections.bc_node_index {
                 b.apply_every_boundary_line();
             }
-            let (mut caps, route) = match admit(&b, &mut args) {
-                Ok(c) => c,
-                Err(e) => return fail(1, e),
+            if args.all_solvers {
+                return match all_solvers::report(&b, &args) {
+                    Ok((report, code)) => {
+                        print(&report);
+                        ExitCode::from(code)
+                    }
+                    Err((code, e)) => fail(code, e),
+                };
+            }
+            let Assessment { caps, restart, .. } = match assess_capabilities(&b, &mut args) {
+                Ok(result) => result,
+                Err((code, e)) => return fail(code, e),
             };
-            let options = args.dispatch_options();
-            if let Some(Route::TwoD(engine)) = route
-                && engine.standalone()
-                && b.summary.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras70)
-            {
-                match fast_unsteady_2d::route::reference_output_requested() {
-                    Ok(true) => caps.omitted_outputs.entries.retain(|entry| {
-                        if entry.family != omitted_outputs::FAMILY_REFERENCE_OUTPUT {
-                            return true;
-                        }
-                        // Keep an omission if preprocessing assigned no locations.
-                        let path = match entry.output {
-                            omitted_outputs::REFERENCE_LINES_OUTPUT => {
-                                "Geometry/Reference Lines/Internal Faces"
-                            }
-                            omitted_outputs::REFERENCE_POINTS_OUTPUT => {
-                                return !b
-                                    .h5
-                                    .compound_number(
-                                        "Geometry/Reference Points/Attributes",
-                                        "Cell Index",
-                                    )
-                                    .is_ok_and(|cells| cells.iter().any(|&cell| cell >= 0.0));
-                            }
-                            _ => return true,
-                        };
-                        !b.h5.shape(path).is_ok_and(|s| {
-                            s.is_some_and(|dims| dims.first().is_some_and(|n| *n > 0))
-                        })
-                    }),
-                    Ok(false) => {}
-                    Err(e) => return fail(2, e),
-                }
-            }
-            let restart = plan_restart(&b, route, &mut caps, args.ic_oracle.as_deref(), options);
-            let dss = dss_out::plan(&b, &caps.omitted_outputs, args.dss_run(false));
-            caps.omitted_outputs.settle_dss_output(&dss.missing());
-            if let Err(e) = b.h5.verify_source() {
-                return fail(1, e);
-            }
-            // As `solve` refuses it, with the same key and detail.
-            if caps.is_supported()
-                && let Some(route) = route
-                && let Err(e) = refuse_corrections(&b, route, &args)
-            {
-                let (key, detail) = solve_rejection(route.name(), &e);
-                caps.features.push(Feature {
-                    key: key.to_owned(),
-                    detail,
-                    support: Support::Refused {
-                        planned: "unknown".to_owned(),
-                    },
-                });
-                caps.verdict = "refused";
-            }
             if cmd == "inspect" {
                 let mut report = json!({"schema": "fast-unsteady-inspect/v1", "bundle": b.summary, "capabilities": caps});
                 if !restart.is_null() {
@@ -2541,10 +2628,8 @@ fn run_command(
                 print(&report);
                 if caps.is_supported() {
                     warn_omitted(&caps.omitted_outputs);
-                    completion_code(&caps.omitted_outputs)
-                } else {
-                    ExitCode::from(3)
                 }
+                ExitCode::from(capability_exit_code(&caps))
             }
         }
         "solve" => {

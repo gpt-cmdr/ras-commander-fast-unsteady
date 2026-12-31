@@ -36,7 +36,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("describe", "Print this report"),
 ];
 
-const SOLVERS: [Backend; 5] = [
+pub(crate) const SOLVERS: [Backend; 5] = [
     Backend::Mkl,
     Backend::Faer,
     Backend::Amg,
