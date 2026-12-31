@@ -268,8 +268,9 @@ USAGE:
       --allow-unqualified-feature structure.bridge_curve_memory (FD 1D, assumption) keeps each
       rated crossing's submerged curve index across lookups.
       --allow-unqualified-feature geometry.2d_bridges admits mode-32 SA/2D bridges (rating-curve
-      drag on the bridge faces) inside one fixed-step 2D-only diffusion-wave or SWE-ELM area,
-      marked unqualified (docs/2d-bridges.md).
+      drag on the bridge faces) inside one fixed-step 2D-only area, marked unqualified. The
+      6.6 rules require this key and diffusion wave, counting shared cells in both approach
+      stages. The 7.0 rules refuse shared cells and also support SWE-ELM (docs/2d-bridges.md).
       --allow-unqualified-feature geometry.2d_ic_points raises cells to initial-condition point
       levels on 2D-only diffusion wave and refuses a level below the area's starting level.
       --x-from-sibling-plan admits an .x## execution sidecar written by a sibling plan on the
