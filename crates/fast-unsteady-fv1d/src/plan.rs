@@ -347,8 +347,13 @@ fn solve_plan(
         out.volume_start = volume(&wse);
     }
     let mut progress: Option<Progress> = None;
+    let mut warmup_guard: Option<fast_unsteady_results::bench_window::WarmupGuard> = None;
     for (step_index, input) in schedule.steps().enumerate() {
+        if input.warmup && warmup_guard.is_none() {
+            warmup_guard = Some(fast_unsteady_results::bench_window::enter_warmup());
+        }
         if !input.warmup && starts {
+            warmup_guard = None;
             if !prescribed_stage {
                 out.volume_start = volume(&wse);
             }

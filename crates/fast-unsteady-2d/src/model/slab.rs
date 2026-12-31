@@ -11,6 +11,7 @@
 use super::adaptive_run::{ClockStep, clock_step};
 use super::{AreaRun, Model};
 use crate::adaptive::NativeStepController;
+use crate::bench_window::Progress;
 use crate::checkpoint::{Reader, Writer};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -320,6 +321,7 @@ impl March<'_, '_, '_> {
         let mut area_courant = vec![(0.0_f32, 0_i32); self.runs.len()];
         let mut samples = Samples::new();
         let mut steps = 0;
+        let mut progress = Progress::start(self.span)?;
         while ticks < stop {
             let target = *self
                 .base_ticks
@@ -347,6 +349,7 @@ impl March<'_, '_, '_> {
             ticks = step.end;
             hours = step.end_hours;
             steps += 1;
+            progress.step(hours, step.seconds)?;
             // The window end is always a base instant.
             if self.base_ticks.contains(&ticks) {
                 samples.push((
@@ -358,6 +361,7 @@ impl March<'_, '_, '_> {
                 ));
             }
         }
+        progress.finish()?;
         for run in self.runs.iter_mut() {
             run.output.iterations.clear();
         }
@@ -402,6 +406,7 @@ impl March<'_, '_, '_> {
             return Err("the slab ends before it starts".into());
         }
         let (state, samples, steps) = self.advance(&start, stop)?;
+        crate::bench_window::enter_write_phase();
         publish(&slab.state_out, &state.encode())?;
         let mut rows = slab.state_out.as_os_str().to_owned();
         rows.push(".rows");

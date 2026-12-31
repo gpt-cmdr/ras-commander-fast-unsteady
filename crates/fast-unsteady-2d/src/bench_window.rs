@@ -5,10 +5,11 @@
 //! 2D, and coupled routes, while [`Progress`] also drives [`crate::step_stats`] for 2D probes.
 
 pub use fast_unsteady_results::bench_window::{
-    PROGRESS_ENV, PROGRESS_SCHEMA, STOP_AFTER_HOURS_ENV, STOP_AFTER_HOURS_EXCEEDS_WINDOW_KEY,
-    STOP_AFTER_HOURS_FLAG, TRUNCATED_WINDOW_KEY, capped_end_courant, capped_end_for_plan,
-    capped_end_step_aligned, parse_stop_after_hours_str, progress_env_enabled,
-    request_json_progress, stop_after_hours_from_env, validate_plan_duration,
+    PROGRESS_ENV, PROGRESS_PHASES, PROGRESS_SCHEMA, ProgressPhase, ProgressSession,
+    STOP_AFTER_HOURS_ENV, STOP_AFTER_HOURS_EXCEEDS_WINDOW_KEY, STOP_AFTER_HOURS_FLAG,
+    TRUNCATED_WINDOW_KEY, WarmupGuard, capped_end_courant, capped_end_for_plan,
+    capped_end_step_aligned, enter_warmup, enter_write_phase, parse_stop_after_hours_str,
+    progress_env_enabled, request_json_progress, stop_after_hours_from_env, validate_plan_duration,
     validate_stop_after_window,
 };
 

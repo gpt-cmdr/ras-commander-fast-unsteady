@@ -376,9 +376,10 @@ USAGE:
       unqualified with run.truncated_window). Values <= 0, NaN or Inf exit 2; a plan whose
       simulation window is shorter than HOURS is refused fail-closed (exit 3,
       run.stop_after_hours_exceeds_window, nothing written).
-      --progress prints one JSON line a second to stderr while any route steps: simulated and
-      total hours, steps, step and wall seconds (schema fast-unsteady-progress/v1), leaving stdout
-      clean for the final JSON receipt. The results are the same with and without it.
+      --progress prints phased JSON progress lines to stderr across read, setup (with warmup
+      marked), solve, and write (with write_fraction during HDF5 encoding), guaranteed at least
+      once per second in every phase (schema fast-unsteady-progress/v1), leaving stdout clean for
+      the final JSON receipt. The results are bit-for-bit identical with and without it.
       FAST_UNSTEADY_PROGRESS=1 prints steps, simulated hours and ms per step to stderr about
       once a minute. Every solve JSON report includes additive timings (read_s, setup_s, solve_s,
       write_s, total_s; null when a phase cannot be measured), memory (peak_rss_bytes,
@@ -671,6 +672,8 @@ struct Args {
     cn_loss_mode: Option<fast_unsteady_2d::infiltration::CnLossMode>,
     /// `--stop-after-hours`: stop the simulation cleanly after this many simulated hours.
     stop_after_hours: Option<f64>,
+    /// `--progress`: emit phased 1 Hz `fast-unsteady-progress/v1` JSON lines on stderr.
+    progress: bool,
 }
 
 impl Args {
@@ -922,6 +925,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         mode2_sidecar: None,
         cn_loss_mode: None,
         stop_after_hours: None,
+        progress: false,
     };
     let mut it = args.iter();
     let mut seen: Vec<&str> = Vec::new();
@@ -956,7 +960,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--no-opt-in-hints" => a.no_opt_in_hints = true,
             run_with_warning::QUALIFIED_ONLY_FLAG => a.qualified_only = true,
-            "--progress" => fast_unsteady_2d::bench_window::request_json_progress(),
+            "--progress" => a.progress = true,
             fast_unsteady_2d::corrections::CORRECT_FACE_COURANT_RECORD => {
                 a.corrections.face_courant_record = true
             }
@@ -1747,6 +1751,34 @@ fn warn_omitted(omitted: &OmittedOutputs) {
             u.family, u.reason
         );
     }
+}
+
+/// Expected total simulated hours for `read`/`setup` progress lines before the time loop starts,
+/// matching the route's own `--stop-after-hours` cap (`capped_end_courant` for Courant-controlled
+/// plans; base-step-aligned `capped_end_for_plan` for fixed-step plans).
+fn expected_total_hours(
+    plan: &fast_unsteady_bundle::PlanInfo,
+    stop_after_hours: Option<f64>,
+    is_courant: bool,
+) -> Option<f64> {
+    let start = fast_unsteady_results::time::parse_datetime(&plan.simulation_start).ok()?;
+    let end = fast_unsteady_results::time::parse_datetime(&plan.simulation_end).ok()?;
+    if let Some(hours) = stop_after_hours {
+        let capped = if is_courant {
+            fast_unsteady_results::bench_window::capped_end_courant(start, end, hours)
+        } else {
+            fast_unsteady_results::bench_window::capped_end_for_plan(plan, hours)
+        };
+        if let Ok(capped_end) = capped {
+            let duration = capped_end - start;
+            if duration > 0 {
+                return Some(duration as f64 / 3600.0);
+            }
+        }
+        return (hours.is_finite() && hours > 0.0).then_some(hours);
+    }
+    let duration = end - start;
+    (duration > 0).then_some(duration as f64 / 3600.0)
 }
 
 /// The user-facing solver name (`mkl` or `faer`) for a backend label.
@@ -2884,6 +2916,9 @@ fn run_command(
             let _device = (writer.is_none()
                 && matches!(args.solver_family(), solver_env::Family::GpuAmgVram))
             .then(fast_unsteady_gpu_dw_cuda::start_early);
+            let mut progress_session = args
+                .progress
+                .then(fast_unsteady_results::bench_window::ProgressSession::start);
             let t_open = Instant::now();
             let open_opts = args.open_options();
             let mut b = if args.in_place {
@@ -2970,6 +3005,15 @@ fn run_command(
                     );
                 }
                 return fail(2, e);
+            }
+            let is_courant = fast_unsteady_2d::adaptive::NativeCourantControls::read(&b.h5)
+                .ok()
+                .flatten()
+                .is_some();
+            let plan_total_hours =
+                expected_total_hours(&b.summary.plan, stop_after_hours, is_courant);
+            if let (Some(session), Some(hours)) = (&progress_session, plan_total_hours) {
+                session.set_total_hours(hours);
             }
             // The variable's default depends on the plan. Courant controls that cannot be read are
             // reported by the assessment below, on the plans that use them.
@@ -3179,6 +3223,9 @@ fn run_command(
                         }
                         None => None,
                     };
+                    if let Some(session) = &progress_session {
+                        session.enter_setup(plan_total_hours);
+                    }
                     let (result, backend) = match solve_fv(&b, &args, crossings, stop_end) {
                         Ok(r) => r,
                         Err(e) => return refused_at_solve(&libm, route, e),
@@ -3275,6 +3322,9 @@ fn run_command(
                             stage_target.clone(),
                         ));
                     }
+                    if let Some(session) = &progress_session {
+                        session.enter_setup(plan_total_hours);
+                    }
                     let run = || {
                         fast_unsteady_2d::route::solve_with(
                             &b,
@@ -3345,6 +3395,10 @@ fn run_command(
                                 "truncated_hours": stop_after_hours,
                             });
                             run.record(&mut receipt);
+                            if let Some(session) = progress_session.take() {
+                                session.enter_write();
+                                session.finish();
+                            }
                             print(&receipt);
                             return ExitCode::SUCCESS;
                         }
@@ -3578,6 +3632,9 @@ fn run_command(
                             Err(e) => return fail(3, format!("refused: {e}")),
                         }
                     } else {
+                        if let Some(session) = &progress_session {
+                            session.enter_setup(plan_total_hours);
+                        }
                         let mut model = match dispatch::read_fd_model(
                             &b,
                             args.ic_oracle.as_deref(),
@@ -3791,6 +3848,9 @@ fn run_command(
             });
             let mesh_cache_stats = fast_unsteady_2d::mesh_cache::take_last_stats();
             let write = move || {
+                if let Some(session) = &progress_session {
+                    session.enter_write();
+                }
                 let (stage, prepared, prepare_s, preallocated_stage_path) = match staged {
                     Some((stage, t, s, p)) => (Some(stage), Some(t), s, p),
                     None => (None, None, 0.0, None),
@@ -3860,6 +3920,9 @@ fn run_command(
                             "exit_code": caps.omitted_outputs.exit_code(),
                         });
                         run_provenance.record(&mut receipt);
+                        if let Some(session) = progress_session.take() {
+                            session.finish();
+                        }
                         if let Some(slot) = receipt_slot {
                             *slot.lock().unwrap_or_else(|e| e.into_inner()) = receipt;
                         }
@@ -4048,15 +4111,30 @@ fn run_command(
                     None
                 };
                 let write_target = local_stage_path.as_deref().unwrap_or(&out);
+                let write_progress = progress_session
+                    .as_ref()
+                    .map(fast_unsteady_results::bench_window::ProgressSession::write_progress);
                 let staging = match stage {
-                    Some(stage) => stage.finish(&image, &streamed).map(Some),
+                    Some(stage) => stage
+                        .finish_with_progress(&image, &streamed, write_progress.as_deref())
+                        .map(Some),
                     None if !streamed.is_empty() => {
                         return fail(1, "streamed 2D series without an HDF stage");
                     }
                     None if args.in_place && local_stage_path.is_none() => {
-                        fast_unsteady_h5::write_replace(&image, write_target).map(|()| None)
+                        fast_unsteady_h5::write_replace_with_progress(
+                            &image,
+                            write_target,
+                            write_progress.as_deref(),
+                        )
+                        .map(|()| None)
                     }
-                    None => fast_unsteady_h5::write_new(&image, write_target).map(|()| None),
+                    None => fast_unsteady_h5::write_new_with_progress(
+                        &image,
+                        write_target,
+                        write_progress.as_deref(),
+                    )
+                    .map(|()| None),
                 };
                 let staging = match staging {
                     Ok(metrics) => metrics,
@@ -4162,6 +4240,9 @@ fn run_command(
                 };
                 let write_io_s = prepare_s + t_write_all.elapsed().as_secs_f64();
                 let total_s = t0.elapsed().as_secs_f64();
+                if let Some(session) = progress_session.take() {
+                    session.finish();
+                }
                 let benchmark_timings = timing::benchmark_report(&timing::BenchmarkTimings {
                     read_s: Some(open_s + phases.geometry_read),
                     setup_s: (!args.placeholder)
@@ -5324,6 +5405,30 @@ mod tests {
             family(&["x.hdf", "--solver", "gpu-amg"]),
             solver_env::Family::GpuAmg
         );
+    }
+
+    #[test]
+    fn expected_total_hours_uses_courant_cap_for_courant_and_step_alignment_for_fixed() {
+        let plan = fast_unsteady_bundle::PlanInfo {
+            plan_name: "Channel".into(),
+            plan_short_id: "CHANNEL".into(),
+            plan_title: "Channel".into(),
+            project_title: "Channel".into(),
+            project_filename: "Channel.prj".into(),
+            geometry_filename: "Channel.g01".into(),
+            flow_filename: "Channel.u01".into(),
+            simulation_start: "01Jan2020 00:00:00".into(),
+            simulation_end: "01Jan2020 02:00:00".into(),
+            computation_interval: "30SEC".into(),
+            output_interval: "10MIN".into(),
+        };
+        assert_eq!(expected_total_hours(&plan, None, false), Some(2.0));
+        assert_eq!(expected_total_hours(&plan, None, true), Some(2.0));
+        // 0.01 h = 36 s: fixed-step (30 s base) aligns up to 60 s; Courant caps to 36 s.
+        let fixed = expected_total_hours(&plan, Some(0.01), false).unwrap();
+        let courant = expected_total_hours(&plan, Some(0.01), true).unwrap();
+        assert!((fixed - 60.0 / 3600.0).abs() < 1e-12, "fixed={fixed}");
+        assert!((courant - 36.0 / 3600.0).abs() < 1e-12, "courant={courant}");
     }
 
     #[test]

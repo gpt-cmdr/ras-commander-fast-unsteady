@@ -84,6 +84,9 @@ impl Drop for Entered {
 /// Enter `phase` on this thread.
 pub fn enter(phase: Phase) -> Entered {
     CLOCK.with_borrow_mut(|clock| clock.enter(phase));
+    if phase == Phase::Results {
+        crate::bench_window::enter_write_phase();
+    }
     Entered(())
 }
 

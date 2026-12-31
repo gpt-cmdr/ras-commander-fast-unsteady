@@ -1512,6 +1512,8 @@ impl<'m> Engine<'m> {
         }
         let mut first_done = false;
         let mut row0 = None;
+        let warmup_guard =
+            (p.warmup_steps > 0).then(fast_unsteady_results::bench_window::enter_warmup);
         for warmup in 0..p.warmup_steps {
             if m.inline_overflows
                 .iter()
@@ -1558,6 +1560,7 @@ impl<'m> Engine<'m> {
                 self.account_step(&mut out, step, 0.0, &inflow, &outflow);
             }
         }
+        drop(warmup_guard);
         self.lateral_initial_ratio = 0.0;
         // Computation-block row 0: the last warm-up step (none: zero iterations, location -1).
         self.record_iter(&mut out, row0);

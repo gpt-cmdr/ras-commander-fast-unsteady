@@ -122,9 +122,13 @@ pub fn report() -> Value {
         },
         "progress_schema": fast_unsteady_2d::bench_window::PROGRESS_SCHEMA,
         "progress_routes": PROGRESS_ROUTES.map(Route::name),
+        "progress_phases": fast_unsteady_2d::bench_window::PROGRESS_PHASES,
+        "progress_heartbeat": true,
         "benchmark_primitives": {
             "progress_schema": fast_unsteady_2d::bench_window::PROGRESS_SCHEMA,
             "progress_all_routes": true,
+            "progress_phases": fast_unsteady_2d::bench_window::PROGRESS_PHASES,
+            "progress_heartbeat": true,
             "stop_after_hours_flag": fast_unsteady_2d::bench_window::STOP_AFTER_HOURS_FLAG,
             "stop_after_hours_all_routes": true,
             "solve_timings": true,

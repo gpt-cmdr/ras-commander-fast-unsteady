@@ -211,9 +211,10 @@ pub(crate) fn run(
         .precipitation
         .as_ref()
         .and_then(crate::precipitation::GriddedRain::warmup_rate);
-    for step in
-        crate::step_stats::first_warmup_step(area_warmup, engine.state().stage.len())..=warm_steps
-    {
+    let first_warmup =
+        crate::step_stats::first_warmup_step(area_warmup, engine.state().stage.len());
+    let warmup_guard = (first_warmup <= warm_steps).then(crate::bench_window::enter_warmup);
+    for step in first_warmup..=warm_steps {
         let weight = crate::model::ramp_weight(step, warm.seconds, ramp_hours);
         let result = if step > area_warmup
             && let Some((rain, rate)) = rain.as_mut().zip(warm_rain)
@@ -225,6 +226,7 @@ pub(crate) fn run(
         };
         diagnostic = result.diagnostic;
     }
+    drop(warmup_guard);
     engine.set_theta(setup.step.theta)?;
     let mut volume = VolumeTally {
         start: total_storage(area, &engine.state().stage),

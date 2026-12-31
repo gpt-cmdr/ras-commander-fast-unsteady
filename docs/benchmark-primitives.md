@@ -41,15 +41,42 @@ Example (synthetic 2-hour 2D solve truncated at 0.5 h on CPU):
 
 ## Uniform stderr progress lines (`--progress` and `FAST_UNSTEADY_PROGRESS=1`)
 
-All routes emit progress on **stderr only**, keeping **stdout** strictly reserved for the single
-final JSON receipt:
+All routes (1D FD, 1D FV, 2D DW, 2D SWE-ELM / SWE-LIA, and coupled 1D/2D) and all five solvers
+(`mkl`, `faer`, `amg`, `gpu-amg`, `gpu-amg-vram`) emit progress on **stderr only**, keeping
+**stdout** strictly reserved for the single final JSON receipt:
 
 - `fast-unsteady solve ... --progress` emits newline-delimited JSON records on stderr using the
-  `fast-unsteady-progress/v1` schema at loop start (`done: false`), about once per second while
-  stepping, and at loop completion (`done: true`):
+  `fast-unsteady-progress/v1` schema (backwards-compatible with all 0.7.x parsers) immediately at
+  every lifecycle phase transition and **at least once per second (1 Hz heartbeat)** in every phase
+  — including large bundle/template reads, mesh setup, CUDA plugin load & GPU VRAM upload,
+  initial conditions / warm-up, long individual time steps (repeating the last known simulation
+  numbers with an advancing `wall_seconds`), and HDF5 output encoding/writes. Output HDF5 files
+  are bit-for-bit identical with and without `--progress`; when `--progress` is off, no heartbeat
+  thread is spawned.
+
+  | Field | Type | Semantics |
+  |---|---|---|
+  | `schema` | `"fast-unsteady-progress/v1"` | Wire schema identifier (unchanged across 0.7.x). |
+  | `phase` | `"read" \| "setup" \| "solve" \| "write"` | Current lifecycle phase: `"read"` (bundle open, HDF input loading, admission, template read), `"setup"` (model build, solver init, CUDA/VRAM upload, IC, warm-up), `"solve"` (plan time-stepping), `"write"` (result tree and HDF5 output encoding/write). |
+  | `warmup` | `bool` (optional) | Present as `true` only during warm-up under `"phase": "setup"` (omitted outside warm-up). Plan stepping fields (`steps`, `sim_hours`, `step_seconds`) stay `0` during `"read"` and `"setup"` (including warm-up) so progress bars never jump backward when `"solve"` starts. |
+  | `sim_hours` | `f64` | Current simulated hours (`0` during `"read"` and `"setup"`; advancing in `"solve"`; final solved value preserved through `"write"`). |
+  | `total_hours` | `f64` | Planned (or `--stop-after-hours` capped) simulation window in hours (`0` before the bundle header is read). |
+  | `steps` | `u64` | Accepted plan computation steps (`0` during `"read"` and `"setup"`; final solved count preserved through `"write"`). |
+  | `step_seconds` | `f64` | Length in seconds of the last accepted computation step. |
+  | `wall_seconds` | `f64` | Monotonically non-decreasing elapsed wall-clock seconds since `solve` started. |
+  | `write_fraction` | `f64` (optional) | Present during `"phase": "write"` in `0.0..=1.0` once the HDF5 writer has established its exact chunk/dataset work count (omitted outside `"write"` or when unavailable — never fabricated). |
+  | `done` | `bool` | `false` on every intermediate line and `true` on the final line emitted once writing finishes cleanly. Refused or failed runs tear down the heartbeat cleanly without emitting `done: true`. |
+
+  Example stream (synthetic 2-hour 2D solve):
 
   ```json
-  {"schema":"fast-unsteady-progress/v1","sim_hours":0.5,"total_hours":2,"steps":60,"step_seconds":30,"wall_seconds":0.041,"done":true}
+  {"schema":"fast-unsteady-progress/v1","phase":"read","sim_hours":0,"total_hours":0,"steps":0,"step_seconds":0,"wall_seconds":0.000,"done":false}
+  {"schema":"fast-unsteady-progress/v1","phase":"setup","sim_hours":0,"total_hours":2,"steps":0,"step_seconds":0,"wall_seconds":0.012,"done":false}
+  {"schema":"fast-unsteady-progress/v1","phase":"setup","warmup":true,"sim_hours":0,"total_hours":2,"steps":0,"step_seconds":0,"wall_seconds":0.016,"done":false}
+  {"schema":"fast-unsteady-progress/v1","phase":"solve","sim_hours":0,"total_hours":2,"steps":0,"step_seconds":0,"wall_seconds":0.022,"done":false}
+  {"schema":"fast-unsteady-progress/v1","phase":"solve","sim_hours":2,"total_hours":2,"steps":240,"step_seconds":30,"wall_seconds":0.058,"done":false}
+  {"schema":"fast-unsteady-progress/v1","phase":"write","sim_hours":2,"total_hours":2,"steps":240,"step_seconds":30,"wall_seconds":0.059,"done":false}
+  {"schema":"fast-unsteady-progress/v1","phase":"write","sim_hours":2,"total_hours":2,"steps":240,"step_seconds":30,"wall_seconds":0.077,"write_fraction":1.0000,"done":true}
   ```
 
 - `FAST_UNSTEADY_PROGRESS=1` emits human-readable `[progress]` heartbeat lines on stderr at loop
@@ -61,8 +88,8 @@ final JSON receipt:
 
 ### Feature detection via `describe`
 
-Callers such as desktop GUIs can detect uniform progress and benchmark primitive support without
-checking binary versions by reading `fast-unsteady describe`:
+Callers such as desktop GUIs can detect uniform phased progress, the 1 Hz heartbeat, and benchmark
+primitive support without checking binary versions by reading `fast-unsteady describe`:
 
 ```json
 {
@@ -79,9 +106,13 @@ checking binary versions by reading `fast-unsteady describe`:
     "fv1d_2d_coupled_diffusion_wave",
     "1d_2d_direct_diffusion_wave"
   ],
+  "progress_phases": ["read", "setup", "solve", "write"],
+  "progress_heartbeat": true,
   "benchmark_primitives": {
     "progress_schema": "fast-unsteady-progress/v1",
     "progress_all_routes": true,
+    "progress_phases": ["read", "setup", "solve", "write"],
+    "progress_heartbeat": true,
     "stop_after_hours_flag": "--stop-after-hours",
     "stop_after_hours_all_routes": true,
     "solve_timings": true,
