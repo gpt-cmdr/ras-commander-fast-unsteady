@@ -100,7 +100,7 @@ jobs:
           ran() { awk '{ print } /^test result: ok\. 0 passed/ { empty = 1 } /^test result: ok\. [1-9]/ { ok = 1 } END { exit empty || !ok }'; }
           "${cli[@]}" --test native_results --test mode2_forcing | ran
           "${cli[@]}" --bin fast-unsteady flag_policy | ran
-          "${cli[@]}" --features faer --test corrections --test diagnostics --test provenance --test boundary_sidecar_intervals --test ensemble_members --test solver_coverage | ran
+          "${cli[@]}" --features faer --test corrections --test diagnostics --test provenance --test boundary_sidecar_intervals --test ensemble_members --test solver_coverage --test benchmark_primitives | ran
 
       - name: Project DSS file
         run: cargo test --locked --profile ci -p ras-commander-fast-unsteady-cli --features dss,faer --test dss_output

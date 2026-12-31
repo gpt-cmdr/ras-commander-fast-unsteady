@@ -266,6 +266,15 @@ dataset by dataset (97 to 130 input datasets bitwise equal in each, results left
 [ras-commander-fast-preprocess](https://github.com/gpt-cmdr/ras-commander-fast-preprocess) was read but
 not run: its maintainers dropped 6.6 support, because 6.6 stores no face profiles to compare with.
 
+### Percent impervious alone, without precipitation (2026-12-31)
+
+A percent-impervious layer with no infiltration layer beside it runs without an opt-in on a 6.6
+diffusion-wave plan without precipitation, on a fixed or a Courant step. On Chippewa_2D p02, one-core
+HEC-RAS 6.6 writes the same results with and without the layer: 84 of 84 datasets on the fixed step and
+123 of 123 on Courant steps are bitwise equal. The engine is L2 against both natives. SWE-ELM under the
+6.6 rule set keeps the refusal
+([form and figures](2d-infiltration.md#percent-impervious-without-a-loss-layer)).
+
 ### What stays open under the 6.6 rule set
 
 - **BaldEagle p03** (gate inside the mesh after a 20 h initial ramp-up): needs

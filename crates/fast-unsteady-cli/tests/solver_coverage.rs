@@ -34,6 +34,51 @@ fn run(plan: &Path, output: Option<&Path>, solver: &str, keys: &[&str]) -> (i32,
 }
 
 #[test]
+fn matrix_offers_each_new_solver_key_and_records_its_use() {
+    let scratch = Scratch::new("matrix-solver-grants");
+    let mut elm = channel::plan(&wave(500.0));
+    channel::swe(&mut elm);
+    for (plan, solver, key) in [
+        (fv_channel::write(&scratch.path("fv")), "faer", STAGE),
+        (write_plan(&scratch.path("elm"), &elm), "amg", AMG),
+    ] {
+        for granted in [false, true] {
+            let mut cmd = common::cli();
+            cmd.arg("capabilities").arg(&plan).arg("--all-solvers");
+            if granted {
+                cmd.args(["--allow-unqualified-feature", key]);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let row = report["solvers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["solver"] == solver)
+                .unwrap();
+            assert_eq!(row["qualified"], false);
+            if granted {
+                assert_eq!(row["status"], "supported");
+                assert_eq!(row["opt_in_keys"], serde_json::json!([]));
+                assert!(
+                    row["unqualified_keys"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|k| k == key)
+                );
+            } else {
+                assert_eq!(row["status"], "supported_with_opt_in");
+                assert_eq!(row["opt_in_keys"], serde_json::json!([key]));
+                let reason = row["plain_reason"].as_str().unwrap();
+                assert!(!reason.is_empty() && !reason.contains(['_', '/']));
+            }
+        }
+    }
+}
+
+#[test]
 fn amg_on_standalone_elm_requires_its_own_key_and_reports_unqualified() {
     let scratch = Scratch::new("elm-amg");
     let mut file = channel::plan(&wave(500.0));

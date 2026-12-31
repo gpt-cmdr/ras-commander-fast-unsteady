@@ -10,6 +10,7 @@
 
 mod accuracy_tier;
 mod advise;
+mod all_solvers;
 mod dag;
 mod describe;
 mod dispatch;
@@ -18,6 +19,7 @@ mod early_check;
 mod ensemble;
 #[cfg(test)]
 mod flag_policy;
+mod memory;
 mod mode2;
 mod opt_in_hints;
 mod profile;
@@ -47,7 +49,9 @@ use fast_unsteady_bundle::{Bundle, BundleError, OpenOptions, RUN_PRODUCT_GROUPS}
 use fast_unsteady_fd1d::{LateralWeirSwitches, engine::Engine, libm, model::Model, report};
 use fast_unsteady_fv1d::plan::PlanResult;
 use fast_unsteady_linalg::settings;
-use fast_unsteady_results::{PLACEHOLDER_SOLUTION, PRODUCER, computed_1d, placeholder_1d};
+use fast_unsteady_results::{
+    PLACEHOLDER_SOLUTION, PRODUCER, computed_1d_through, placeholder_1d_through,
+};
 use provenance::RunProvenance;
 use request::{RunRequest, Stop};
 use serde_json::json;
@@ -143,13 +147,27 @@ USAGE:
   fast-unsteady inspect <PLAN_HDF> [--x XNN] [--x-from-sibling-plan]
       Open the pre-solve bundle (<project>.p##.tmp.hdf, or a completed <project>.p##.hdf),
       validate it, identify the .b## and .x## sidecars and print a JSON report.
-  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--x-from-sibling-plan] [--ruleset 6.6|7.0] [--allow-unqualified-ruleset] [--solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram]
+  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--x-from-sibling-plan] [--ruleset 6.6|7.0] [--allow-unqualified-ruleset]
+        [--all-solvers | --solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram]
         [--allow-unqualified-feature KEY]... [--qualified-only] [--no-opt-in-hints]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused. Exit 4
       when the plan is supported but requests outputs the engine does not produce (a restart or
       initial-conditions file, a DSS record without a writer, Write Detailed, Computation Level
       Output, additional HDF output variables, the unsteady encroachment analysis); the report's
       omitted_outputs record lists them (docs/omitted-outputs.md).
+      --all-solvers opens the bundle once. Its JSON schema is fast-unsteady-solver-matrix/v1
+      with ruleset, prepared_by, plan_summary, solvers and recommended. Each solver row has
+      status (supported, supported_with_opt_in or refused), opt_in_keys, plain_reason, reason_key,
+      available_on_host, unavailable_reason, qualified and the individual exit_code and diagnostics.
+      Exit 0 when any available solver can run the plan, including with the listed opt-ins.
+      Exit 3 with the full matrix if none can. Input and bundle errors retain their usual codes.
+      Do not combine with --solver. In matrix mode --allow-unqualified KEY and --allow-experimental KEY
+      are aliases for --allow-unqualified-feature KEY. Each requires one explicit feature key.
+      recommended is null or a solver and a hint of at most 10 words
+      based on plan and host facts. Prefer supported over opt-in and skip unavailable solvers.
+      Prefer Intel MKL for 1D and coupled plans, Pure Rust for 2D-only plans below 8,000 cells and for
+      standalone diffusion wave, and GPU for standalone diffusion wave from 292,000 cells.
+      See docs/all-solvers.md.
       --solver names the FV 1D backend a later solve will use, so a plan that backend rejects
       (such as a stage hydrograph on faer without its key) is refused here too. Both commands
       refuse a plan whose route, solver or structures cannot apply a requested correction.
@@ -277,6 +295,7 @@ USAGE:
         [--rain-scale X] [--correct-face-courant-record] [--correct-bc-withdrawal-volume]
         [--correct-si-swe-gravity] [--correct-drying-cell-mass] [--correct-bc-node-index]
         [--follow-ras-exactly]
+        [--progress] [--stop-after-hours HOURS]
         [--experimental-first-row-rule]
       KEY is one of:
       event.2d_rainfall, plan.2d_adaptive_time_step, plan.breach, geometry.same_mesh_experimental,
@@ -350,14 +369,20 @@ USAGE:
       Without an AMG solver none of these variables is read. engine_report.solver names the
       solver that ran (gpu-amg with no GPU solve reports amg), solver_requested the one asked
       for, and the amg and gpu_amg blocks the settings in force and the solve counts.
-      Benchmark switches, off by default, 2D diffusion wave only: FAST_UNSTEADY_STOP_AFTER_HOURS
-      ends the simulation after that many hours (a whole number of output intervals); such a run
-      records truncated_hours and is unqualified, and other engines of a 2D plan are refused.
-      --progress prints one JSON line a second to stderr while a 2D-only diffusion-wave plan steps:
-      simulated and total hours, steps, step and wall seconds (schema fast-unsteady-progress/v1).
-      Other plans run without such lines. The results are the same with and without it.
+      Benchmark primitives (all routes: 1D FD, 1D FV, 2D DW, 2D SWE-ELM/LIA, and coupled 1D/2D):
+      --stop-after-hours HOURS (or FAST_UNSTEADY_STOP_AFTER_HOURS when the flag is omitted) ends
+      the simulation cleanly at the first computation step reaching or exceeding t0 + HOURS*3600
+      and writes a valid result HDF and JSON report (recording truncated_hours and marking the run
+      unqualified with run.truncated_window). Values <= 0, NaN or Inf exit 2; a plan whose
+      simulation window is shorter than HOURS is refused fail-closed (exit 3,
+      run.stop_after_hours_exceeds_window, nothing written).
+      --progress prints one JSON line a second to stderr while any route steps: simulated and
+      total hours, steps, step and wall seconds (schema fast-unsteady-progress/v1), leaving stdout
+      clean for the final JSON receipt. The results are the same with and without it.
       FAST_UNSTEADY_PROGRESS=1 prints steps, simulated hours and ms per step to stderr about
-      once a minute.
+      once a minute. Every solve JSON report includes additive timings (read_s, setup_s, solve_s,
+      write_s, total_s; null when a phase cannot be measured), memory (peak_rss_bytes,
+      peak_device_bytes), threads, device, and truncated_hours fields.
       --spd-cache-mb sets the per-thread byte budget of the SPD pattern cache (0: off).
       --ic-oracle applies to FD 1D only. --threads N gives SWE-ELM plans N workers for their
       face loops, and standalone 2D diffusion-wave plans N threads for their face, cell and
@@ -589,6 +614,9 @@ impl OutputProfile {
     }
 }
 
+const SMALL_MESH_LIMIT: u64 = 8_000;
+
+#[derive(Clone)]
 struct Args {
     positional: Vec<String>,
     x: Option<String>,
@@ -600,6 +628,7 @@ struct Args {
     ic_oracle: Option<PathBuf>,
     backend: Option<String>,
     auto_solver: bool,
+    all_solvers: bool,
     /// A `--solver` value that names an AMG solver and the VRAM-resident path; refused before the
     /// model is read.
     vram_flag: Option<String>,
@@ -640,6 +669,8 @@ struct Args {
     mode2_sidecar: Option<PathBuf>,
     /// `--cn-loss-mode`: curve-number loss-rate rounding mode (`windows` or `linux`).
     cn_loss_mode: Option<fast_unsteady_2d::infiltration::CnLossMode>,
+    /// `--stop-after-hours`: stop the simulation cleanly after this many simulated hours.
+    stop_after_hours: Option<f64>,
 }
 
 impl Args {
@@ -649,8 +680,24 @@ impl Args {
         }
     }
 
+    fn resolve_vram(&mut self) {
+        // The one VRAM-resident request that runs: the exact solver value with an opt-in of the
+        // diffusion-wave or the SWE engine (the SWE one also by its environment switch), in either
+        // flag order. It becomes the backend; every other such value stays a recorded request for
+        // `run` to refuse before the model is read. The dispatcher refuses a SWE plan without the
+        // SWE opt-in.
+        if self.vram_flag.as_deref() == Some("gpu-amg-vram")
+            && (self.allow_unqualified.iter().any(|key| {
+                key == fast_unsteady_2d::route::UNQUALIFIED_GPU_DW_VRAM
+                    || key == fast_unsteady_2d::route::UNQUALIFIED_GPU_SWE
+            }) || fast_unsteady_2d::route::gpu_swe_env())
+        {
+            self.backend = self.vram_flag.take();
+        }
+    }
+
     fn select_small_mesh_solver(&mut self, cells: u64) {
-        if self.auto_solver && cfg!(feature = "faer") && (1..8_000).contains(&cells) {
+        if self.auto_solver && cfg!(feature = "faer") && (1..SMALL_MESH_LIMIT).contains(&cells) {
             self.backend = Some("faer".into());
             self.switches.force_direct = true;
         }
@@ -816,6 +863,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--rain-scale",
     "--physics",
     "--cn-loss-mode",
+    "--stop-after-hours",
     "--repeat",
     "--ruleset",
 ];
@@ -842,6 +890,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         ic_oracle: None,
         backend: None,
         auto_solver: false,
+        all_solvers: false,
         vram_flag: None,
         repeat: 20,
         threads: 1,
@@ -870,6 +919,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         physics: PhysicsMode::default(),
         mode2_sidecar: None,
         cn_loss_mode: None,
+        stop_after_hours: None,
     };
     let mut it = args.iter();
     let mut seen: Vec<&str> = Vec::new();
@@ -895,6 +945,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         match s.as_str() {
             "--x" => a.x = Some(it.next().ok_or("--x needs a value")?.clone()),
             "--x-from-sibling-plan" => a.x_from_sibling_plan = true,
+            "--all-solvers" => a.all_solvers = true,
             "--out" => a.out = Some(it.next().ok_or("--out needs a value")?.into()),
             "--placeholder" => a.placeholder = true,
             "--allow-unqualified-ruleset" => a.allow_unqualified_ruleset = true,
@@ -1131,6 +1182,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     )?,
                 );
             }
+            "--stop-after-hours" => {
+                let raw = it
+                    .next()
+                    .ok_or("--stop-after-hours needs a positive finite number of hours")?;
+                a.stop_after_hours = Some(
+                    fast_unsteady_results::bench_window::parse_stop_after_hours_str(
+                        "--stop-after-hours",
+                        raw,
+                    )?,
+                );
+            }
             "--repeat" => {
                 a.repeat = it
                     .next()
@@ -1142,19 +1204,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
             p => a.positional.push(p.to_owned()),
         }
     }
-    // The one VRAM-resident request that runs: the exact solver value with an opt-in of the
-    // diffusion-wave or the SWE engine (the SWE one also by its environment switch), in either
-    // flag order. It becomes the backend; every other such value stays a recorded request for
-    // `run` to refuse before the model is read. The dispatcher refuses a SWE plan without the
-    // SWE opt-in.
-    if a.vram_flag.as_deref() == Some("gpu-amg-vram")
-        && (a.allow_unqualified.iter().any(|key| {
-            key == fast_unsteady_2d::route::UNQUALIFIED_GPU_DW_VRAM
-                || key == fast_unsteady_2d::route::UNQUALIFIED_GPU_SWE
-        }) || fast_unsteady_2d::route::gpu_swe_env())
-    {
-        a.backend = a.vram_flag.take();
+    if a.all_solvers && solver_seen {
+        return Err(
+            "--all-solvers cannot be combined with --solver, --backend or --fv-backend".into(),
+        );
     }
+    a.resolve_vram();
     // An explicit backend is a direct request regardless of flag order.
     a.switches.force_direct |= direct;
     check_output_policy(
@@ -1446,6 +1501,85 @@ fn admit(b: &Bundle, args: &mut Args) -> Result<(CapabilityReport, Option<Route>
     Ok((caps, route))
 }
 
+/// The admission, requested outputs and corrections shared by inspect and both capability reports.
+/// The matrix verifies the source once after its last assessment.
+struct Assessment {
+    caps: CapabilityReport,
+    route: Option<Route>,
+    restart: serde_json::Value,
+}
+
+fn assess_capabilities(b: &Bundle, args: &mut Args) -> Result<Assessment, (u8, String)> {
+    let (mut caps, route) = admit(b, args).map_err(|e| (1, e))?;
+    let options = args.dispatch_options();
+    if let Some(Route::TwoD(engine)) = route
+        && engine.standalone()
+        && b.summary.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras70)
+    {
+        match fast_unsteady_2d::route::reference_output_requested() {
+            Ok(true) => caps.omitted_outputs.entries.retain(|entry| {
+                if entry.family != omitted_outputs::FAMILY_REFERENCE_OUTPUT {
+                    return true;
+                }
+                // Keep an omission if preprocessing assigned no locations.
+                let path = match entry.output {
+                    omitted_outputs::REFERENCE_LINES_OUTPUT => {
+                        "Geometry/Reference Lines/Internal Faces"
+                    }
+                    omitted_outputs::REFERENCE_POINTS_OUTPUT => {
+                        return !b
+                            .h5
+                            .compound_number("Geometry/Reference Points/Attributes", "Cell Index")
+                            .is_ok_and(|cells| cells.iter().any(|&cell| cell >= 0.0));
+                    }
+                    _ => return true,
+                };
+                !b.h5
+                    .shape(path)
+                    .is_ok_and(|s| s.is_some_and(|dims| dims.first().is_some_and(|n| *n > 0)))
+            }),
+            Ok(false) => {}
+            Err(e) => return Err((2, e)),
+        }
+    }
+    let restart = plan_restart(b, route, &mut caps, args.ic_oracle.as_deref(), options);
+    let dss = dss_out::plan(b, &caps.omitted_outputs, args.dss_run(false));
+    caps.omitted_outputs.settle_dss_output(&dss.missing());
+    if !args.all_solvers
+        && let Err(e) = b.h5.verify_source()
+    {
+        return Err((1, e));
+    }
+    // As `solve` refuses it, with the same key and detail.
+    if caps.is_supported()
+        && let Some(route) = route
+        && let Err(e) = refuse_corrections(b, route, args)
+    {
+        let (key, detail) = solve_rejection(route.name(), &e);
+        caps.features.push(Feature {
+            key: key.to_owned(),
+            detail,
+            support: Support::Refused {
+                planned: "unknown".to_owned(),
+            },
+        });
+        caps.verdict = "refused";
+    }
+    Ok(Assessment {
+        caps,
+        route,
+        restart,
+    })
+}
+
+fn capability_exit_code(caps: &CapabilityReport) -> u8 {
+    if caps.is_supported() {
+        caps.omitted_outputs.exit_code()
+    } else {
+        3
+    }
+}
+
 /// Applies `--correct-bc-node-index` to a bundle no other run uses.
 fn apply_line_correction(b: &mut Arc<Bundle>, args: &Args) -> Result<(), String> {
     if args.corrections.bc_node_index {
@@ -1472,16 +1606,19 @@ fn warn_unqualified(args: &Args) {
     }
 }
 
+fn warning_records(args: &Args) -> Vec<serde_json::Value> {
+    args.run_with_warning
+        .iter()
+        .map(|(key, known)| json!({"key": key, "known": known}))
+        .collect()
+}
+
 /// Adds to a report the features the plan runs with although they are not qualified.
 fn record_run_with_warning(report: &mut serde_json::Value, args: &Args) {
     if args.run_with_warning.is_empty() {
         return;
     }
-    report["run_with_warning"] = args
-        .run_with_warning
-        .iter()
-        .map(|(key, known)| json!({"key": key, "known": known}))
-        .collect();
+    report["run_with_warning"] = serde_json::Value::Array(warning_records(args));
     report["share_results"] = json!(run_with_warning::invitation());
 }
 
@@ -1580,27 +1717,33 @@ fn solve_fv(
     b: &Bundle,
     args: &Args,
     crossings: bool,
+    stop_end: Option<fast_unsteady_results::time::Instant>,
 ) -> Result<(PlanResult, &'static str), String> {
     let solve = if crossings {
-        fast_unsteady_fv1d::plan::solve_crossings
+        fast_unsteady_fv1d::plan::solve_crossings_with_stop
     } else {
-        fast_unsteady_fv1d::plan::solve
+        fast_unsteady_fv1d::plan::solve_with_stop
     };
     let options = args.dispatch_options();
     let backend = dispatch::fv_backend(options.solver, cfg!(feature = "mkl-link"));
-    let _ = (b, solve);
+    let _ = (b, solve, stop_end);
     match backend {
         #[cfg(feature = "faer")]
         dispatch::SolverChoice::Faer if options.allow_faer_fv_stage => {
-            fast_unsteady_fv1d::plan::solve_faer_with_stage(b, crossings)
+            fast_unsteady_fv1d::plan::solve_faer_stage_with_stop(b, crossings, stop_end)
                 .map(|r| (r, "faer-sparse-llt"))
         }
         #[cfg(feature = "faer")]
-        dispatch::SolverChoice::Faer => solve(b, &mut fast_unsteady_fv1d::DefaultSolver::default())
-            .map(|r| (r, "faer-sparse-llt")),
+        dispatch::SolverChoice::Faer => solve(
+            b,
+            &mut fast_unsteady_fv1d::DefaultSolver::default(),
+            stop_end,
+        )
+        .map(|r| (r, "faer-sparse-llt")),
         #[cfg(feature = "mkl-link")]
         dispatch::SolverChoice::Mkl => {
-            solve(b, &mut fast_unsteady_fv1d::native_parity_solver()).map(|r| (r, "mkl-pardiso"))
+            solve(b, &mut fast_unsteady_fv1d::native_parity_solver(), stop_end)
+                .map(|r| (r, "mkl-pardiso"))
         }
         _ => Err(format!(
             "FV backend {} is unavailable in this build",
@@ -1642,17 +1785,21 @@ fn refused_at_solve(libm: &Option<serde_json::Value>, route: Route, detail: Stri
     ExitCode::from(3)
 }
 
+fn setting_refusal_entry(refusal: &solver_env::SettingRefusal) -> serde_json::Value {
+    json!({
+        "key": refusal.key,
+        "detail": refusal.detail,
+        "support": "refused",
+        "planned": "unknown",
+    })
+}
+
 /// A solver setting that cannot be used, a request for the VRAM-resident path or for the withdrawn
 /// multirate mode: refused before the model is read, exit 3, nothing written. `solve`,
 /// `capabilities` and the batch commands print the typed entry in their usual report shape; `time`
 /// and `advise` follow their other refusals (a line on stderr).
 fn setting_refused(cmd: &str, refusal: &solver_env::SettingRefusal) -> ExitCode {
-    let entry = json!({
-        "key": refusal.key,
-        "detail": refusal.detail,
-        "support": "refused",
-        "planned": "unknown",
-    });
+    let entry = setting_refusal_entry(refusal);
     eprintln!(
         "fast-unsteady: refused: {}: {}",
         refusal.key, refusal.detail
@@ -1949,6 +2096,85 @@ fn gpu_amg_report(_backend: Backend) -> serde_json::Value {
     serde_json::Value::Null
 }
 
+/// GPU device name and peak device allocation bytes for a 2D solve, or `(None, None)` when
+/// running on the CPU (including `gpu-amg` runs where all solves delegated to CPU AMG).
+#[cfg(feature = "gpu-amg")]
+fn gpu_device_metrics(backend: Backend) -> (Option<String>, Option<u64>) {
+    if backend.method() != LinearMethod::GpuAmg {
+        return (None, None);
+    }
+    let s = fast_unsteady_gpu_dw_cuda::stats();
+    let swe = fast_unsteady_gpu_dw_cuda::vram_swe_stats();
+    if backend == Backend::GpuAmg && s.solves == 0 {
+        return (None, None);
+    }
+    let device = swe
+        .as_ref()
+        .and_then(|st| (!st.device_name.is_empty()).then(|| st.device_name.clone()))
+        .or_else(|| s.device_name.filter(|n| !n.is_empty()));
+    let peak_bytes = if backend.is_resident() {
+        let io_vram = fast_unsteady_gpu_dw_cuda::gpu_io_stats().vram_bytes;
+        if let Some(st) = swe.as_ref() {
+            st.vram_used_bytes.saturating_add(io_vram)
+        } else {
+            s.vram_dw.vram_used_bytes.saturating_add(io_vram)
+        }
+    } else {
+        s.peak_vram_used_bytes
+    };
+    (device, (peak_bytes > 0).then_some(peak_bytes))
+}
+
+#[cfg(not(feature = "gpu-amg"))]
+fn gpu_device_metrics(_backend: Backend) -> (Option<String>, Option<u64>) {
+    (None, None)
+}
+
+/// Actual CPU solver thread count used for a 2D/coupled solve, or `None` when stepping on a GPU.
+fn actual_2d_threads(
+    engine: Engine2d,
+    backend: Backend,
+    cells: Option<u64>,
+    loop_threads: usize,
+) -> Option<usize> {
+    if backend.is_resident() {
+        return None;
+    }
+    let solver_threads = match method_ran(backend) {
+        LinearMethod::Faer => {
+            #[cfg(feature = "faer")]
+            {
+                fast_unsteady_linalg::faer_spd::options().threads.max(1)
+            }
+            #[cfg(not(feature = "faer"))]
+            {
+                1
+            }
+        }
+        LinearMethod::Mkl => fast_unsteady_2d::route::mkl_threads(engine, cells).max(1),
+        LinearMethod::Amg => {
+            let t = fast_unsteady_linalg::amg::options().threads;
+            if t == 0 {
+                std::thread::available_parallelism().map_or(1, usize::from)
+            } else {
+                t
+            }
+        }
+        LinearMethod::GpuAmg => 1,
+    };
+    Some(loop_threads.max(solver_threads))
+}
+
+/// Actual CPU solver thread count used for a 1D solve.
+fn actual_1d_threads(solver: &str) -> usize {
+    #[cfg(feature = "faer")]
+    if solver == "faer" {
+        return fast_unsteady_linalg::faer_spd::options().threads.max(1);
+    }
+    let _ = solver;
+    1
+}
+
 /// The stderr note for a `gpu-amg` run in which some or all systems were solved on the CPU, or
 /// `None` when every solve ran on the GPU. A run with no GPU solve is a CPU AMG result.
 #[cfg(feature = "gpu-amg")]
@@ -2035,6 +2261,20 @@ fn main() -> ExitCode {
             }
         }
         _ => {}
+    }
+    // Desktop's two spellings grant one named feature each. Keep every other command,
+    // including the individual capability check, on its existing argument grammar.
+    if argv.first().is_some_and(|cmd| cmd == "capabilities")
+        && argv.iter().any(|s| s == "--all-solvers")
+    {
+        for flag in &mut argv {
+            if matches!(
+                flag.as_str(),
+                "--allow-unqualified" | "--allow-experimental"
+            ) {
+                *flag = "--allow-unqualified-feature".into();
+            }
+        }
     }
     if let Some(i) = argv.iter().position(|s| s == "--events") {
         if !matches!(
@@ -2185,6 +2425,9 @@ fn run_command(
         Ok(a) => a,
         Err(e) => return fail(2, format!("{e}\n\n{USAGE}")),
     };
+    if args.all_solvers && cmd != "capabilities" {
+        return fail(2, "--all-solvers is for capabilities");
+    }
     // Keep every research result in the Mode 2 namespace. The Mode 1 admission
     // guard still refuses batch calls and any request missing the physics grant.
     if cmd == "solve"
@@ -2269,6 +2512,15 @@ fn run_command(
         Ok(by_env) => args.require_intel_libm || by_env,
         Err(e) => return fail(2, e),
     };
+    let env_stop_after_hours =
+        match fast_unsteady_results::bench_window::stop_after_hours_from_env() {
+            Ok(hours) => hours,
+            Err(e) => return fail(2, e),
+        };
+    let stop_after_hours = args.stop_after_hours.or(env_stop_after_hours);
+    if let Err(e) = fast_unsteady_results::bench_window::progress_env_enabled() {
+        return fail(2, e);
+    }
     // A value the switch does not accept is invalid input: exit 2, as for an invalid bundle.
     let per_segment_pool_balance = match fast_unsteady_fd1d::per_segment_pool_balance_from_env() {
         Ok(on) => on,
@@ -2455,65 +2707,19 @@ fn run_command(
             if args.corrections.bc_node_index {
                 b.apply_every_boundary_line();
             }
-            let (mut caps, route) = match admit(&b, &mut args) {
-                Ok(c) => c,
-                Err(e) => return fail(1, e),
+            if args.all_solvers {
+                return match all_solvers::report(&b, &args) {
+                    Ok((report, code)) => {
+                        print(&report);
+                        ExitCode::from(code)
+                    }
+                    Err((code, e)) => fail(code, e),
+                };
+            }
+            let Assessment { caps, restart, .. } = match assess_capabilities(&b, &mut args) {
+                Ok(result) => result,
+                Err((code, e)) => return fail(code, e),
             };
-            let options = args.dispatch_options();
-            if let Some(Route::TwoD(engine)) = route
-                && engine.standalone()
-                && b.summary.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras70)
-            {
-                match fast_unsteady_2d::route::reference_output_requested() {
-                    Ok(true) => caps.omitted_outputs.entries.retain(|entry| {
-                        if entry.family != omitted_outputs::FAMILY_REFERENCE_OUTPUT {
-                            return true;
-                        }
-                        // Keep an omission if preprocessing assigned no locations.
-                        let path = match entry.output {
-                            omitted_outputs::REFERENCE_LINES_OUTPUT => {
-                                "Geometry/Reference Lines/Internal Faces"
-                            }
-                            omitted_outputs::REFERENCE_POINTS_OUTPUT => {
-                                return !b
-                                    .h5
-                                    .compound_number(
-                                        "Geometry/Reference Points/Attributes",
-                                        "Cell Index",
-                                    )
-                                    .is_ok_and(|cells| cells.iter().any(|&cell| cell >= 0.0));
-                            }
-                            _ => return true,
-                        };
-                        !b.h5.shape(path).is_ok_and(|s| {
-                            s.is_some_and(|dims| dims.first().is_some_and(|n| *n > 0))
-                        })
-                    }),
-                    Ok(false) => {}
-                    Err(e) => return fail(2, e),
-                }
-            }
-            let restart = plan_restart(&b, route, &mut caps, args.ic_oracle.as_deref(), options);
-            let dss = dss_out::plan(&b, &caps.omitted_outputs, args.dss_run(false));
-            caps.omitted_outputs.settle_dss_output(&dss.missing());
-            if let Err(e) = b.h5.verify_source() {
-                return fail(1, e);
-            }
-            // As `solve` refuses it, with the same key and detail.
-            if caps.is_supported()
-                && let Some(route) = route
-                && let Err(e) = refuse_corrections(&b, route, &args)
-            {
-                let (key, detail) = solve_rejection(route.name(), &e);
-                caps.features.push(Feature {
-                    key: key.to_owned(),
-                    detail,
-                    support: Support::Refused {
-                        planned: "unknown".to_owned(),
-                    },
-                });
-                caps.verdict = "refused";
-            }
             if cmd == "inspect" {
                 let mut report = json!({"schema": "fast-unsteady-inspect/v1", "bundle": b.summary, "capabilities": caps});
                 if !restart.is_null() {
@@ -2552,10 +2758,8 @@ fn run_command(
                 print(&report);
                 if caps.is_supported() {
                     warn_omitted(&caps.omitted_outputs);
-                    completion_code(&caps.omitted_outputs)
-                } else {
-                    ExitCode::from(3)
                 }
+                ExitCode::from(capability_exit_code(&caps))
             }
         }
         "solve" => {
@@ -2685,6 +2889,26 @@ fn run_command(
             }
             let open_s = t_open.elapsed().as_secs_f64();
             let opened_s = t0.elapsed().as_secs_f64();
+            // Fail closed when `--stop-after-hours` / `FAST_UNSTEADY_STOP_AFTER_HOURS` exceeds
+            // the plan's simulation window, before building models or writing any output.
+            if let Some(hours) = stop_after_hours
+                && let Err(e) = fast_unsteady_results::bench_window::validate_plan_duration(
+                    &b.summary.plan,
+                    hours,
+                )
+            {
+                let key = fast_unsteady_results::bench_window::STOP_AFTER_HOURS_EXCEEDS_WINDOW_KEY;
+                if let Some(detail) = e.strip_prefix(&format!("{key}: ")) {
+                    return setting_refused(
+                        cmd,
+                        &solver_env::SettingRefusal {
+                            key,
+                            detail: detail.to_owned(),
+                        },
+                    );
+                }
+                return fail(2, e);
+            }
             // The variable's default depends on the plan. Courant controls that cannot be read are
             // reported by the assessment below, on the plans that use them.
             let courant_accept_native =
@@ -2839,6 +3063,9 @@ fn run_command(
             let mut applied_switches: Vec<&'static str> = Vec::new();
             // The benchmark stop time, when it cut the run short.
             let mut truncated_hours: Option<f64> = None;
+            let mut solve_threads: Option<usize> = None;
+            let mut solve_device: Option<String> = None;
+            let mut peak_device_bytes: Option<u64> = None;
             let mut xs_count = b.summary.cross_sections as usize;
             let mut restart_report = serde_json::Value::Null;
             let mut restart_files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -2878,15 +3105,29 @@ fn run_command(
             }
             let tree = match route {
                 Route::Fv1d { crossings } => {
-                    let (result, backend) = match solve_fv(&b, &args, crossings) {
+                    let stop_end = match stop_after_hours {
+                        Some(hours) => {
+                            match fast_unsteady_results::bench_window::capped_end_for_plan(
+                                &b.summary.plan,
+                                hours,
+                            ) {
+                                Ok(end) => Some(end),
+                                Err(e) => return refused_at_solve(&libm, route, e),
+                            }
+                        }
+                        None => None,
+                    };
+                    let (result, backend) = match solve_fv(&b, &args, crossings, stop_end) {
                         Ok(r) => r,
                         Err(e) => return refused_at_solve(&libm, route, e),
                     };
+                    let solver_name = solver_of(backend);
+                    solve_threads = Some(actual_1d_threads(solver_name));
                     engine_report = json!({
                         "engine": "fv1d",
                         "route": route.name(),
                         "rust_mode": args.rust_mode,
-                        "solver": solver_of(backend),
+                        "solver": solver_name,
                         "solver_choice": if args.backend.is_some() { "--solver" } else { "default" },
                         "backend": backend,
                         "ic_source": "computed",
@@ -2896,6 +3137,13 @@ fn run_command(
                         "warmup_steps": result.warmup_steps,
                         "solves": result.solves,
                     });
+                    if let Some(hours) = stop_after_hours {
+                        truncated_hours = Some(hours);
+                        caps.record_unqualified_feature_used(
+                            fast_unsteady_results::bench_window::TRUNCATED_WINDOW_KEY,
+                        );
+                        engine_report["truncated_hours"] = json!(hours);
+                    }
                     result.tree
                 }
                 Route::TwoD(engine) => {
@@ -2913,6 +3161,7 @@ fn run_command(
                     };
                     let dw_opt_ins = admitted_dw_opt_ins(&caps.features);
                     let mut switches = args.route_switches();
+                    switches.stop_after_hours = stop_after_hours;
                     switches.collect_envelopes = writer
                         .as_ref()
                         .is_some_and(|w| w.campaign_collector().is_some());
@@ -2982,6 +3231,22 @@ fn run_command(
                     } {
                         Ok(fast_unsteady_2d::route::Outcome::Solved(s)) => *s,
                         Ok(fast_unsteady_2d::route::Outcome::SlabState(path)) => {
+                            let phases = fast_unsteady_2d::phases::take();
+                            let (device_name, device_bytes) = gpu_device_metrics(backend);
+                            let loop_threads = match engine {
+                                Engine2d::DiffusionWave => cells.map_or(args.threads, |cells| {
+                                    fast_unsteady_2d::route::dw_loop_threads(
+                                        cells as usize,
+                                        args.threads,
+                                    )
+                                }),
+                                Engine2d::SweElm | Engine2d::SweLia | Engine2d::CoupledSweElm => {
+                                    args.threads
+                                }
+                                _ => 1,
+                            };
+                            let slab_threads =
+                                actual_2d_threads(engine, backend, cells, loop_threads);
                             caps.record_unqualified_feature_used(
                                 fast_unsteady_2d::route::UNQUALIFIED_SLAB_CHECKPOINT,
                             );
@@ -2999,9 +3264,24 @@ fn run_command(
                             );
                             run.member = writer.as_ref().and_then(|w| w.member).cloned();
                             provenance::publish(&run);
+                            let total_s = t0.elapsed().as_secs_f64();
                             let mut receipt = json!({"schema": "fast-unsteady-solve/v1",
                                 "verdict": "slab_state_written", "output_written": false,
-                                "libm": libm, "slab_state": path});
+                                "libm": libm, "slab_state": path,
+                                "timings": timing::benchmark_report(&timing::BenchmarkTimings {
+                                    read_s: Some(open_s + phases.geometry_read),
+                                    setup_s: Some(
+                                        admission_s.max(0.0) + phases.model_build + phases.session,
+                                    ),
+                                    solve_s: phases.loop_timed.then_some(phases.time_loop),
+                                    write_s: None,
+                                    total_s,
+                                }),
+                                "memory": memory::report(device_bytes),
+                                "threads": slab_threads,
+                                "device": device_name,
+                                "truncated_hours": stop_after_hours,
+                            });
                             run.record(&mut receipt);
                             print(&receipt);
                             return ExitCode::SUCCESS;
@@ -3089,6 +3369,17 @@ fn run_command(
                         method_ran(backend).name()
                     };
                     two_d_execution = Some((method, backend.target()));
+                    let loop_threads = match engine {
+                        Engine2d::DiffusionWave => cells.map_or(args.threads, |cells| {
+                            fast_unsteady_2d::route::dw_loop_threads(cells as usize, args.threads)
+                        }),
+                        Engine2d::SweElm | Engine2d::SweLia | Engine2d::CoupledSweElm => {
+                            args.threads
+                        }
+                        _ => 1,
+                    };
+                    solve_threads = actual_2d_threads(engine, backend, cells, loop_threads);
+                    (solve_device, peak_device_bytes) = gpu_device_metrics(backend);
                     let reuse = fast_unsteady_linalg::spd_reuse::options();
                     let stats = solved.spd_reuse;
                     engine_report = json!({
@@ -3141,15 +3432,7 @@ fn run_command(
                         "powf": powf_source,
                         "run_s": solved.run_s,
                         // The threads of the loops, fewer than asked for on a small mesh.
-                        "threads": match engine {
-                            Engine2d::DiffusionWave => cells.map_or(args.threads, |cells| {
-                                fast_unsteady_2d::route::dw_loop_threads(cells as usize, args.threads)
-                            }),
-                            Engine2d::SweElm | Engine2d::SweLia | Engine2d::CoupledSweElm => {
-                                args.threads
-                            }
-                            _ => 1,
-                        },
+                        "threads": loop_threads,
                         "placeholder_reach": !matches!(
                             engine,
                             Engine2d::CoupledDiffusionWave
@@ -3206,13 +3489,34 @@ fn run_command(
                         Err(e) => return fail(2, e),
                     };
                     xs_count = xs.len();
+                    let stop_end = match stop_after_hours {
+                        Some(hours) => {
+                            match fast_unsteady_results::bench_window::capped_end_for_plan(
+                                &b.summary.plan,
+                                hours,
+                            ) {
+                                Ok(end) => Some(end),
+                                Err(e) => return refused_at_solve(&libm, route, e),
+                            }
+                        }
+                        None => None,
+                    };
                     if args.placeholder {
-                        match placeholder_1d(&b.summary, &xs) {
+                        if let Some(hours) = stop_after_hours {
+                            truncated_hours = Some(hours);
+                            caps.record_unqualified_feature_used(
+                                fast_unsteady_results::bench_window::TRUNCATED_WINDOW_KEY,
+                            );
+                        }
+                        let _results_phase = fast_unsteady_results::phases::enter(
+                            fast_unsteady_results::phases::Phase::Results,
+                        );
+                        match placeholder_1d_through(&b.summary, &xs, stop_end) {
                             Ok(t) => t,
                             Err(e) => return fail(3, format!("refused: {e}")),
                         }
                     } else {
-                        let model = match dispatch::read_fd_model(
+                        let mut model = match dispatch::read_fd_model(
                             &b,
                             args.ic_oracle.as_deref(),
                             args.dispatch_options(),
@@ -3225,11 +3529,24 @@ fn run_command(
                                 return ExitCode::from(if r.invalid { 2 } else { 3 });
                             }
                         };
+                        if let Some(cap_end) = stop_end {
+                            if let Err(e) = model.cap_window(&b, cap_end) {
+                                return refused_at_solve(&libm, route, e);
+                            }
+                            truncated_hours = stop_after_hours;
+                            caps.record_unqualified_feature_used(
+                                fast_unsteady_results::bench_window::TRUNCATED_WINDOW_KEY,
+                            );
+                        }
                         let t_load = t_solve.elapsed().as_secs_f64();
                         let t1 = Instant::now();
+                        let session_phase = fast_unsteady_results::phases::enter(
+                            fast_unsteady_results::phases::Phase::Session,
+                        );
                         let out = match Engine::new(&model).run() {
                             Ok(o) => o,
                             Err(r) => {
+                                drop(session_phase);
                                 // The same typed entry a refusal carries (`feature`, `detail`,
                                 // `planned_phase`), so a run-time stop such as `engine.abort`
                                 // reads as a keyed receipt and not as a bare exit 3. `error` is
@@ -3253,6 +3570,7 @@ fn run_command(
                                 return ExitCode::from(3);
                             }
                         };
+                        drop(session_phase);
                         let t_run = t1.elapsed().as_secs_f64();
                         (restart_files, restart_report, restart_written) =
                             restart_outputs(&model, &out, &b.summary);
@@ -3268,14 +3586,22 @@ fn run_command(
                                 }),
                         );
                         let v = report::values(&model, &out, t_run);
+                        let solver_name = solver_of(model.linear_solver());
+                        solve_threads = Some(actual_1d_threads(solver_name));
                         engine_report = json!({"engine": "fd1d", "route": route.name(),
-                            "solver": solver_of(model.linear_solver()),
+                            "solver": solver_name,
                             "solver_choice": if args.backend.is_some() { "--solver" } else { "default" },
                             "linear_solver": model.linear_solver(), "ic_source": model.ic.source,
                             "powf": powf_source,
                             "ic_flows_match_oracle": model.ic.flows_match_oracle,
                             "load_s": t_load, "run_s": t_run, "summary": out});
-                        match computed_1d(&b.summary, &xs, &v) {
+                        if let Some(hours) = truncated_hours {
+                            engine_report["truncated_hours"] = json!(hours);
+                        }
+                        let _results_phase = fast_unsteady_results::phases::enter(
+                            fast_unsteady_results::phases::Phase::Results,
+                        );
+                        match computed_1d_through(&b.summary, &xs, &v, stop_end) {
                             Ok(t) => t,
                             Err(e) => return fail(1, e),
                         }
@@ -3408,6 +3734,7 @@ fn run_command(
                     None => (None, None, 0.0, None),
                 };
                 let t_img = Instant::now();
+                let t_write_all = Instant::now();
                 let queue_s = (t0.elapsed().as_secs_f64() - t_engine_end).max(0.0);
                 // Collect from the solver summaries before profile-specific transforms.
                 // Failed per-storm publications are filtered before writing the pack.
@@ -3446,6 +3773,7 @@ fn run_command(
                         return fail(1, e);
                     }
                     if collector.pack_only {
+                        let total_s = t0.elapsed().as_secs_f64();
                         let mut receipt = json!({
                             "schema": "fast-unsteady-solve/v1",
                             "verdict": "collected", "storm": storm_index,
@@ -3453,6 +3781,19 @@ fn run_command(
                             "output_profile": args.output_profile.as_str(),
                             "producer": PRODUCER, "solution": "computed", "libm": libm,
                             "engine_report": engine_report,
+                            "timings": timing::benchmark_report(&timing::BenchmarkTimings {
+                                read_s: Some(open_s + phases.geometry_read),
+                                setup_s: (!args.placeholder).then_some(
+                                    admission_s.max(0.0) + phases.model_build + phases.session,
+                                ),
+                                solve_s: phases.loop_timed.then_some(phases.time_loop),
+                                write_s: None,
+                                total_s,
+                            }),
+                            "memory": memory::report(peak_device_bytes),
+                            "threads": solve_threads,
+                            "device": solve_device,
+                            "truncated_hours": truncated_hours,
                             "omitted_outputs": caps.omitted_outputs,
                             "exit_code": caps.omitted_outputs.exit_code(),
                         });
@@ -3757,7 +4098,16 @@ fn run_command(
                     }
                     Some(omitted_path.display().to_string())
                 };
+                let write_io_s = prepare_s + t_write_all.elapsed().as_secs_f64();
                 let total_s = t0.elapsed().as_secs_f64();
+                let benchmark_timings = timing::benchmark_report(&timing::BenchmarkTimings {
+                    read_s: Some(open_s + phases.geometry_read),
+                    setup_s: (!args.placeholder)
+                        .then_some(admission_s.max(0.0) + phases.model_build + phases.session),
+                    solve_s: phases.loop_timed.then_some(phases.time_loop),
+                    write_s: Some(phases.result_tree + write_io_s),
+                    total_s,
+                });
                 let mut receipt = json!({
                     "schema": "fast-unsteady-solve/v1",
                     "verdict": if pending_flush { "staged" } else { "written" },
@@ -3775,6 +4125,11 @@ fn run_command(
                     "restart_write": restart_report,
                     "dss_output": dss.report,
                     "total_s": total_s,
+                    "timings": benchmark_timings,
+                    "memory": memory::report(peak_device_bytes),
+                    "threads": solve_threads,
+                    "device": solve_device,
+                    "truncated_hours": truncated_hours,
                     "timing": timing::report(&phases, total_s, &timing::Outside {
                         startup_s: opened_s - open_s,
                         bundle_open_s: open_s,
@@ -3842,8 +4197,7 @@ fn run_command(
                 receipt["cn_loss_mode"] = json!(cn_loss_mode.as_str());
                 receipt["cn_loss_divides"] = json!(cn_loss_divides);
                 receipt["courant_accept_native"] = json!(courant_accept_native);
-                if let Some(hours) = truncated_hours {
-                    receipt["truncated_hours"] = json!(hours);
+                if truncated_hours.is_some() {
                     receipt["accuracy_tier"] = json!("unqualified");
                 }
                 record_low_tailwater(&mut receipt, low_tailwater_lookup);
@@ -3940,7 +4294,7 @@ fn run_command(
                 let (mut solves, mut steps, mut backend) = (0, 0, "");
                 for _ in 0..args.repeat.max(1) {
                     let start = Instant::now();
-                    let (r, name) = match solve_fv(&b, &args, crossings) {
+                    let (r, name) = match solve_fv(&b, &args, crossings, None) {
                         Ok(r) => r,
                         Err(e) => return fail(3, e),
                     };
@@ -4907,6 +5261,58 @@ mod tests {
         assert_eq!(
             family(&["x.hdf", "--solver", "gpu-amg"]),
             solver_env::Family::GpuAmg
+        );
+    }
+
+    #[test]
+    fn stop_after_hours_flag_parses_positive_finite_and_rejects_invalid_values() {
+        assert_eq!(parse(&argv(&["x.hdf"])).unwrap().stop_after_hours, None);
+        assert_eq!(
+            parse(&argv(&["x.hdf", "--stop-after-hours", "0.5"]))
+                .unwrap()
+                .stop_after_hours,
+            Some(0.5)
+        );
+        assert_eq!(
+            parse(&argv(&["x.hdf", "--stop-after-hours", "2"]))
+                .unwrap()
+                .stop_after_hours,
+            Some(2.0)
+        );
+        for bad in ["0", "-1", "-0.001", "NaN", "inf", "-inf", "abc", ""] {
+            assert!(
+                parse(&argv(&["x.hdf", "--stop-after-hours", bad])).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(parse(&argv(&["x.hdf", "--stop-after-hours"])).is_err());
+        assert!(
+            parse(&argv(&[
+                "x.hdf",
+                "--stop-after-hours",
+                "1",
+                "--stop-after-hours",
+                "2"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn thread_and_device_helpers_match_cpu_vs_resident_gpu_semantics() {
+        assert_eq!(gpu_device_metrics(Backend::Faer), (None, None));
+        assert_eq!(gpu_device_metrics(Backend::Mkl), (None, None));
+        assert_eq!(gpu_device_metrics(Backend::Amg), (None, None));
+        assert_eq!(gpu_device_metrics(Backend::GpuAmg), (None, None));
+        assert!(actual_1d_threads("native-skyline") >= 1);
+        assert!(actual_1d_threads("faer") >= 1);
+        assert!(
+            actual_2d_threads(Engine2d::DiffusionWave, Backend::Faer, Some(100), 1)
+                .is_some_and(|n| n >= 1)
+        );
+        assert_eq!(
+            actual_2d_threads(Engine2d::DiffusionWave, Backend::GpuAmgVram, Some(100), 1),
+            None
         );
     }
 

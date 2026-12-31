@@ -236,10 +236,17 @@ pub(crate) fn results_with_pool(
     {
         rain.split_straddling_steps();
     }
-    if let Some(hours) = stop_after
-        && let Some(end) =
-            crate::bench_window::capped_end(model.start, model.end, model.output_seconds, hours)?
-    {
+    if let Some(hours) = stop_after {
+        let end = if model.native_courant.is_some() {
+            crate::bench_window::capped_end_courant(model.start, model.end, hours)?
+        } else {
+            crate::bench_window::capped_end_step_aligned(
+                model.start,
+                model.end,
+                model.base_step,
+                hours,
+            )?
+        };
         model.end = end;
         *truncated_hours = Some(hours);
     }
@@ -1018,7 +1025,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
                     extremes,
                 }
             });
-    crate::step_stats::start()?;
+    let mut progress = crate::bench_window::Progress::start(model.end - model.start)?;
     for k in 0..=end / dt {
         let ticks = k * dt;
         let time = clock.at(ticks);
@@ -1137,7 +1144,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
                 let storage = total_storage(area, &engine.state().stage);
                 balance.step(time, storage, volume.net_in())?;
             }
-            crate::step_stats::accepted(time / 3600.0, step_seconds)?;
+            progress.step(time / 3600.0, step_seconds)?;
             if let Some((locations, samples)) = locations.zip(output.reference.as_mut()) {
                 samples.advance(locations, engine.output_discharge(), step_seconds);
             }
@@ -1294,7 +1301,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     if !envelope_only {
         engine.sync_state()?;
     }
-    crate::step_stats::finish()?;
+    progress.finish()?;
     if let Some(
         [
             (first_stage, first_velocity),

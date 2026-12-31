@@ -11,14 +11,25 @@ use std::path::{Path, PathBuf};
 
 const AREA: &str = "Geometry/2D Flow Areas/Area";
 
-/// A 2D plan whose one area has an impervious layer and no loss layer, and a gridded storm.
+/// The flow file of a plan without rain, and of one with a storm.
+const DRY: &str = "Precipitation Mode=Disable\r\n";
+const STORM: &str = "Precipitation Mode=Enable\r\n";
+
+/// The text of a HEC-RAS 6.6 plan with this 2D equation set: 0 is diffusion wave, 1 SWE-ELM.
+fn plan_text(equation: u8) -> String {
+    format!(
+        "Program Version=6.60\r\nGeom File=g01\r\nFlow File=u01\r\nUNET D2 Equation= {equation}\r\n"
+    )
+}
+
+/// A SWE-ELM plan without rain. `write_geometry` gives its one area an impervious layer and no
+/// loss layer.
 fn project(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fu-early-cli-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let plan = "Program Version=6.60\r\nGeom File=g01\r\nFlow File=u01\r\nUNET D2 Equation= 0\r\n";
-    std::fs::write(dir.join("M.p01"), plan).unwrap();
-    std::fs::write(dir.join("M.u01"), "Precipitation Mode=Disable\r\n").unwrap();
+    std::fs::write(dir.join("M.p01"), plan_text(1)).unwrap();
+    std::fs::write(dir.join("M.u01"), DRY).unwrap();
     std::fs::write(dir.join("M.g01"), "Geom Title=G\r\n").unwrap();
     dir
 }
@@ -76,11 +87,21 @@ fn a_refused_plan_exits_3_and_names_the_rule() {
     assert_eq!(refusals[0]["support"], "refused");
     assert!(refusals[0]["detail"].as_str().unwrap().starts_with("Area:"));
 
-    // HEC-RAS 7.0 leaves the layer out of a plan without rain, so its rules let the plan pass.
+    // The layer is left out of a SWE-ELM plan without rain under the 7.0 rules only.
     let (code, report, said) = check(&plan, &["--ruleset", "7.0"]);
     assert_eq!(code, Some(0), "{said}");
     assert_eq!(report["ruleset"], "hecras_7_0");
     assert_eq!(report["verdict"], "nothing_found");
+
+    // On diffusion wave the 6.6 rules leave it out as well, unless there is rain.
+    std::fs::write(&plan, plan_text(0)).unwrap();
+    for (flow, exit, verdict) in [(DRY, 0, "nothing_found"), (STORM, 3, "refused")] {
+        std::fs::write(dir.join("M.u01"), flow).unwrap();
+        let (code, report, said) = check(&plan, &[]);
+        assert_eq!(code, Some(exit), "{said}");
+        assert_eq!(report["ruleset"], "hecras_6_6");
+        assert_eq!(report["verdict"], verdict);
+    }
     let after = std::fs::read_dir(&dir).unwrap().count();
     assert_eq!(before, after, "nothing is written");
     std::fs::remove_dir_all(&dir).unwrap();

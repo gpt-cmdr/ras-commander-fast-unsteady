@@ -1635,6 +1635,10 @@ impl<'m> Engine<'m> {
         let slicing = crate::time_slice::enabled(m);
         let restart = m.restart_write.as_ref().and_then(|w| w.active());
         let mut clock = restart.map_or(0.0, |(_, start)| start);
+        let mut progress = fast_unsteady_results::bench_window::Progress::start(
+            (m.steps as i64).saturating_mul(p.dt_whole_s),
+        )
+        .map_err(Refusal::invalid)?;
         for s in 1..=m.steps {
             let capture = restart.is_some_and(|(steps, _)| steps.binary_search(&s).is_ok());
             let before = capture.then(|| (self.zold.clone(), self.qold.clone()));
@@ -1710,6 +1714,7 @@ impl<'m> Engine<'m> {
                 if slice < slices {
                     self.envelopes(&mut out, row, &mut env_init);
                 }
+                progress.step(t_h, step64);
             }
             if let Some((previous_z, previous_q)) = before {
                 let blocked = if out.restart_sliced.is_some() {
@@ -1803,6 +1808,7 @@ impl<'m> Engine<'m> {
                 t_bc,
             );
         }
+        progress.finish();
         for (index, inline) in out.inline_output.iter_mut().enumerate() {
             inline.breach_started_at = self.asm.inline[index].breach.started_at;
         }
@@ -2484,6 +2490,35 @@ mod nonfinite_tests {
         let refusal = engine.run().unwrap_err();
         assert_eq!(refusal.feature, "engine.nonfinite_solution");
         assert!(refusal.detail.contains("iteration 2"), "{}", refusal.detail);
+    }
+
+    #[test]
+    fn run_records_loop_phases_and_honors_capped_step_count() {
+        let mut full = model(false, false);
+        full.steps = 6;
+        full.outputs.hydro_stride = 1;
+        full.outputs.profile_stride = 1;
+        let _ = fast_unsteady_results::phases::take();
+        let session =
+            fast_unsteady_results::phases::enter(fast_unsteady_results::phases::Phase::Session);
+        let full_out = Engine::new(&full).run().unwrap();
+        drop(session);
+        let full_phases = fast_unsteady_results::phases::take();
+        assert!(full_phases.loop_timed, "{full_phases:?}");
+        assert_eq!(full_phases.steps, 6);
+        assert_eq!(full_out.wse.len(), 7 * NODES);
+
+        let mut capped = full;
+        capped.steps = 2;
+        let session =
+            fast_unsteady_results::phases::enter(fast_unsteady_results::phases::Phase::Session);
+        let capped_out = Engine::new(&capped).run().unwrap();
+        drop(session);
+        let capped_phases = fast_unsteady_results::phases::take();
+        assert!(capped_phases.loop_timed, "{capped_phases:?}");
+        assert_eq!(capped_phases.steps, 2);
+        assert_eq!(capped_out.wse.len(), 3 * NODES);
+        assert!(capped_out.wse.len() < full_out.wse.len());
     }
 }
 

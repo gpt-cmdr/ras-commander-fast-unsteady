@@ -1027,7 +1027,7 @@ impl PartialWorkspace {
                 if refreshed {
                     solver = None;
                 }
-                if inner == 1 && entry_residual.0 < tolerance {
+                if !step.strict_volume && inner == 1 && entry_residual.0 < tolerance {
                     break (maximum_volume_residual, entry_residual);
                 }
                 if maximum_depth.0 < tolerance {
@@ -2015,5 +2015,132 @@ pub(crate) mod tests {
         assert!(local_step_capped(&controls, 4, 1e-9));
         assert!(!local_step_capped(&controls, 4, 0.0));
         assert!(!local_step_capped(&controls, 3, 1.0));
+    }
+
+    /// Under `strict_volume`, the local partial-grid solver must NOT break out on the pre-solve
+    /// `inner == 1 && entry_residual.0 < tolerance` bypass when pass 0 overshoots a subgrid kink.
+    #[test]
+    fn strict_volume_partial_grid_rejects_pass0_entry_bypass() {
+        let n = 200;
+        let mesh = strip_of(n);
+        let mut pattern = CsrPattern {
+            n,
+            row_ptr: vec![0],
+            col_idx: Vec::new(),
+        };
+        let mut values = Vec::new();
+        let face_slots = vec![None; n + 1];
+        for cell in 0..n {
+            pattern.col_idx.push(cell);
+            values.push(1.0);
+            pattern.row_ptr.push(values.len());
+        }
+        let full = CsrMatrix { pattern, values };
+        let face_terms = vec![FaceTerm::Closed; n + 1];
+        let pressure = vec![
+            crate::dw::FacePressure {
+                factor: 0.0,
+                inverse_distance: 1.0,
+            };
+            n + 1
+        ];
+        let weights = vec![0.0; n + 1];
+        let mut workspace = PartialWorkspace::new(&mesh);
+        let before = vec![0.0; n];
+        let mut stage = vec![0.0; n];
+        stage[60] = 0.02; // seed the local grid around cell 60
+        let whole = CurrentGrid { cells: None };
+        let cells = workspace
+            .select(
+                &mesh,
+                &stage,
+                &before,
+                &before,
+                true,
+                0.01,
+                &whole,
+                &[],
+                &[],
+            )
+            .unwrap();
+        // Reset cell 60 to its dry bed (0.0) with a small inflow 0.0004 ft³ on a 1 ft² cell:
+        // pre-solve entry_residual = 0.0004 / max(0.05, 0.1 * 1.0) = 0.004 < volume_tolerance (0.005).
+        // Pass-0 step dz = 0.0004 / 0.05 = 0.008 < stage_tolerance (0.01), overshooting the 0.001 ft
+        // shelf to V = 0.00705 ft³ with post-solve residual 0.00665 > volume_tolerance (0.005).
+        stage[60] = 0.0;
+        let mut base_target = vec![0.0; n];
+        base_target[60] = 0.0004;
+        let beds = vec![0.0; n];
+        let storage = |cell: usize, z: f64| -> (f64, f64) {
+            if cell == 60 {
+                if z <= 0.0 {
+                    (0.0, 0.05)
+                } else if z <= 0.001 {
+                    (0.05 * z, 0.05)
+                } else {
+                    (0.000_05 + (z - 0.001), 1.0)
+                }
+            } else if z <= 0.0 {
+                (0.0, 1.0)
+            } else {
+                (z, 1.0)
+            }
+        };
+        let controls = StepControls {
+            seconds: 1.0,
+            theta: 1.0,
+            stage_tolerance: 0.01,
+            volume_tolerance: 0.005,
+            max_iterations: 20,
+            native_iteration_cap: false,
+            native_partial_structure_seeds: false,
+        };
+        let make_step = |strict_volume: bool| PartialStep {
+            mesh: &mesh,
+            active: CurrentGrid { cells: None },
+            beds: &beds,
+            face_slots: &face_slots,
+            full: &full,
+            stage_faces: &[],
+            prepared: PreparedFaces {
+                weights: &weights,
+                outer_stage_weights: &weights,
+                pressure: &pressure,
+            },
+            previous_stage: &before,
+            base_target: &base_target,
+            late_sources: None,
+            face_terms: &face_terms,
+            limits: &[],
+            transfers: None,
+            imposed: &[],
+            structures: &[],
+            controls,
+            solves_before: 0,
+            strict_volume,
+        };
+
+        // Default reproduces native entry-residual bypass after pass 0.
+        let native = workspace
+            .try_correction(&cells, make_step(false), &stage, storage, "amg-spd")
+            .unwrap()
+            .unwrap();
+        assert!(
+            (native.stage[60] - 0.008).abs() < 1e-6,
+            "default should reproduce pass-0 overshoot: z={}",
+            native.stage[60]
+        );
+
+        // `strict_volume` must reject the pass-0 overshoot and close cell 60's balance.
+        let strict = workspace
+            .try_correction(&cells, make_step(true), &stage, storage, "amg-spd")
+            .unwrap()
+            .unwrap();
+        let v60 = storage(60, strict.stage[60]).0;
+        assert!(
+            (v60 - 0.0004).abs() < 1e-9,
+            "strict_volume partial grid must close mass balance: V={v60}, z={}",
+            strict.stage[60]
+        );
     }
 }

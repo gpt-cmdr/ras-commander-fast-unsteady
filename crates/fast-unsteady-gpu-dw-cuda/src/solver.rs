@@ -244,6 +244,8 @@ pub struct GpuAmgStats {
     pub num_levels: i32,
     pub coarsest_n: i32,
     pub operator_complexity: f64,
+    /// Peak device VRAM bytes reported across hybrid GPU hierarchy setups.
+    pub peak_vram_used_bytes: u64,
     pub vram_dw: GpuVramDwStats,
 }
 
@@ -255,6 +257,7 @@ static STAT_CPU_DELEGATED: AtomicU64 = AtomicU64::new(0);
 static STAT_TOTAL_ITERS: AtomicU64 = AtomicU64::new(0);
 static STAT_GPU_SOLVE_NS: AtomicU64 = AtomicU64::new(0);
 static STAT_GPU_SETUP_NS: AtomicU64 = AtomicU64::new(0);
+static STAT_PEAK_VRAM_USED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Iterations-per-solve histogram; the last bucket counts every larger solve.
 static STAT_ITERS_HIST: Mutex<[u64; 2049]> = Mutex::new([0; 2049]);
 /// (levels, coarsest dimension, operator complexity) of the most recent GPU solve.
@@ -306,6 +309,9 @@ fn record_gpu_solve(info: &CudaSolveInfo, hierarchy: Option<CudaHierarchyStats>)
         let bucket = (info.iters.max(0) as usize).min(2048);
         STAT_ITERS_HIST.lock().unwrap()[bucket] += 1;
     }
+    if info.vram_used_bytes > 0 {
+        STAT_PEAK_VRAM_USED_BYTES.fetch_max(info.vram_used_bytes, Ordering::Relaxed);
+    }
     let coarsest_n = hierarchy.map_or(0, |h| h.coarsest_n);
     *STAT_HIERARCHY.lock().unwrap() = (info.num_levels, coarsest_n, info.operator_complexity);
 }
@@ -349,6 +355,7 @@ pub fn stats() -> GpuAmgStats {
         num_levels,
         coarsest_n,
         operator_complexity,
+        peak_vram_used_bytes: STAT_PEAK_VRAM_USED_BYTES.load(Ordering::Relaxed),
         vram_dw: vram_dw_stats(),
     }
 }

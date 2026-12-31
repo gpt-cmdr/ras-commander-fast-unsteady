@@ -574,10 +574,34 @@ impl Bundle {
                 sidecar_geometry_number: geometry_number.clone(),
             })
         } else {
+            let id = execution_sidecar.short_id.as_deref().unwrap_or_default();
+            let detail = if !execution_short_id_matches
+                && !id.is_empty()
+                && !plan.plan_short_id.is_empty()
+            {
+                let hint = match plan_geometry_number.as_deref() {
+                    Some(n) if !geometry_suffix_matches => {
+                        format!("This plan uses .g{n}. Remove --x or pass --x {n} to select .x{n}.")
+                    }
+                    Some(_) => format!(
+                        "Preparing plan {id:?} in HEC-RAS likely overwrote the shared file for \
+                         this geometry. Re-prepare this plan in HEC-RAS."
+                    ),
+                    None => "Check --x and the plan's geometry filename.".to_owned(),
+                };
+                format!(
+                    ".x{geometry_number} has short ID {id:?}, but this plan's short ID is {:?}. \
+                     {hint} The --x-from-sibling-plan flag permits reuse only if the geometry \
+                     and schematic checks pass. Any such run is unqualified.",
+                    plan.plan_short_id
+                )
+            } else {
+                id.to_owned()
+            };
             check(
                 "execution sidecar: plan short ID matches",
                 execution_short_id_matches,
-                execution_sidecar.short_id.clone().unwrap_or_default(),
+                detail,
             );
             None
         };

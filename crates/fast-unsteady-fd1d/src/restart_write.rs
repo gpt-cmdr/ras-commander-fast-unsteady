@@ -66,6 +66,18 @@ impl Model {
         };
         self.restart_write = plan(b, self, restart_start, true);
     }
+
+    /// Re-plans any restart write after [`Model::cap_window`] shortened `self.steps`.
+    pub(crate) fn replan_restart_write(&mut self, b: &Bundle) {
+        let Some((restart_start, midnight_2400)) = self
+            .restart_write
+            .as_ref()
+            .map(|w| (w.restart_start, w.midnight_2400))
+        else {
+            return;
+        };
+        self.restart_write = plan(b, self, restart_start, midnight_2400);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
