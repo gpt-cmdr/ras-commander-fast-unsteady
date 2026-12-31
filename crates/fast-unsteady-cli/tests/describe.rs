@@ -61,6 +61,11 @@ fn describe_advertises_all_route_progress_and_benchmark_primitives() {
     assert_eq!(out.status.code(), Some(0));
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
     assert_eq!(report["progress_schema"], "fast-unsteady-progress/v1");
+    assert_eq!(
+        report["progress_phases"],
+        serde_json::json!(["read", "setup", "solve", "write"])
+    );
+    assert_eq!(report["progress_heartbeat"], true);
 
     let routes: Vec<&str> = report["progress_routes"]
         .as_array()
@@ -89,6 +94,11 @@ fn describe_advertises_all_route_progress_and_benchmark_primitives() {
     let bench = &report["benchmark_primitives"];
     assert_eq!(bench["progress_schema"], "fast-unsteady-progress/v1");
     assert_eq!(bench["progress_all_routes"], true);
+    assert_eq!(
+        bench["progress_phases"],
+        serde_json::json!(["read", "setup", "solve", "write"])
+    );
+    assert_eq!(bench["progress_heartbeat"], true);
     assert_eq!(bench["stop_after_hours_flag"], "--stop-after-hours");
     assert_eq!(bench["stop_after_hours_all_routes"], true);
     assert_eq!(bench["solve_timings"], true);

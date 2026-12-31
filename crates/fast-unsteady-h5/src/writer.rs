@@ -718,6 +718,7 @@ fn encode_remaining(
     f: &File,
     pool: Option<&crate::CodecPool>,
     placed: &[Option<Index>],
+    progress: Option<&crate::WriteProgress>,
 ) -> Vec<Option<Vec<Chunk>>> {
     let mut jobs: Vec<(usize, usize)> = Vec::new();
     let mut raw = 0usize;
@@ -733,7 +734,11 @@ fn encode_remaining(
     }
     let one = |&(i, k): &(usize, usize)| {
         let d = &f.datasets[i];
-        chunk_at(d, d.storage.chunks.as_deref().unwrap(), k)
+        let chunk = chunk_at(d, d.storage.chunks.as_deref().unwrap(), k);
+        if let Some(p) = progress {
+            p.advance(1);
+        }
+        chunk
     };
     #[cfg(feature = "parallel")]
     let done: Vec<Chunk> = match pool {
@@ -850,10 +855,45 @@ pub fn encode(f: &File) -> Vec<u8> {
 /// Encodes a file to `w`, front to back. The stored chunks and contiguous values go straight
 /// from the image to `w`; no copy of the whole file is made.
 pub fn encode_to(f: &File, w: &mut impl std::io::Write) -> std::io::Result<()> {
-    encode_body(f, w, &[], 48, None)
+    encode_to_with_progress(f, w, None)
+}
+
+/// As [`encode_to`], updating `progress` atomically as chunks are compressed and datasets/chunks
+/// are written. Produces byte-identical output with or without `progress`.
+pub fn encode_to_with_progress(
+    f: &File,
+    w: &mut impl std::io::Write,
+    progress: Option<&crate::WriteProgress>,
+) -> std::io::Result<()> {
+    encode_body(f, w, &[], 48, None, progress)
 }
 
 pub(crate) type Index = Vec<(Vec<u64>, u32, u64)>;
+
+/// Exact count of chunk-compression and chunk/contiguous-dataset write work units in `encode_body`.
+fn write_progress_units(f: &File, placed: &[Option<Index>]) -> u64 {
+    let mut encode_jobs = 0u64;
+    let mut write_items = 0u64;
+    for (i, d) in f.datasets.iter().enumerate() {
+        if let Some(c) = d.storage.chunks.as_deref()
+            && d.shape.is_some()
+        {
+            if !placed.get(i).is_some_and(Option::is_some) {
+                match &d.raw_chunks {
+                    Some(raw) => write_items += raw.len() as u64,
+                    None => {
+                        let count = chunk_count(d, c) as u64;
+                        encode_jobs += count;
+                        write_items += count;
+                    }
+                }
+            }
+        } else if !d.data.is_empty() {
+            write_items += 1;
+        }
+    }
+    (encode_jobs + write_items).max(1)
+}
 
 /// With a staged prefix, raw data starts at 48 and the root follows the prefix.
 /// Write the body sequentially and return the superblock for the single backpatch.
@@ -863,6 +903,7 @@ pub(crate) fn encode_body(
     placed: &[Option<Index>],
     root_at: u64,
     superblock: Option<&mut [u8; 48]>,
+    progress: Option<&crate::WriteProgress>,
 ) -> std::io::Result<()> {
     // Global heap objects: one per DIMENSION_LIST element, holding a reference.
     let mut heap_objects: Vec<(usize, usize, usize)> = Vec::new(); // (dataset, attribute, element)
@@ -900,9 +941,13 @@ pub(crate) fn encode_body(
         }
     }
 
+    if let Some(p) = progress {
+        p.reset(write_progress_units(f, placed));
+    }
+
     // The data of each dataset: contiguous bytes, or its stored chunks (copied chunks of an
     // input file are used as they are, without decompressing and compressing them again).
-    let mut encoded = encode_remaining(f, crate::codec_pool().as_deref(), placed);
+    let mut encoded = encode_remaining(f, crate::codec_pool().as_deref(), placed, progress);
     let stored: Vec<Option<std::borrow::Cow<[Chunk]>>> = f
         .datasets
         .iter()
@@ -1220,11 +1265,19 @@ pub(crate) fn encode_body(
     };
     raw.sort_by_key(|(a, _)| *a);
     for (a, b) in raw {
+        let is_data = matches!(b, std::borrow::Cow::Borrowed(_));
         pad_to(w, &mut at, a)?;
         w.write_all(&b)?;
         at += b.len() as u64;
+        if is_data && let Some(p) = progress {
+            p.advance(1);
+        }
     }
-    pad_to(w, &mut at, eof)
+    pad_to(w, &mut at, eof)?;
+    if let Some(p) = progress {
+        p.finish();
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "parallel"))]
@@ -1249,7 +1302,7 @@ mod codec_pool_tests {
             datasets: vec![d],
             ..Default::default()
         };
-        let serial = encode_remaining(&f, None, &[]);
+        let serial = encode_remaining(&f, None, &[], None);
         assert_eq!(serial[0].as_ref().map(Vec::len), Some(32));
         for threads in [2, 3, 8] {
             let pool = rayon::ThreadPoolBuilder::new()
@@ -1257,7 +1310,7 @@ mod codec_pool_tests {
                 .build()
                 .unwrap();
             assert_eq!(
-                encode_remaining(&f, Some(&pool), &[]),
+                encode_remaining(&f, Some(&pool), &[], None),
                 serial,
                 "{threads} threads"
             );
@@ -1285,5 +1338,30 @@ mod shuffle_tests {
                 assert_eq!(&dst[n * width..], &src[n * width..]);
             }
         }
+    }
+
+    #[test]
+    fn encode_with_progress_matches_bytes_and_reaches_one() {
+        let values: Vec<f32> = (0..1024).map(|i| i as f32 * 0.5).collect();
+        let mut chunked =
+            crate::build::f32_dataset("Results/Chunked", &[16, 64], &values, Vec::new());
+        chunked.storage = super::Storage {
+            chunks: Some(vec![4, 64]),
+            deflate: Some(1),
+            shuffle: true,
+        };
+        let contig =
+            crate::build::f32_dataset("Results/Contig", &[4], &[1.0, 2.0, 3.0, 4.0], vec![]);
+        let file = super::File {
+            datasets: vec![chunked, contig],
+            ..Default::default()
+        };
+        let progress = crate::WriteProgress::new();
+        assert_eq!(progress.fraction(), None);
+        let mut with_progress = Vec::new();
+        super::encode_to_with_progress(&file, &mut with_progress, Some(&progress)).unwrap();
+        let without_progress = super::encode(&file);
+        assert_eq!(with_progress, without_progress);
+        assert_eq!(progress.fraction(), Some(1.0));
     }
 }

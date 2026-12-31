@@ -358,6 +358,7 @@ impl Prefix {
         streamed: &[Streamed],
         destination: &Path,
         overwrite_dest: bool,
+        progress: Option<&crate::WriteProgress>,
     ) -> Result<Metrics> {
         let mut expected: HashMap<&str, &Streamed> = HashMap::with_capacity(streamed.len());
         for s in streamed {
@@ -408,7 +409,14 @@ impl Prefix {
             )));
         }
         let mut block = [0; 48];
-        writer::encode_body(image, &mut self.file, &placed, self.at, Some(&mut block))?;
+        writer::encode_body(
+            image,
+            &mut self.file,
+            &placed,
+            self.at,
+            Some(&mut block),
+            progress,
+        )?;
         self.file.rewind()?;
         self.file.write_all(&block)?;
         self.file.flush()?;
@@ -583,7 +591,17 @@ impl Stage {
     /// Add the metadata, indexes and remaining results, then publish. Every series of
     /// `streamed` must be complete in the staging file and name a valueless dataset of `image`
     /// with the native one-row chunks; otherwise nothing is published.
-    pub fn finish(mut self, image: &File, streamed: &[Streamed]) -> Result<Metrics> {
+    pub fn finish(self, image: &File, streamed: &[Streamed]) -> Result<Metrics> {
+        self.finish_with_progress(image, streamed, None)
+    }
+
+    /// As [`Self::finish`], updating `progress` atomically during the final encode and write.
+    pub fn finish_with_progress(
+        mut self,
+        image: &File,
+        streamed: &[Streamed],
+        progress: Option<&crate::WriteProgress>,
+    ) -> Result<Metrics> {
         let started = Instant::now();
         self.end_rows();
         let mut prefix = self
@@ -593,7 +611,13 @@ impl Stage {
             .join()
             .map_err(|_| Error::new("HDF staging worker panicked"))??;
         prefix.metrics.drain_time = started.elapsed();
-        prefix.finish(image, streamed, &self.destination, self.overwrite_dest)
+        prefix.finish(
+            image,
+            streamed,
+            &self.destination,
+            self.overwrite_dest,
+            progress,
+        )
     }
 }
 

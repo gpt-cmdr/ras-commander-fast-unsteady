@@ -12,13 +12,13 @@
 #[path = "common/channel.rs"]
 mod channel;
 mod common;
-#[cfg(feature = "faer")]
+#[allow(dead_code)]
 #[path = "common/fv_channel.rs"]
 mod fv_channel;
 
 use fast_unsteady_bundle::hdf::H5;
 use fast_unsteady_h5::build::{
-    attr_f32, attr_i32, attr_str, compound_strings_dataset, f32_dataset,
+    attr_f32, attr_i32, attr_str, compound_strings_dataset, f32_dataset, i32_dataset,
 };
 use fast_unsteady_h5::{File, write_new};
 use serde_json::Value;
@@ -158,33 +158,115 @@ fn assert_computed_benchmark_fields(receipt: &Value, label: &str) {
     );
 }
 
-#[cfg(feature = "faer")]
 fn parse_progress_lines(stderr: &str) -> Vec<Value> {
-    stderr
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if !trimmed.starts_with('{') {
-                return None;
-            }
-            let parsed: Value = serde_json::from_str(trimmed).ok()?;
-            (parsed["schema"] == "fast-unsteady-progress/v1").then_some(parsed)
-        })
-        .collect()
+    let mut lines = Vec::new();
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(trimmed)
+            .unwrap_or_else(|e| panic!("torn or invalid JSON on stderr ({e}): {trimmed}"));
+        if parsed["schema"] == "fast-unsteady-progress/v1" {
+            lines.push(parsed);
+        }
+    }
+    lines
 }
 
-#[cfg(feature = "faer")]
+fn phase_rank(phase: &str) -> usize {
+    match phase {
+        "read" => 0,
+        "setup" => 1,
+        "solve" => 2,
+        "write" => 3,
+        other => panic!("unexpected progress phase {other:?}"),
+    }
+}
+
 fn assert_valid_progress_stream(stderr: &str, label: &str) {
     let lines = parse_progress_lines(stderr);
     assert!(
-        lines.len() >= 2,
-        "{label}: expected at least start + done progress lines on stderr, got {lines:?}\nstderr:\n{stderr}"
+        lines.len() >= 5,
+        "{label}: expected phased read/setup/solve/write progress lines on stderr, got {lines:?}\nstderr:\n{stderr}"
+    );
+    let mut seen_phases = [false; 4];
+    let mut prev_rank = 0usize;
+    let mut prev_wall = -1.0_f64;
+    let mut prev_write_frac = -1.0_f64;
+    for (idx, line) in lines.iter().enumerate() {
+        let phase = line["phase"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label}: line {idx} missing phase: {line}"));
+        let rank = phase_rank(phase);
+        assert!(
+            rank >= prev_rank,
+            "{label}: phase went backward from {} to {phase} at line {idx}: {line}",
+            ["read", "setup", "solve", "write"][prev_rank]
+        );
+        prev_rank = rank;
+        seen_phases[rank] = true;
+
+        let wall = line["wall_seconds"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{label}: line {idx} missing wall_seconds: {line}"));
+        assert!(
+            wall.is_finite() && wall >= 0.0 && wall >= prev_wall,
+            "{label}: non-monotonic wall_seconds ({wall} < {prev_wall}) at line {idx}: {line}"
+        );
+        prev_wall = wall;
+
+        if phase == "read" || phase == "setup" {
+            assert_eq!(line["steps"], 0, "{label}: {phase} line {idx}: {line}");
+            assert_eq!(
+                line["sim_hours"].as_f64(),
+                Some(0.0),
+                "{label}: {phase} line {idx}: {line}"
+            );
+        }
+        if phase != "setup" {
+            assert!(
+                line.get("warmup").is_none() || line["warmup"] == false,
+                "{label}: warmup outside setup on line {idx}: {line}"
+            );
+        }
+        if phase != "write" {
+            assert!(
+                line.get("write_fraction").is_none() || line["write_fraction"].is_null(),
+                "{label}: write_fraction outside write on line {idx}: {line}"
+            );
+        } else if let Some(frac) = line.get("write_fraction").and_then(Value::as_f64) {
+            assert!(
+                frac.is_finite() && (0.0..=1.0).contains(&frac) && frac >= prev_write_frac,
+                "{label}: invalid write_fraction {frac} (prev {prev_write_frac}) on line {idx}: {line}"
+            );
+            prev_write_frac = frac;
+        }
+        let is_last = idx + 1 == lines.len();
+        assert_eq!(
+            line["done"],
+            is_last,
+            "{label}: line {idx}/{} done mismatch: {line}",
+            lines.len()
+        );
+    }
+    assert_eq!(
+        seen_phases,
+        [true, true, true, true],
+        "{label}: expected all four phases [read, setup, solve, write], saw {seen_phases:?}\nlines={lines:?}"
     );
     let first = lines.first().unwrap();
     let last = lines.last().unwrap();
+    assert_eq!(first["phase"], "read", "{label}: first line {first}");
     assert_eq!(first["done"], false, "{label}: first line {first}");
     assert_eq!(first["steps"], 0, "{label}: first line {first}");
+    assert_eq!(last["phase"], "write", "{label}: last line {last}");
     assert_eq!(last["done"], true, "{label}: last line {last}");
+    assert_eq!(
+        last["write_fraction"].as_f64(),
+        Some(1.0),
+        "{label}: last line write_fraction == 1.0: {last}"
+    );
     assert!(
         last["steps"].as_u64().is_some_and(|n| n > 0),
         "{label}: last line steps > 0: {last}"
@@ -805,4 +887,722 @@ fn two_d_swe_elm_emits_uniform_timings_memory_progress_and_stop_after_hours() {
     assert_eq!(refused["output_written"], false);
     assert_eq!(refused["refusals"][0]["key"], EXCEEDS_KEY);
     assert!(!refused_out.exists(), "refused solve must not create HDF");
+}
+
+fn add_fd_plan_params(file: &mut File, warmup_steps: i32) {
+    if let Some((_, attrs)) = file
+        .group_attrs
+        .iter_mut()
+        .find(|(p, _)| p == "Plan Data/Plan Parameters")
+    {
+        let extra = [
+            attr_str("1D Methodology", "Finite Difference"),
+            attr_i32("1D-2D Number of Warmup Steps", warmup_steps),
+            attr_str("Pardiso Solver", "False"),
+            attr_f32("1D Flow Tolerance", 0.0),
+            attr_f32("1D Maximum Water Surface Error To Abort", 100.0),
+            attr_f32("1D Theta Warmup", 1.0),
+            attr_i32("1D Maximum Iterations Without Improvement", 0),
+            attr_f32("1D Storage Area Elevation Tolerance", 0.05),
+            attr_str("HDF Write Warmup", "False"),
+        ];
+        for attr in extra {
+            attrs.retain(|a| a.name != attr.name);
+            attrs.push(attr);
+        }
+    }
+}
+
+/// Synthetic computed 1D FD 3-section rectangular channel (derived from `fv_channel` with
+/// Finite Difference methodology and full 6x6 skyline arrays, plus configurable warm-up steps).
+fn write_synthetic_fd_channel(dir: &Path, warmup_steps: i32) -> PathBuf {
+    fv_channel::write_with(dir, |file| {
+        add_fd_plan_params(file, warmup_steps);
+        let pre = "Geometry/GeomPreprocess";
+        let sk = format!("{pre}/Skyline");
+        file.datasets.extend([
+            i32_dataset(&format!("{sk}/IROWZSA"), &[0], &[], vec![]),
+            i32_dataset(&format!("{sk}/IDIA"), &[6], &[1, 3, 7, 13, 21, 31], vec![]),
+            i32_dataset(&format!("{sk}/ILEFT"), &[6], &[0, 1, 2, 3, 4, 5], vec![]),
+            i32_dataset(&format!("{sk}/IHIGH"), &[6], &[0, 1, 2, 3, 4, 5], vec![]),
+            i32_dataset(&format!("{sk}/IRIGHT"), &[6], &[5, 4, 3, 2, 1, 0], vec![]),
+            i32_dataset(&format!("{sk}/ICSPRW"), &[6], &[1, 1, 1, 1, 1, 1], vec![]),
+            i32_dataset(&format!("{sk}/ICIDX"), &[2], &[1, 1], vec![]),
+            i32_dataset(&format!("{sk}/ICSP"), &[1], &[1], vec![]),
+            i32_dataset(
+                &format!("{pre}/NODE2ICS/NODE2IBC"),
+                &[3],
+                &[0, 0, 0],
+                vec![],
+            ),
+            i32_dataset(
+                &format!("{pre}/NODE2ICS/NODE2NRC"),
+                &[3],
+                &[0, 0, 0],
+                vec![],
+            ),
+        ]);
+    })
+}
+
+#[test]
+fn one_d_fd_computed_emits_phased_progress_with_warmup_and_handles_refusal_and_bad_out() {
+    let dir = std::env::temp_dir().join(format!("fu-progress-fd1d-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Computed 1D FD solve with 2 warm-up steps: full read -> setup (warmup:true) -> solve -> write.
+    let plan = write_synthetic_fd_channel(&dir.join("fd_plan"), 2);
+    let plan_s = plan.to_str().unwrap();
+    let out = dir.join("fd_out.hdf");
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "solve",
+            plan_s,
+            "--out",
+            out.to_str().unwrap(),
+            "--progress",
+        ],
+        &[],
+    );
+    assert!(
+        matches!(code, Some(0 | 4)),
+        "code={code:?}\n{stdout}\n{stderr}"
+    );
+    let receipt = parse_single_receipt(&stdout, &stderr);
+    assert_eq!(receipt["engine_report"]["engine"], "fd1d");
+    assert_eq!(receipt["engine_report"]["route"], "fd1d");
+    assert_valid_progress_stream(&stderr, "fd1d-computed");
+    let lines = parse_progress_lines(&stderr);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["phase"] == "setup" && l.get("warmup") == Some(&Value::Bool(true))),
+        "expected setup line with warmup:true for 1D FD warm-up: {lines:?}"
+    );
+
+    // 2. Placeholder 1D FD with `--progress`: read -> write (done: true), no fake setup/solve.
+    let ph_plan = write_synthetic_1d_bundle(&dir.join("ph_plan"));
+    let ph_out = dir.join("ph_out.hdf");
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "solve",
+            ph_plan.to_str().unwrap(),
+            "--out",
+            ph_out.to_str().unwrap(),
+            "--placeholder",
+            "--progress",
+        ],
+        &[],
+    );
+    assert!(matches!(code, Some(0 | 4)), "code={code:?}\n{stderr}");
+    let _ = parse_single_receipt(&stdout, &stderr);
+    let ph_lines = parse_progress_lines(&stderr);
+    assert!(ph_lines.len() >= 2, "{ph_lines:?}");
+    assert_eq!(ph_lines.first().unwrap()["phase"], "read");
+    assert_eq!(ph_lines.last().unwrap()["phase"], "write");
+    assert_eq!(ph_lines.last().unwrap()["done"], true);
+    assert_eq!(
+        ph_lines.last().unwrap()["write_fraction"].as_f64(),
+        Some(1.0)
+    );
+    assert!(
+        !ph_lines
+            .iter()
+            .any(|l| matches!(l["phase"].as_str(), Some("setup" | "solve"))),
+        "placeholder should not emit setup/solve lines: {ph_lines:?}"
+    );
+
+    // 3. Refused plan with `--progress`: clean exit 3, ONLY `read` lines (no `setup`/`solve`/`write`,
+    //    no `done: true`, no output file).
+    let refused_out = dir.join("refused.hdf");
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "solve",
+            plan_s,
+            "--out",
+            refused_out.to_str().unwrap(),
+            "--stop-after-hours",
+            "10.0",
+            "--progress",
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(3), "expected exit 3\n{stdout}\n{stderr}");
+    let refused = parse_single_receipt(&stdout, &stderr);
+    assert_eq!(refused["verdict"], "refused");
+    assert!(!refused_out.exists());
+    let ref_lines = parse_progress_lines(&stderr);
+    assert!(
+        !ref_lines.is_empty(),
+        "expected read progress line before refusal"
+    );
+    for line in &ref_lines {
+        assert_eq!(
+            line["phase"], "read",
+            "unexpected non-read line on refusal: {line}"
+        );
+        assert_eq!(
+            line["done"], false,
+            "refused run must not emit done:true: {line}"
+        );
+    }
+
+    // 4. Bad output path (missing parent directory): runs read -> setup -> solve -> write and fails
+    //    cleanly with exit 1, valid JSON lines up to failure, and NO `done: true`.
+    let bad_out = dir.join("missing_subdir").join("out.hdf");
+    let (code, _stdout, stderr) = run_cli(
+        &[
+            "solve",
+            plan_s,
+            "--out",
+            bad_out.to_str().unwrap(),
+            "--progress",
+        ],
+        &[],
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "expected exit 1 on missing output dir\n{stderr}"
+    );
+    assert!(!bad_out.exists());
+    let fail_lines = parse_progress_lines(&stderr);
+    assert!(
+        fail_lines.iter().any(|l| l["phase"] == "write"),
+        "expected progress up to write before I/O failure: {fail_lines:?}"
+    );
+    assert!(
+        fail_lines.iter().all(|l| l["done"] == false),
+        "failed run must never emit done:true: {fail_lines:?}"
+    );
+
+    // 5. Existing output path refuses before bundle open (exit 1, zero torn JSON, no done:true).
+    let (code, _stdout, stderr) = run_cli(
+        &[
+            "solve",
+            plan_s,
+            "--out",
+            out.to_str().unwrap(),
+            "--progress",
+        ],
+        &[],
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "expected exit 1 on existing output\n{stderr}"
+    );
+    let dup_lines = parse_progress_lines(&stderr);
+    assert!(
+        dup_lines.iter().all(|l| l["done"] == false),
+        "{dup_lines:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "faer")]
+#[test]
+fn progress_flag_is_bit_identical_and_marks_warmup_across_fv_dw_and_swe() {
+    use channel::{
+        PARAMETERS, SWE_KEY, Scratch, f32_attr, i32_attr, plan, set, swe, text, wave, write_plan,
+    };
+
+    let scratch = Scratch::new("progress-bit-identical");
+
+    // 1. 1D FV bit-for-bit invariance + warm-up marker.
+    let fv_plan = fv_channel::write_with(&scratch.path("fv_warm"), |file| {
+        if let Some((_, attrs)) = file
+            .group_attrs
+            .iter_mut()
+            .find(|(p, _)| p == "Plan Data/Plan Parameters")
+        {
+            attrs.retain(|a| a.name != "1D-2D Number of Warmup Steps");
+            attrs.push(attr_i32("1D-2D Number of Warmup Steps", 2));
+        }
+    });
+    let fv_plain = scratch.path("fv_plain.hdf");
+    let fv_prog = scratch.path("fv_prog.hdf");
+    for (out, with_prog) in [(&fv_plain, false), (&fv_prog, true)] {
+        let mut args = vec![
+            "solve",
+            text(&fv_plan),
+            "--out",
+            text(out),
+            "--solver",
+            "faer",
+            "--allow-unqualified-feature",
+            "solver.faer_fv_stage",
+        ];
+        if with_prog {
+            args.push("--progress");
+        }
+        let (code, stdout, stderr) = run_cli(&args, &[]);
+        assert!(
+            matches!(code, Some(0 | 4)),
+            "fv code={code:?}\n{stdout}\n{stderr}"
+        );
+        let _ = parse_single_receipt(&stdout, &stderr);
+        if with_prog {
+            assert_valid_progress_stream(&stderr, "fv1d-warm");
+            let lines = parse_progress_lines(&stderr);
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l["phase"] == "setup" && l.get("warmup") == Some(&Value::Bool(true))),
+                "expected warmup:true under setup for 1D FV: {lines:?}"
+            );
+        } else {
+            assert!(parse_progress_lines(&stderr).is_empty(), "{stderr}");
+        }
+    }
+    assert_eq!(
+        std::fs::read(&fv_plain).unwrap(),
+        std::fs::read(&fv_prog).unwrap(),
+        "1D FV output HDF must be bit-for-bit identical with vs without --progress"
+    );
+
+    // 2. 2D DW with warm-up: bit-for-bit invariance + warmup:true under setup.
+    let mut dw_file = plan(&wave(500.0));
+    set(
+        &mut dw_file,
+        PARAMETERS,
+        f32_attr("2D Initial Conditions Ramp Up Time (hrs)", &[0.05]),
+    );
+    set(
+        &mut dw_file,
+        PARAMETERS,
+        attr_i32("1D-2D Number of Warmup Steps", 2),
+    );
+    let dw_plan = write_plan(&scratch.path("dw_warm"), &dw_file);
+    let dw_plain = scratch.path("dw_plain.hdf");
+    let dw_prog = scratch.path("dw_prog.hdf");
+    for (out, with_prog) in [(&dw_plain, false), (&dw_prog, true)] {
+        let mut args = vec![
+            "solve",
+            text(&dw_plan),
+            "--out",
+            text(out),
+            "--solver",
+            "faer",
+            "--stop-after-hours",
+            "0.25",
+        ];
+        if with_prog {
+            args.push("--progress");
+        }
+        let (code, stdout, stderr) = run_cli(&args, &[]);
+        assert!(
+            matches!(code, Some(0 | 4)),
+            "dw code={code:?}\n{stdout}\n{stderr}"
+        );
+        let _ = parse_single_receipt(&stdout, &stderr);
+        if with_prog {
+            assert_valid_progress_stream(&stderr, "dw-warm");
+            let lines = parse_progress_lines(&stderr);
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l["phase"] == "setup" && l.get("warmup") == Some(&Value::Bool(true))),
+                "expected warmup:true under setup for 2D DW: {lines:?}"
+            );
+        } else {
+            assert!(parse_progress_lines(&stderr).is_empty(), "{stderr}");
+        }
+    }
+    assert_eq!(
+        std::fs::read(&dw_plain).unwrap(),
+        std::fs::read(&dw_prog).unwrap(),
+        "2D DW output HDF must be bit-for-bit identical with vs without --progress"
+    );
+
+    // 3. 2D SWE-ELM with warm-up: bit-for-bit invariance + warmup:true under setup.
+    let mut swe_file = plan(&wave(500.0));
+    swe(&mut swe_file);
+    set(
+        &mut swe_file,
+        PARAMETERS,
+        f32_attr("2D Initial Conditions Ramp Up Time (hrs)", &[0.05]),
+    );
+    set(
+        &mut swe_file,
+        PARAMETERS,
+        i32_attr("2D Number of Time Slices", &[1]),
+    );
+    let swe_plan = write_plan(&scratch.path("swe_warm"), &swe_file);
+    let swe_plain = scratch.path("swe_plain.hdf");
+    let swe_prog = scratch.path("swe_prog.hdf");
+    for (out, with_prog) in [(&swe_plain, false), (&swe_prog, true)] {
+        let mut args = vec![
+            "solve",
+            text(&swe_plan),
+            "--out",
+            text(out),
+            "--solver",
+            "faer",
+            "--allow-unqualified-feature",
+            SWE_KEY,
+            "--stop-after-hours",
+            "0.25",
+        ];
+        if with_prog {
+            args.push("--progress");
+        }
+        let (code, stdout, stderr) = run_cli(&args, &[]);
+        assert!(
+            matches!(code, Some(0 | 4)),
+            "swe code={code:?}\n{stdout}\n{stderr}"
+        );
+        let _ = parse_single_receipt(&stdout, &stderr);
+        if with_prog {
+            assert_valid_progress_stream(&stderr, "swe-warm");
+            let lines = parse_progress_lines(&stderr);
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l["phase"] == "setup" && l.get("warmup") == Some(&Value::Bool(true))),
+                "expected warmup:true under setup for 2D SWE-ELM: {lines:?}"
+            );
+        } else {
+            assert!(parse_progress_lines(&stderr).is_empty(), "{stderr}");
+        }
+    }
+    assert_eq!(
+        std::fs::read(&swe_plain).unwrap(),
+        std::fs::read(&swe_prog).unwrap(),
+        "2D SWE-ELM output HDF must be bit-for-bit identical with vs without --progress"
+    );
+}
+
+/// Synthetic coupled 1D FD + 2D DW plan (`1d_2d_direct_diffusion_wave`): the upstream end of a
+/// 3-section 1D FD reach connects directly to the downstream perimeter faces of the synthetic 2D
+/// channel mesh.
+#[cfg(feature = "faer")]
+fn write_synthetic_coupled_1d_2d(dir: &Path) -> PathBuf {
+    use channel::{INFORMATION, LONG, PARAMETERS, WIDE, f32_attr, i32_attr, plan, set, wave};
+
+    const RELEASE: &str = "HEC-RAS 7.0.2 October 2026";
+    let mut file = plan(&wave(40.0));
+    add_fd_plan_params(&mut file, 0);
+    set(&mut file, PARAMETERS, attr_str("2D Only", "False"));
+    set(
+        &mut file,
+        PARAMETERS,
+        attr_i32("1D-2D Maximum Iterations", 0),
+    );
+    set(
+        &mut file,
+        PARAMETERS,
+        attr_f32("1D-2D Flow Tolerance", 0.01),
+    );
+    set(
+        &mut file,
+        PARAMETERS,
+        attr_f32("1D-2D Minimum Flow Tolerance", 1.0),
+    );
+    set(
+        &mut file,
+        PARAMETERS,
+        attr_f32("1D-2D Water Surface Tolerance", 0.01),
+    );
+    set(
+        &mut file,
+        PARAMETERS,
+        attr_f32("1D Water Surface Elevation Tolerance", 0.0001),
+    );
+    set(&mut file, PARAMETERS, attr_i32("1D Maximum Iterations", 40));
+    set(
+        &mut file,
+        PARAMETERS,
+        attr_str("Friction Slope Average Method (XS)", "Average Conveyance"),
+    );
+    set(
+        &mut file,
+        INFORMATION,
+        attr_str("Simulation End Time", "01Jan2020 00:10:00"),
+    );
+    set(
+        &mut file,
+        INFORMATION,
+        attr_str("Computation Time Step Base", "30SEC"),
+    );
+    set(
+        &mut file,
+        INFORMATION,
+        attr_str("Base Output Interval", "5MIN"),
+    );
+
+    // Replace the mesh's Normal Depth outlet BC with the direct reach-end attachment.
+    file.datasets.retain(|d| {
+        d.name != "Geometry/GeomPreprocess/Reach Connections/ICSU"
+            && !d.name.contains("Normal Depths/2D: Mesh BCLine: Out")
+    });
+    // Rewrite BC lines table to list only `In` (the outlet faces now attach to the 1D reach).
+    let bc_lines_path = "Geometry/Boundary Condition Lines/Attributes";
+    file.datasets.retain(|d| d.name != bc_lines_path);
+    file.datasets.push(compound_strings_dataset(
+        bc_lines_path,
+        &[("Name", 16), ("SA-2D", 16), ("Type", 16)],
+        &[vec!["In".into(), "Mesh".into(), "External".into()]],
+    ));
+
+    // Attach 1D reach upstream end (RS 200) to the 2D mesh's downstream faces (across[LONG]).
+    // In `channel::plan`, across[i] has WIDE faces starting at i * WIDE:
+    // for LONG = 10, WIDE = 2, across[10] = [20, 21], points = [(10,0)=10, (10,1)=21, (10,2)=32].
+    let attach_faces: Vec<i32> = (0..WIDE).map(|j| (LONG * WIDE + j) as i32).collect();
+    let attach_points: Vec<i32> = (0..=WIDE).map(|j| (LONG + (LONG + 1) * j) as i32).collect();
+    let attach_fracs: Vec<f32> = (0..=WIDE).map(|j| j as f32 / WIDE as f32).collect();
+    file.group_attrs.push((
+        "Geometry/2D Flow Areas/Mesh/Reach Connections/Channel Reach 200".into(),
+        vec![
+            attr_str("River", "Channel"),
+            attr_str("Reach", "Reach"),
+            attr_str("River Station", "200"),
+            i32_attr("Face Indexes", &attach_faces),
+            i32_attr("Face Point Indexes", &attach_points),
+            f32_attr("Face Point Fraction Along XS", &attach_fracs),
+        ],
+    ));
+    file.datasets.push(compound_strings_dataset(
+        "Geometry/River Centerlines/Attributes",
+        &[
+            ("River Name", 16),
+            ("Reach Name", 16),
+            ("US Type", 16),
+            ("US Name", 16),
+            ("DS Type", 16),
+            ("DS Name", 16),
+        ],
+        &[vec![
+            "Channel".into(),
+            "Reach".into(),
+            "2D Flow Area".into(),
+            "Mesh".into(),
+            "External".into(),
+            String::new(),
+        ]],
+    ));
+
+    // 3-section rectangular channel matching the mesh outlet bed elevation (~97.0 ft).
+    let pre = "Geometry/GeomPreprocess";
+    let rc = format!("{pre}/Reach Connections");
+    let sk = format!("{pre}/Skyline");
+    let tables = "Geometry/Cross Sections/Property Tables";
+    file.group_attrs
+        .push((sk.clone(), vec![attr_i32("NROW", 6)]));
+    file.datasets.push(compound_strings_dataset(
+        "Geometry/Cross Sections/Attributes",
+        &[("River", 16), ("Reach", 16), ("RS", 8), ("Name", 16)],
+        &["200", "100", "0"].map(|rs| vec!["Channel".into(), "Reach".into(), rs.into(), "".into()]),
+    ));
+    file.datasets.push(compound_strings_dataset(
+        &format!("{pre}/Node Info/Node Attributes"),
+        &[
+            ("River", 16),
+            ("Reach", 16),
+            ("Station", 8),
+            ("Name", 16),
+            ("Type", 16),
+        ],
+        &["200", "100", "0"].map(|rs| {
+            vec![
+                "Channel".into(),
+                "Reach".into(),
+                rs.into(),
+                String::new(),
+                "Cross Section".into(),
+            ]
+        }),
+    ));
+    for (key, value) in [
+        ("ICSU", 1),
+        ("ICSD", 3),
+        ("IUSTYP", 5),
+        ("IDSTYP", 0),
+        ("NUCON", 1),
+        ("NDCON", 0),
+        ("NNUCON", 1),
+        ("NNDCON", 0),
+        ("IRUCON", -1),
+    ] {
+        file.datasets
+            .push(i32_dataset(&format!("{rc}/{key}"), &[1], &[value], vec![]));
+    }
+    file.datasets.push(i32_dataset(
+        &format!("{pre}/Storage Areas/NSAC"),
+        &[1],
+        &[1],
+        vec![],
+    ));
+    for key in ["QSIGNU", "QSIGND"] {
+        file.datasets
+            .push(f32_dataset(&format!("{rc}/{key}"), &[1], &[0.0], vec![]));
+    }
+    file.datasets.extend([
+        i32_dataset(
+            &format!("{pre}/NODE2ICS/ICS2NODE"),
+            &[3],
+            &[1, 2, 3],
+            vec![],
+        ),
+        i32_dataset(
+            &format!("{pre}/NODE2ICS/NODE2ICS"),
+            &[3],
+            &[1, 2, 3],
+            vec![],
+        ),
+        i32_dataset(
+            &format!("{pre}/NODE2ICS/NODE2IBC"),
+            &[3],
+            &[0, 0, 0],
+            vec![],
+        ),
+        i32_dataset(
+            &format!("{pre}/NODE2ICS/NODE2NRC"),
+            &[3],
+            &[0, 0, 0],
+            vec![],
+        ),
+        i32_dataset(&format!("{sk}/IROWZ"), &[3], &[2, 4, 6], vec![]),
+        i32_dataset(&format!("{sk}/IROWZSA"), &[1], &[0], vec![]),
+        i32_dataset(&format!("{sk}/IDIA"), &[6], &[1, 3, 7, 13, 21, 31], vec![]),
+        i32_dataset(&format!("{sk}/ILEFT"), &[6], &[0, 1, 2, 3, 4, 5], vec![]),
+        i32_dataset(&format!("{sk}/IHIGH"), &[6], &[0, 1, 2, 3, 4, 5], vec![]),
+        i32_dataset(&format!("{sk}/IRIGHT"), &[6], &[5, 4, 3, 2, 1, 0], vec![]),
+        i32_dataset(&format!("{sk}/ICSPRW"), &[6], &[1, 1, 1, 1, 1, 1], vec![]),
+        i32_dataset(&format!("{sk}/ICIDX"), &[2], &[1, 1], vec![]),
+        i32_dataset(&format!("{sk}/ICSP"), &[1], &[1], vec![]),
+    ]);
+    let bed = 97.0_f32;
+    for (key, v) in [
+        ("ZSTRT", bed + 1.0),
+        ("ZINC", 1.0),
+        ("ZMN", bed),
+        ("ELV", bed + 10.0),
+        ("Z_OB_Store", bed + 10.0),
+        ("Top of Pilot Channel", 3.4e38),
+        ("Priessman Elevation", 3.4e38),
+        ("SLGCH", 100.0),
+        ("SLGV", 100.0),
+    ] {
+        file.datasets.push(f32_dataset(
+            &format!("{pre}/XSEC Properties/{key}"),
+            &[3],
+            &[v; 3],
+            vec![],
+        ));
+    }
+    let rows: Vec<f32> = (0..=10)
+        .flat_map(|i| {
+            let depth = i as f32;
+            let mut row = [0.0; 23];
+            row[0] = bed + depth;
+            row[2] = 200.0 * depth;
+            row[11] = 200.0 + 2.0 * depth;
+            row[14] = 0.03;
+            row[8] = 1.486 / row[14] * row[2] * (row[2] / row[11]).powf(2.0 / 3.0);
+            row[16] = 200.0;
+            row[20] = 1.0;
+            row
+        })
+        .collect();
+    file.datasets.extend([
+        i32_dataset(
+            &format!("{tables}/XSEC Info"),
+            &[3, 3],
+            &[0, 11, 0, 11, 11, 0, 22, 11, 0],
+            vec![],
+        ),
+        f32_dataset(
+            &format!("{tables}/XSEC Value"),
+            &[33, 23],
+            &rows.repeat(3),
+            vec![],
+        ),
+        f32_dataset(
+            "Event Conditions/Unsteady/Boundary Conditions/Stage Hydrographs/Outlet",
+            &[2, 2],
+            &[0.0, bed + 2.0, 1.0, bed + 2.0],
+            vec![
+                attr_i32("Node Index", 3),
+                attr_str("River", "Channel"),
+                attr_str("Reach", "Reach"),
+                attr_str("RS", "0"),
+                attr_str("Data Type", "INST-VAL"),
+                attr_str("Interval", "Days"),
+            ],
+        ),
+    ]);
+
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join("Coupled.p01.tmp.hdf");
+    write_new(&file, &path).unwrap();
+    let boundary = format!(
+        "{RELEASE}\r\nInitial Conditions Flow Information\r\n1\r\n40 1\r\n\
+         Flow and Seasonal Roughness Flag (plan)\r\nF F\r\n2 0 0\r\n\
+         1 99.0 0\r\n3.1E+38\r\n1 1 0 0\r\n\
+         Project Title, Plan Title and Plan ShortID\r\nChannel\r\nChannel\r\nCHANNEL\r\n\
+         Job Control Information\r\n  Computation Interval  = 30SEC\r\n\
+         \x20 Instantaneous Profile = 5MIN\r\n  Hydrograph Interval   = 5MIN\r\n"
+    );
+    std::fs::write(dir.join("Coupled.b01"), boundary).unwrap();
+    let nodes = [200, 100, 0].map(|station| {
+        format!(
+            "NODE   1{:<16}{station:8}{:8}{:8}{:8}\n1 F\n4\n\
+             {x0:8}{top:8}{x0:8}{bed:8}{x1:8}{bed:8}{x1:8}{top:8}\n\
+             Section - XS Manning's/Roughness Data\n1 F F 0\n{x0:8}     .03\n\
+             {x0:8}{x0:8}{x0:8}{x0:8}       F       F{x0:8}{x1:8}       F       F{x0:8}{x0:8}{x0:8}{x0:8}\n\
+             0 0 F\n0 F\n      .5     .47      20\n",
+            "Channel",
+            100,
+            100,
+            100,
+            x0 = 0,
+            x1 = 200,
+            bed = 97,
+            top = 107,
+        )
+    });
+    let x = format!(
+        "{RELEASE}\nSection - Arrays Sizes\nCHANNEL\n 1 3\n\
+         Section - XS Data\n{}{}{}",
+        nodes[0], nodes[1], nodes[2]
+    );
+    std::fs::write(dir.join("Coupled.x01"), x).unwrap();
+    path
+}
+
+#[cfg(feature = "faer")]
+#[test]
+fn coupled_1d_2d_emits_phased_progress_in_order() {
+    use channel::{Scratch, text};
+
+    let scratch = Scratch::new("progress-coupled");
+    let plan = write_synthetic_coupled_1d_2d(&scratch.path("plan"));
+    let out = scratch.path("coupled.hdf");
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "solve",
+            text(&plan),
+            "--out",
+            text(&out),
+            "--solver",
+            "faer",
+            "--allow-unqualified-feature",
+            "geometry.direct_1d_2d_interface",
+            "--progress",
+        ],
+        &[],
+    );
+    assert!(
+        matches!(code, Some(0 | 4)),
+        "coupled code={code:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+    let receipt = parse_single_receipt(&stdout, &stderr);
+    assert_eq!(
+        receipt["engine_report"]["route"],
+        "1d_2d_direct_diffusion_wave"
+    );
+    assert_valid_progress_stream(&stderr, "coupled-1d-2d");
 }

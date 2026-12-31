@@ -119,6 +119,7 @@ impl<'m> ConnectionStepper<'m> {
             return Err("two-mesh routing requires a fixed clock without precipitation".into());
         }
         let steps = model.connection_warmup_steps;
+        let warmup_guard = (steps > 0).then(crate::bench_window::enter_warmup);
         for step in 1..=steps {
             let fraction = warmup_outflow_fraction(steps - step, steps);
             let (flows, exchanges) = link_flows(
@@ -185,6 +186,7 @@ impl<'m> ConnectionStepper<'m> {
                 }
             }
         }
+        drop(warmup_guard);
         for run in runs.iter_mut() {
             run.finish_start(hydrograph);
         }

@@ -3170,8 +3170,9 @@ impl Model {
             .as_ref()
             .filter(|_| self.ruleset == RuleSet::Hecras66 && connection_steps > 0)
             .map(RegionRun::start);
-        for step in crate::step_stats::first_warmup_step(area_steps, run.state.stage.len())..=steps
-        {
+        let first_warmup = crate::step_stats::first_warmup_step(area_steps, run.state.stage.len());
+        let warmup_guard = (first_warmup <= steps).then(crate::bench_window::enter_warmup);
+        for step in first_warmup..=steps {
             run.last_step_seconds = warm_step_seconds;
             let weight = ramp_weight(step, warm_step_seconds, ramp_hours);
             if step == area_steps + 1 && run.warmup.is_some() {
@@ -3259,6 +3260,7 @@ impl Model {
                 run.record_starting_state(0, true);
             }
         }
+        drop(warmup_guard);
         run.same_mesh_fraction = 1.0;
         run.area_ramp = false;
         run.warm_steps = steps;

@@ -21,6 +21,57 @@ pub mod writer;
 pub use writer::{Attr, Dataset, File, H5Type, Storage, Values};
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Lock-free atomic progress counter for HDF5 dataset/chunk encoding and writing.
+///
+/// Tracks exact completed and total work units (chunk compressions plus chunk/contiguous writes)
+/// so a progress heartbeat can report `write_fraction` in `0.0..=1.0` without locking, guessing,
+/// or altering output bytes.
+#[derive(Debug, Default)]
+pub struct WriteProgress {
+    done: AtomicU64,
+    total: AtomicU64,
+}
+
+impl WriteProgress {
+    /// Creates an uninitialized counter (`fraction()` returns `None` until [`reset`](Self::reset)).
+    pub const fn new() -> Self {
+        Self {
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+        }
+    }
+
+    /// Initializes the counter for a new write of `total` exact work units.
+    pub fn reset(&self, total: u64) {
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Release);
+    }
+
+    /// Advances completed work units by `delta`.
+    pub fn advance(&self, delta: u64) {
+        self.done.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Marks the active write complete (`fraction() == Some(1.0)` when initialized).
+    pub fn finish(&self) {
+        let total = self.total.load(Ordering::Acquire);
+        if total > 0 {
+            self.done.store(total, Ordering::Release);
+        }
+    }
+
+    /// Returns the exact completed fraction in `0.0..=1.0`, or `None` before any total is known.
+    pub fn fraction(&self) -> Option<f64> {
+        let total = self.total.load(Ordering::Acquire);
+        if total == 0 {
+            return None;
+        }
+        let done = self.done.load(Ordering::Relaxed).min(total);
+        Some(done as f64 / total as f64)
+    }
+}
 
 /// An HDF5 read or write failure, with the object it concerns in the message.
 #[derive(Debug)]
@@ -167,17 +218,39 @@ const WRITE_BUFFER_BYTES: usize = 4 << 20;
 /// sibling temporary file first and renamed into place, so a failed write never leaves a partial
 /// file at `path`. They are written as they are encoded: no copy of the whole file is held.
 pub fn write_new(image: &File, path: &std::path::Path) -> Result<()> {
-    write_impl(image, path, false)
+    write_impl(image, path, false, None)
+}
+
+/// As [`write_new`], updating `progress` atomically as chunks are compressed and written.
+pub fn write_new_with_progress(
+    image: &File,
+    path: &std::path::Path,
+    progress: Option<&WriteProgress>,
+) -> Result<()> {
+    write_impl(image, path, false, progress)
 }
 
 /// As [`write_new`], but atomically replaces `path` when it already exists (for `--in-place`).
 pub fn write_replace(image: &File, path: &std::path::Path) -> Result<()> {
-    write_impl(image, path, true)
+    write_impl(image, path, true, None)
 }
 
-fn write_impl(image: &File, path: &std::path::Path, overwrite: bool) -> Result<()> {
+/// As [`write_replace`], updating `progress` atomically as chunks are compressed and written.
+pub fn write_replace_with_progress(
+    image: &File,
+    path: &std::path::Path,
+    progress: Option<&WriteProgress>,
+) -> Result<()> {
+    write_impl(image, path, true, progress)
+}
+
+fn write_impl(
+    image: &File,
+    path: &std::path::Path,
+    overwrite: bool,
+    progress: Option<&WriteProgress>,
+) -> Result<()> {
     use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
     if !overwrite && path.exists() {
         return Err(Error::new(format!(
             "refusing to overwrite existing file {}",
@@ -200,7 +273,7 @@ fn write_impl(image: &File, path: &std::path::Path, overwrite: bool) -> Result<(
     // does not sync either. The staging-then-rename still keeps a failed or interrupted
     // write from leaving a partial file at `path`.
     let mut f = std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, f);
-    let written = writer::encode_to(image, &mut f).and_then(|()| f.flush());
+    let written = writer::encode_to_with_progress(image, &mut f, progress).and_then(|()| f.flush());
     drop(f);
     if let Err(e) = written {
         // A refused or failed encode leaves no staging file either.

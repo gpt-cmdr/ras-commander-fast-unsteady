@@ -833,6 +833,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     let ramp_weight = |step: usize| crate::model::ramp_weight(step, warm.seconds, ramp_hours);
     let mut first_step =
         crate::step_stats::first_warmup_step(area_warmup, engine.state().stage.len());
+    let warmup_guard = (first_step <= steps).then(crate::bench_window::enter_warmup);
     let mut warmup = None;
     if switches.warmup_fork
         && warm_rain.is_none()
@@ -992,6 +993,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
         }
     }
 
+    drop(warmup_guard);
     #[cfg(feature = "gpu-amg")]
     engine.sync_state()?;
     engine.set_weir_fraction(1.0);

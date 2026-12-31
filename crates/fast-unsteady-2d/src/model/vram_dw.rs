@@ -2768,8 +2768,9 @@ impl Model {
         let mut warm_withdrew = false;
         let mut warm_discharge: Vec<f64> = Vec::new();
 
-        for step in crate::step_stats::first_warmup_step(area_steps, state.stage.len())..=warm_steps
-        {
+        let first_warmup = crate::step_stats::first_warmup_step(area_steps, state.stage.len());
+        let warmup_guard = (first_warmup <= warm_steps).then(crate::bench_window::enter_warmup);
+        for step in first_warmup..=warm_steps {
             last_step_seconds = setup.warm_step_seconds;
             let weight = if ramp_hours > 0.0 {
                 let elapsed_hours = step as f64 * setup.warm_step_seconds / 3600.0;
@@ -2893,6 +2894,7 @@ impl Model {
                 record_starting_state(area, &forcing, &state, summary, index, true);
             }
         }
+        drop(warmup_guard);
         if let Some(links) = &mut connections {
             links.fraction = 1.0;
         }
@@ -3814,8 +3816,9 @@ impl Model {
         // after the loop restores the host forcing state the records read.
         let mut last_weight = 1.0_f32;
         let mut warm_withdrew = false;
-        for step in crate::step_stats::first_warmup_step(area_steps, state.stage.len())..=warm_steps
-        {
+        let first_warmup = crate::step_stats::first_warmup_step(area_steps, state.stage.len());
+        let warmup_guard = (first_warmup <= warm_steps).then(crate::bench_window::enter_warmup);
+        for step in first_warmup..=warm_steps {
             last_step_seconds = warm_step;
             let weight = if ramp_hours > 0.0 {
                 let elapsed_hours = step as f64 * warm_step / 3600.0;
@@ -3949,6 +3952,7 @@ impl Model {
                 record_starting_state(area, &forcing, &state, summary, step - area_steps, true);
             }
         }
+        drop(warmup_guard);
         if let Some(links) = &mut connections {
             links.fraction = 1.0;
         }
