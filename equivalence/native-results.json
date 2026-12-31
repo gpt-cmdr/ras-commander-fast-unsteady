@@ -5408,6 +5408,37 @@
     }
    ],
    "note": "10 one-core HEC-RAS 7.0.2 results, held: every plan of the row that is counted."
+  },
+  {
+   "row": 305,
+   "project": "Chippewa_2D (sediment-off derivative, percent impervious alone, no precipitation; 6.6 rule set)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "2e6aa8da5e69ce637470a88c71c124d95b2696b46e5dcbc5176a1e7a97e6367d",
+     "label": "fixed_pi",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "bb92a3e5942bba7fbe82151b0f38d2414b64f475b05456d4d3b1ae02c1620cb9",
+     "label": "courant_pi",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "8a13d3774f7a11c0f4535b94dffa3ca378cba535fcdfc42c10e2295052747a7f",
+     "label": "fixed_no",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "8b70726148286250b8d3c62d836f64aab8d4bae20ddbb4a5152555542df266a7",
+     "label": "courant_no",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "Four one-core HEC-RAS 6.6 results, held: with the layer (pi) and without it (no), on the fixed step and on Courant steps."
   }
  ]
 }

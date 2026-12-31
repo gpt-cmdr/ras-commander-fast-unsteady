@@ -2322,9 +2322,9 @@ fn curve_number_without_precipitation_admitted(
 
 /// Whether [`admitted::IMPERVIOUS_WITHOUT_LOSS_OR_PRECIPITATION`] leaves `layer` out of the loss
 /// checks of a plan without precipitation input: a percent-impervious layer of exactly its native
-/// members and no infiltration layer in that area, in a HEC-RAS 7.0 2D-only plan with one
-/// diffusion-wave or SWE-ELM area, on a fixed or a Courant step. The caller has established that
-/// the plan has no precipitation input.
+/// members and no infiltration layer in that area, in a 2D-only plan with one diffusion-wave area
+/// (or, under the HEC-RAS 7.0 rule set, one SWE-ELM area), on a fixed or a Courant step. The
+/// caller has established that the plan has no precipitation input.
 fn impervious_without_loss_admitted(
     layer: &AreaInfiltration,
     context: &InfiltrationContext,
@@ -2342,8 +2342,14 @@ fn impervious_without_loss_admitted(
         && context.two_d_only
         && context.areas == 1
         && !context.rain
-        && matches!(equations, [e] if e == "Diffusion Wave" || e == "SWE-ELM")
-        && ruleset == Some(RuleSet::Hecras70)
+        && match ruleset {
+            Some(RuleSet::Hecras70) => {
+                matches!(equations, [e] if e == "Diffusion Wave" || e == "SWE-ELM")
+            }
+            // Graded against HEC-RAS 6.6 on Chippewa_2D p02 (docs/2d-infiltration.md).
+            Some(RuleSet::Hecras66) => matches!(equations, [e] if e == "Diffusion Wave"),
+            None => false,
+        }
 }
 
 /// The plan scope in which gridded rainfall and Courant-controlled stepping can be admitted by
@@ -2374,9 +2380,11 @@ pub mod admitted {
     /// no precipitation input of any kind (the scope of [`CURVE_NUMBER_WITHOUT_PRECIPITATION`]).
     /// Without a loss layer and without rain the layer has nothing to act on: on Millstone River
     /// at Blackwells Mills p08 (SWE-ELM, one core, the first 0.5 h) all 164 result datasets are
-    /// bitwise between the HEC-RAS 7.0.2 native with the layer and the native without it. The
-    /// engine never reads the layer without rain. See docs/2d-infiltration.md ("Percent
-    /// impervious without a loss layer").
+    /// bitwise between the HEC-RAS 7.0.2 native with the layer and the native without it. Under
+    /// the 6.6 rule set the diffusion-wave form only: on Chippewa_2D p02 (one core, 4 h) all 84
+    /// result datasets on a fixed step and all 123 on Courant steps are bitwise between the two
+    /// HEC-RAS 6.6 natives. The engine never reads the layer without rain. See
+    /// docs/2d-infiltration.md ("Percent impervious without a loss layer").
     pub const IMPERVIOUS_WITHOUT_LOSS_OR_PRECIPITATION: bool = true;
     /// Gridded rainfall with Courant-controlled stepping, no infiltration layer.
     pub const RAIN_COURANT: bool = true;
@@ -5291,9 +5299,10 @@ mod tests {
     }
 
     /// Without precipitation input the native percent-impervious layer with no loss layer beside
-    /// it is left out of the loss checks in the same form (Millstone River p08). A loss layer
-    /// beside it, another member list, rain, 1D reaches, a second area, another equation set and
-    /// the 6.6 rule set keep it in the checks.
+    /// it is left out of the loss checks in the same form (Millstone River p08 under 7.0,
+    /// Chippewa_2D p02 under 6.6). A loss layer beside it, another member list, rain, 1D reaches,
+    /// a second area, another equation set, SWE-ELM under the 6.6 rule set and a plan without a
+    /// rule set keep it in the checks.
     #[test]
     fn a_percent_impervious_layer_without_loss_or_precipitation_is_inert_only_in_its_form() {
         let dry = InfiltrationContext {
@@ -5343,12 +5352,20 @@ mod tests {
         let two = InfiltrationContext { areas: 2, ..dry };
         assert!(!admitted(&alone, &two, &dw));
         assert!(!admitted(&alone, &dry, &["SWE-LIA".to_string()]));
-        assert!(!impervious_without_loss_admitted(
-            &alone,
-            &dry,
-            &dw,
-            Some(RuleSet::Hecras66)
-        ));
+        // Under the 6.6 rule set the diffusion-wave form only.
+        let v66 = |layer: &AreaInfiltration, context: &InfiltrationContext, eq: &[String]| {
+            impervious_without_loss_admitted(layer, context, eq, Some(RuleSet::Hecras66))
+        };
+        assert!(v66(&alone, &dry, &dw));
+        assert!(v66(&alone, &courant, &dw));
+        assert!(!v66(&alone, &dry, &swe));
+        assert!(!v66(&alone, &dry, &["SWE-LIA".to_string()]));
+        assert!(!v66(&alone, &QUALIFIED, &dw), "rain");
+        assert!(!v66(&beside, &dry, &dw), "loss layer beside it");
+        assert!(!v66(&odd, &dry, &dw));
+        assert!(!v66(&alone, &coupled, &dw));
+        assert!(!v66(&alone, &two, &dw));
+        assert!(!impervious_without_loss_admitted(&alone, &dry, &dw, None));
         // Outside the form the old refusal stands.
         assert_eq!(keys(&[alone], &dry), [PERCENT_IMPERVIOUS]);
     }

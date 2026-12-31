@@ -578,15 +578,19 @@ mod tests {
             let keys = early.refusals.iter().map(|r| r.key.to_string());
             keys.collect::<Vec<_>>()
         };
-        // An impervious layer alone, as in the full check: inert on a dry plan under 7.0 only.
+        // An impervious layer alone, as in the full check: inert on a dry plan, under 6.6 on
+        // diffusion wave only.
         let mut covered = areas(&["Area"]);
         layer(&mut covered, "Area", COVERED, &["Percent Impervious"]);
-        for (name, flow, rules, refused) in [
-            ("dry66", "", Hecras66, true),
-            ("dry70", "", Hecras70, false),
-            ("rain70", RAIN, Hecras70, true),
+        for (name, plan, flow, rules, refused) in [
+            ("dry66", DIFFUSION_WAVE, "", Hecras66, false),
+            ("dry66-swe", SWE_ELM, "", Hecras66, true),
+            ("rain66", DIFFUSION_WAVE, RAIN, Hecras66, true),
+            ("dry70", DIFFUSION_WAVE, "", Hecras70, false),
+            ("dry70-swe", SWE_ELM, "", Hecras70, false),
+            ("rain70", DIFFUSION_WAVE, RAIN, Hecras70, true),
         ] {
-            let found = keys_of(name, DIFFUSION_WAVE, flow, &covered, rules);
+            let found = keys_of(name, plan, flow, &covered, rules);
             assert_eq!(found == [PERCENT_IMPERVIOUS], refused, "{name}: {found:?}");
             assert_eq!(found.is_empty(), !refused, "{name}: {found:?}");
         }

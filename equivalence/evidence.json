@@ -4254,5 +4254,19 @@
   "hec_version": "7.0.2",
   "evidence": "docs/2d-rain-adaptive.md",
   "as_of": "2026-12-31"
+ },
+ {
+  "row": 305,
+  "source": "HEC",
+  "project": "Chippewa_2D (sediment-off derivative, percent impervious alone, no precipitation; 6.6 rule set)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Percent-impervious layer of exactly its three native members (126 cells at 0, 4 at 100, 224 between) with no infiltration layer and no precipitation, 2D diffusion wave, 4 h, admitted by default under the 6.6 rule set (route::admitted::IMPERVIOUS_WITHOUT_LOSS_OR_PRECIPITATION). Native against native, one-core HEC-RAS 6.6 on Windows run through RAS Commander: with the layer and without it, 84/84 result datasets bitwise on the fixed 2 min step and 123/123 on Courant steps (1.5 / 0.45). Engine with faer, one thread, Windows, Rust math library, against the native with the layer, harness/compare.py: fixed L2 60/84 datasets bitwise, water surface 6.1e-05 ft, 0 of 354 cells over 0.01 ft (99.99th percentile 6.1e-05 ft), flow 1.09e-07 relative, volume gap 1.17e-09 percent; Courant L2 79/123 datasets bitwise, water surface 6.1e-05 ft, 0 of 354 cells over 0.01 ft (99.99th percentile 6.1e-05 ft), flow 1.09e-07 relative, volume gap 1.84e-09 percent; 0 wet/dry disagreements. The engine's results with and without the layer are bitwise equal, and the plans without it have the same grades. Run times on one Windows workstation in use: HEC-RAS 1.4 to 3.2 s, engine 0.03 to 0.1 s.",
+  "hec_version": "6.6",
+  "evidence": "docs/2d-infiltration.md#percent-impervious-without-a-loss-layer",
+  "as_of": "2026-12-31"
  }
 ]
