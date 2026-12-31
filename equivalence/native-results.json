@@ -4847,6 +4847,231 @@
     }
    ],
    "note": "Reference output digest matched the retained PERF-1 comparison."
+  },
+  {
+   "row": 282,
+   "project": "BaldEagle (Sayers Dam as an ungated weir equation, 72 h, derived)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "2331bafe5b13d9a4d65913b9b64e6346023205e4b54942199b7c1c0ec97dbe2d",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 7.0.2 result, held."
+  },
+  {
+   "row": 283,
+   "project": "BaldEagle (Sayers Dam as an ungated weir equation, Courant steps, 14 h, 1 cfs more inflow, derived)",
+   "plan": "p05",
+   "geom": "g03",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "dac24bf4d18218732a2e388308326f18ebf1d2081bacaac81ae8d0803e6db383",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "106c46dfedb25893f77daff88e44f00a41451abf5797d94b6ab7544c0951aea5",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "56d76cc289da75927dbf038a41e0f56f21ebcaaff25697872b00b62631032e4d",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS 7.0.2 results, held: 1 cfs more inflow, then stock inflow for 14 h and 24 h."
+  },
+  {
+   "row": 284,
+   "project": "Chippewa_2D (ungated connection, Courant steps, rain hydrograph, curve number, percent impervious, derived)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "4e195440f4d7fefc2bbb9d5a0efbbd72aea8ac1448efc557b165d9ba19557c98",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "10b595382ce1bf746334d4e0a2cc4b92959e33c935b8dbe0507532001622e1ee",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "7b94cda0353ff323e5f93bb95b1716a8b3a7300c7319ba21087cc072b80f5b12",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "4a56b43be8090253564c0e87e608430554638f69edba12be88b5273fa1128648",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "372acb80bc1cc4ed8f73f088a89c9c7882ef5e86ed5643dd4bc9e45246a42cce",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "c22138a2bfc7dcf05561d8d074f71b9ce2982b94e75972eeaa57e53169826486",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "b0efd85b9f7cc77e8e453c3abbadaefdd098332c9a27e410168c7e2f47b31254",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "f7a0dbc0183958e1c50bfa8cde8388af190641fdbcd15e7628ce215584e549f6",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "bc39d13420908c000ce0ac7a2840644e0b16e45237167cefb6b900712bd48800",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "c8a9dea23cb673500a1e37858a7eb839c67e9d22e6e4e5bf127c67b86c07d15b",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "6eff0144aa2d2f676d59de8f07a42e99a8963a4a6776f624b21c9ac5b3f8ecac",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "945a6e8c3761882f2d956ca4eb0c346bd12f39beaa6d2de92f4fb38311ce9f78",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "5fd8f990faa8721443627911874c7e9531adfddfa9c4ed52db963b254477837c",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "be881a1f160203b83ea227f4bad8f6e97a80e6953d2e7483e90607674405ad02",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "ed316f0a49f72ffb6c3acf7bc6abb717417d265d42ecd134d5104dacfb56bd8c",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "afd7fb57555f3c5229f297375d789e6c34d07b03d4b41bf6e4d41f5526294854",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "e0552e0257aa369caa5c94f09ee8fc10e70ecf2d98df59a914d964f508a57a72",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "67f48e78da3007e700a28c002bae2651c87c66bdca435439f248fd57c388f6fd",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "229f895261a3f5e56d9bf9ff9bb77d1c4865e215cb853ea6b01ba7f429abf565",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "0897a8851076d84e6776deb4ad56555098b3ee7cb3ce9b639ce3836761e8093b",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "2beb52655fe14ec090881803d1b5e3a57a387510646889ab7efac9b4ee3211bf",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "fa1f2faf3bb42242f6349c4bbcbe991557bdc75c1bf7edfbaf659fab73262f81",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "dc7d50bed902f78bc7e18f44e494a527671f380fd2199a3ac97f2e9ac5e0bd9c",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "259bfb974a9f7b00b70b72bfdafc117040f1d8213a25783fe1d9dbf20e2fb5d5",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "2794a60ef9a5767ac1f435718c91fc74c0d7d41b95b28183d33b0d27e40f9501",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "f7a03e9b4a74e735f5e324b343c1eedffa9119ad39708d35b6fd277ec5a90b7c",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "5e9992da7ee8e6469209e32f97cfa3514af52329992d87838bbb4b33f77beb9c",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "0049c7eda3c40c2975439082a84bbb57a046f1f05d23f2ae697c6dc5499b6e7b",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "a4aa63d0051e1f929febedbab26c8ab38b6fb688089514816cf18c4eb8fc1f2c",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "b66b3f5cdfc0fb6d003b4659c9ca73e10c9554e3018a5e53d82ea67197d428a5",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "d0708aaa2cec1070272fa85be030a98057fa20e1b6aeec4437ec8cd5fccd6815",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "41d9938f6608244651ab17240aca42cc5fab571a4fcd3e33476cb5b4644076e3",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "2c43a7269c07ca2dfd7dac0c77a4da5713effe0fc30ae7bdd228aaf4916d1a02",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "b9de936b30f4e0ec11eaa7c1f575cfff51636689e57996e6343d55555cfcc1f4",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "51009f4f6631867823f0be9eb361fed65f4e629fb7fe977b884e213088de3606",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "a91d4954fb830326671fcd5405c1c22a2c3890edfa9aef32b4232b82b8ffbfb6",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "0cca6e91260b7fd6fc352cee2dd34c2d7bce73052dddb4503b73104a2892084e",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "6cdb2fd7d690a1e3aec5d7688a1af48c0275fcbe3a3427da2304731737d7ad5d",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "45c86012d83077286188b93a1ed69eef9900e35037bc1f95d04435715e20cf7a",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "510fc5d023b91061ac2bbda81d69b9a2b6bb1accbefe39f2202d783e372e27bc",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "28687e0a70897c6a8775e798fb260586a3d8da430db10535f43e587afcfdf514",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "b08b6031b35429440a66b707def79bc0f4ef2b9ee5cde6b65cf6f216ea91f4c7",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "94ecab99c7a362a9ed2b65e5010fae7b6b92f10032f78c49abb27764a61e8b63",
+     "tie": "credited_report"
+    },
+    {
+     "sha256": "58490b4b9148cd9c6768bffb20645b495301374321c84e3e51b56cb2598c8b2b",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "44 one-core HEC-RAS 7.0.2 results, held: every plan of the row without a drowned crest."
   }
  ]
 }

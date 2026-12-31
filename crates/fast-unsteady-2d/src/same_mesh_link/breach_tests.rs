@@ -44,10 +44,13 @@ fn piping_step_at(gated: bool, fraction: f32, end: &[f64; 4]) -> (Vec<Transfer>,
         area: &area,
         beds: &beds,
         start: &STAGE,
+        before: &STAGE,
         hour: 1.0,
         last: Default::default(),
         tolerance: None,
         applied: Default::default(),
+        entered: Default::default(),
+        last_read_start: Default::default(),
         fraction,
     }
     .evaluate(end)

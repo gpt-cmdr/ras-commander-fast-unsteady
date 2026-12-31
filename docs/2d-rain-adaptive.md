@@ -14,8 +14,9 @@ by default only inside one form (`route::QUALIFIED_FORM`):
 - a 2D-only plan (no 1D reaches);
 - exactly one 2D flow area;
 - the diffusion-wave equation set;
-- no structures (`Geometry/Structures/Attributes` has no rows) other than gated same-mesh
-  connections admitted by default ([same-mesh-connections.md](same-mesh-connections.md)), and no
+- no structures (`Geometry/Structures/Attributes` has no rows) other than same-mesh
+  connections admitted by default ([same-mesh-connections.md](same-mesh-connections.md); those
+  without gates with gridded rain or with Courant steps, not both), and no
   storage areas. A plan with such a connection also needs no active breach record and no loss
   layer other than the qualified curve number.
 
@@ -222,7 +223,7 @@ See [the comparison results](rain-tail-parity.md).
 | a2 | Courant-controlled stepping | `plan.2d_adaptive_time_step` | 122/123 without rain (summary Courant envelope open); WSE bitwise on every variant; admitted by default in the qualified form | L2 on Chippewa with the step clock bitwise, with and without rain; admitted by default in the qualified form |
 | a3 | Reference-line output | `geometry.2d_reference_output` | not started | — |
 | b | Rainfall with infiltration (curve number, then deficit and constant) | `geometry.2d_infiltration` | curve number: L2 on Chippewa (WSE, infiltration bitwise; excess within 2e-17 in), [2d-infiltration.md](2d-infiltration.md); curve number under Courant stepping (run shorter than the reset time, no percent impervious): L2 on Chippewa (WSE, flow and loss series bitwise), admitted by default; percent impervious beside curve number: L2 on two Chippewa derivations (excess within 1e-17 in); deficit and constant: engine rules in place, refused until native references | — |
-| c | Connection inside one 2D area | gated same-mesh connections by default (`SAME_MESH_GATED_*` cells); those without gates run by default with gridded rain alone on a fixed step ([rain](same-mesh-connections.md#rain-with-connections-without-gates)), and need `geometry.same_mesh_experimental` with a loss layer or Courant steps (two-mesh and storage-area connections: `route.model_rejected`) | stock BaldEagle p06 and its derivations with rain, loss layers or Courant stepping taken out are L2; derived p03 with Courant stepping after its 20 h initial ramp fails on 6 cycling cells and needs the opt-in, [same-mesh-connections.md](same-mesh-connections.md#courant-stepping) | — |
+| c | Connection inside one 2D area | gated same-mesh connections by default (`SAME_MESH_GATED_*` cells); those without gates run by default with gridded rain alone on a fixed step ([rain](same-mesh-connections.md#rain-with-connections-without-gates)) and with Courant steps without gridded rain ([Courant steps](same-mesh-connections.md#courant-steps-without-gates)), and need `geometry.same_mesh_experimental` with gridded rain and a loss layer or Courant steps (two-mesh and storage-area connections: `route.model_rejected`) | stock BaldEagle p06 and its derivations with rain, loss layers or Courant stepping taken out are L2; derived p03 with Courant stepping after its 20 h initial ramp fails on 6 cycling cells and needs the opt-in, [same-mesh-connections.md](same-mesh-connections.md#courant-stepping) | — |
 | d | Multi-threaded 2D on Linux | — | diffusion wave: graded on two threads against the Linux solver of HEC-RAS; BaldEagle p18 and p06 and Chippewa_2D (fixed and Courant) give the same bytes at 1, 2 and 4 threads, [linux-qualification.md](linux-qualification.md#thread-count). SWE-ELM: not started | — |
 
 ## Public references

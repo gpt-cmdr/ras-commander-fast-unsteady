@@ -257,9 +257,11 @@ pub mod structures {
     /// Same-mesh weir-only connection with gridded rain (eight derived Chippewa_2D plans and a
     /// 138,005-cell rain model, docs/same-mesh-connections.md, "Rain").
     pub const SAME_MESH_WEIR_RAIN: bool = true;
-    /// Same-mesh weir-only connection with Courant stepping.
-    pub const SAME_MESH_WEIR_COURANT: bool = false;
-    /// Same-mesh weir-only connection with rain and Courant stepping (integration owner).
+    /// Same-mesh weir-only connection with Courant stepping: overflow by the weir equation and
+    /// through the mesh (derived Chippewa_2D p02 and BaldEagle p05,
+    /// docs/same-mesh-connections.md, "Courant steps without gates").
+    pub const SAME_MESH_WEIR_COURANT: bool = true;
+    /// Same-mesh weir-only connection with gridded rain and Courant stepping: not compared.
     pub const SAME_MESH_WEIR_RAIN_COURANT: bool = false;
     // The five gated cells are on. Each has its own derived BaldEagle plan, L2 against its
     // one-core HEC-RAS 7.0.2 native (docs/same-mesh-connections.md, "Parity").
@@ -647,7 +649,7 @@ mod admission_tests {
     }
 
     /// Nothing is admitted until a slot flips its own cell with a passing native comparison: only
-    /// the gated same-mesh cells and rain on a weir-only one have it. The pooled forms and every
+    /// the gated same-mesh cells, and rain or Courant steps on a weir-only one, have it. The pooled forms and every
     /// other structure have no cell at all.
     #[test]
     fn only_the_compared_same_mesh_cells_are_on() {
@@ -656,7 +658,8 @@ mod admission_tests {
                 assert_eq!(
                     cell(form, combo),
                     form == StructureForm::SameMeshGated
-                        || (form, combo) == (StructureForm::SameMeshWeirOnly, FeatureCombo::Rain),
+                        || (form == StructureForm::SameMeshWeirOnly
+                            && matches!(combo, FeatureCombo::Rain | FeatureCombo::Courant)),
                     "{form:?} {combo:?}"
                 );
             }

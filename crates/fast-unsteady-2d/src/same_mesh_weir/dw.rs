@@ -2,12 +2,19 @@
 //!
 //! Each connection face carries the broad-crested weir flow over its own stretch of the printed
 //! crest profile, in place of the face's own flux. The head follows the law of a crest between
-//! two meshes (`mesh_connection`). On each side the water surface runs as two half lines, from
-//! the face point at the start of the face to the cell stage at its middle and on to the face
-//! point at its end. A face point has the water surface of the mesh face between the cells
-//! beside it as the step began, bed-limited as in the diffusion wave. A cell that lies between
-//! those two gives the point two such faces: it takes the higher (an assumption where neither is
-//! the higher of all).
+//! two meshes (`mesh_connection`). On each side the water surface of a cell runs as two half
+//! lines over the stretch of crest the cell borders, from the face point at its start to the cell
+//! stage at its middle and on to the face point at its end. The stretch covers all neighbouring
+//! connection faces of the cell: on a derived Chippewa crest whose 84 ft and 14 ft faces border
+//! one cell, the head native's flow over the 14 ft face stands for lies 0.147 of the way from the
+//! face point's stage to the cell's on every row, which is 7.21 ft of the 49.04 ft half stretch.
+//!
+//! A face point has the bed-limited water surface of the diffusion wave on the cell's next mesh
+//! face round that point, also at the two ends of the connection: on the same crest the stage
+//! native's last segment stands for is that of the mesh face beyond the connection's end, to
+//! 2e-4 ft on every row. Its cells count at the stages the step began with, or, in the first
+//! evaluation of a step, those the step before it began with
+//! (`StructureFlux::face_point_stage`).
 //!
 //! The crest is taken piece by piece between profile points and the middle of the face. Over a
 //! piece the flow is `C L H^1.5` where head and crest run within 1e-4 ft/ft of each other, with
@@ -29,7 +36,7 @@
 use crate::cell_beds::CellBeds;
 use crate::dw::{Transfer, TransferMode};
 use crate::geometry::FlowArea;
-use crate::mesh_connection::{CrestLaw, OgeeFlow, ogee_piece};
+use crate::mesh_connection::{CrestLaw, OgeeFlow, crest_line, crest_line_flow};
 use crate::same_mesh_layout::SameMeshLayout;
 use crate::same_mesh_link::{UNSET_CREST, prepare_crest};
 use fast_unsteady_bundle::Bundle;
@@ -39,16 +46,21 @@ use fast_unsteady_bundle::Bundle;
 pub(crate) struct WeirWater<'a> {
     /// The cell stages of the evaluation.
     pub(crate) stage: &'a [f64],
-    /// The cell stages the step began with.
+    /// The cell stages the face points are read at.
     pub(crate) start: &'a [f64],
     pub(crate) beds: &'a CellBeds,
 }
 
-/// One straight piece of crest: its two stations and elevations.
+/// One straight piece of crest: its two stations and the line `[slope, intercept]` it lies on.
+///
+/// The pieces a water line's bend cuts from one stretch of crest keep the line of the whole
+/// stretch. So do those of HEC-RAS 7.0.2: on a derived Chippewa crest falling 15 ft over 5,552 ft
+/// the flow over two cut faces is native's to the last bit on 25 of 26 rows, and none is with a
+/// line through each piece's own rounded elevations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Piece {
     stations: [f32; 2],
-    elevations: [f32; 2],
+    crest: [f32; 2],
 }
 
 /// A mesh face that ends at a face point of the crest: its cells and minimum elevation.
@@ -67,45 +79,71 @@ struct WeirFace {
     first_cell_is_headwater: bool,
     /// Stations of the face's two face points.
     span: [f32; 2],
-    /// Per side, the mesh faces that give the stage of the face point at either end; none at an
-    /// end of the connection.
-    points: [[Vec<PointFace>; 2]; 2],
+    /// Per side, the stations of the two ends of the stretch along which the face's cell borders
+    /// the crest: neighbouring faces of one cell share a stretch.
+    stretch: [[f32; 2]; 2],
+    /// Per side, the mesh face that gives the stage of the face point at either end of the
+    /// stretch: the next face of the side's cell round the point. None on the area's perimeter.
+    points: [[Option<PointFace>; 2]; 2],
     pieces: Vec<Piece>,
 }
 
 impl WeirFace {
-    /// The water line `[slope, intercept]` of one side over the first and the second half of the
-    /// face. Each passes through its face point: the intercept comes from there.
+    /// The water lines `[slope, intercept]` of one side over the face, before and after the middle
+    /// of its stretch; twice the same line where the middle lies outside the face. Each passes
+    /// through a face point: the intercept comes from there. A face point inside the stretch takes
+    /// its stage from the line between the stretch's end and its middle.
+    ///
+    /// The order of the float32 operations is that of HEC-RAS 7.0.2: on a derived Chippewa crest
+    /// whose faces 27 and 28 border one cell it gives native's flow over both to the last bit on
+    /// 11 of 11 rows, where one line over the whole half stretch is off by 1e-5 of the flow.
     fn half_lines(&self, side: usize, water: WeirWater) -> [[f32; 2]; 2] {
         let cell = self.cells[side];
         let level = water.stage[cell] as f32;
         if !water.beds.wet(cell, water.stage[cell]) {
             return [[0.0, level]; 2];
         }
-        let point = |faces: &[PointFace]| {
-            faces
-                .iter()
-                .filter_map(|face| {
+        let ends = self.points[side].map(|point| {
+            point
+                .and_then(|face| {
                     let start = face.cells.map(|cell| water.start[cell]);
                     let stage = water
                         .beds
                         .interior_face_stage(face.cells, start, face.invert);
                     (stage > face.invert).then_some(stage as f32)
                 })
-                .reduce(f32::max)
                 .unwrap_or(level)
+        });
+        let stretch = self.stretch[side];
+        let middle = middle(stretch);
+        let slope = |[x0, z0]: [f32; 2], [x1, z1]: [f32; 2]| (z0 - z1) / (x0 - x1);
+        let at = |x: f32| {
+            let end = usize::from(x > middle);
+            if x == stretch[end] {
+                ends[end]
+            } else {
+                level + slope([stretch[end], ends[end]], [middle, level]) * (x - middle)
+            }
         };
-        let ends = self.points[side].each_ref().map(|faces| point(faces));
-        let [a, b] = self.span;
-        let middle = self.middle();
-        let rise = (ends[0] - level) / (a - middle);
-        let fall = (level - ends[1]) / (middle - b);
-        [[rise, ends[0] - rise * a], [fall, ends[1] - fall * b]]
+        let [first, last] = self.span.map(|x| [x, at(x)]);
+        let through = |point: [f32; 2], slope: f32| [slope, point[1] - slope * point[0]];
+        if first[0] < middle && middle < last[0] {
+            let bend = [middle, level];
+            [
+                through(first, slope(first, bend)),
+                through(last, slope(bend, last)),
+            ]
+        } else {
+            [through(first, slope(first, last)); 2]
+        }
     }
+}
 
-    fn middle(&self) -> f32 {
-        (self.span[0] + self.span[1]) * 0.5
-    }
+/// Shallower water over a crest carries too little flow to count as drowned (ft).
+const DROWNED_HEAD: f32 = 0.01;
+
+fn middle([start, end]: [f32; 2]) -> f32 {
+    (start + end) * 0.5
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +151,8 @@ pub(crate) struct EquationOverflow {
     faces: Vec<WeirFace>,
     coefficient: f32,
     submergence_exponent: f32,
+    /// The most the crest was raised to a cell bed, ft; 0 for a crest above the beds.
+    raised: f32,
 }
 
 impl EquationOverflow {
@@ -169,8 +209,9 @@ impl EquationOverflow {
             as f32;
         let prepared = prepare_crest(&layout.crest, &layout.stations);
         let sides = [&layout.headwater_cells, &layout.tailwater_cells];
-        let points = sides.map(|cells| point_faces(area, layout, cells));
+        let stretches = sides.map(|cells| stretches(cells));
         let mut faces = Vec::with_capacity(layout.faces.len());
+        let mut raised = 0.0_f32;
         for (k, &face) in layout.faces.iter().enumerate() {
             let span = [prepared.stations[k], prepared.stations[k + 1]];
             let cells = [layout.headwater_cells[k], layout.tailwater_cells[k]];
@@ -178,16 +219,27 @@ impl EquationOverflow {
                 .iter()
                 .map(|&cell| area.mesh.cells[cell].minimum_elevation)
                 .fold(f32::NEG_INFINITY, f32::max);
-            let pieces = face_pieces(&prepared.profile, span, floor);
+            let ends = stretches.each_ref().map(|side| side[k]);
+            let stretch = ends.map(|side| side.map(|point| prepared.stations[point]));
+            for piece in face_pieces(&prepared.profile, span, [span[0]; 2], f32::NEG_INFINITY) {
+                let [slope, level] = piece.crest;
+                for station in piece.stations {
+                    raised = raised.max(floor - (slope * station + level));
+                }
+            }
+            let pieces = face_pieces(&prepared.profile, span, stretch.map(middle), floor);
             if !pieces.is_empty() {
                 faces.push(WeirFace {
                     face,
                     cells,
                     first_cell_is_headwater: area.mesh.faces[face].cells[0] == cells[0],
                     span,
-                    points: points
-                        .each_ref()
-                        .map(|side| [side[k].clone(), side[k + 1].clone()]),
+                    stretch,
+                    points: [0, 1].map(|side| {
+                        ends[side].map(|point| {
+                            point_face(area, layout, cells[side], layout.face_points[point])
+                        })
+                    }),
                     pieces,
                 });
             }
@@ -202,7 +254,28 @@ impl EquationOverflow {
             faces,
             coefficient,
             submergence_exponent,
+            raised,
         })
+    }
+
+    /// The most the crest was raised to a cell bed, ft.
+    pub(crate) fn raised(&self) -> f32 {
+        self.raised
+    }
+
+    /// The highest submergence of a crest piece under more than [`DROWNED_HEAD`]: the lower water
+    /// over the higher one, both above the crest, at most 1 (a sloping piece wet over part of its
+    /// length can have the higher mean depth on the lower side). 0 without such a piece.
+    pub(crate) fn submergence(&self, water: WeirWater) -> f32 {
+        self.faces
+            .iter()
+            .flat_map(|face| self.face_flow(face, water).1)
+            .filter(|piece| piece.mean_head > DROWNED_HEAD)
+            .map(|piece| {
+                let crest = (piece.sill[0] + piece.sill[1]) * 0.5;
+                ((piece.mean_tail - crest) / piece.mean_head).min(1.0)
+            })
+            .fold(0.0, f32::max)
     }
 
     /// The wet pieces of one face with their flow, and the face's flow from head water to tail
@@ -212,8 +285,9 @@ impl EquationOverflow {
         let mut total = 0.0_f32;
         let mut wet = Vec::new();
         for piece in &face.pieces {
-            let half = usize::from(piece.stations[0] >= face.middle());
-            let [head, tail] = lines.map(|line| line[half]);
+            let [head, tail] = [0, 1].map(|side| {
+                lines[side][usize::from(piece.stations[0] >= middle(face.stretch[side]))]
+            });
             let mean = |[slope, level]: [f32; 2]| {
                 let [start, end] = piece.stations.map(|x| slope * x + level);
                 (start + end) * 0.5
@@ -224,9 +298,9 @@ impl EquationOverflow {
                 std::cmp::Ordering::Less => (tail, head, -1.0),
                 std::cmp::Ordering::Equal => continue,
             };
-            if let Some(flow) = ogee_piece(
+            if let Some(flow) = crest_line_flow(
                 piece.stations,
-                piece.elevations,
+                piece.crest,
                 self.coefficient,
                 CrestLaw::BroadCrested,
                 false,
@@ -366,93 +440,93 @@ impl EquationOverflow {
     }
 }
 
-/// The mesh faces at each face point of the connection that lead from the cell before it to the
-/// cell after it on one side, round the point and not across the connection. None at the two ends
-/// of the connection, or where no such way exists.
-fn point_faces(area: &FlowArea, layout: &SameMeshLayout, cells: &[usize]) -> Vec<Vec<PointFace>> {
+/// The mesh face of `cell` that ends at `point` and is not a face of the connection; none on the
+/// area's perimeter.
+fn point_face(
+    area: &FlowArea,
+    layout: &SameMeshLayout,
+    cell: usize,
+    point: usize,
+) -> Option<PointFace> {
     let mesh = &area.mesh;
-    (0..layout.face_points.len())
-        .map(|j| {
-            let mut way = Vec::new();
-            if j == 0 || j == cells.len() {
-                return way;
-            }
-            let point = layout.face_points[j];
-            let mut around: Vec<usize> = (0..mesh.faces.len())
-                .filter(|face| {
-                    mesh.faces[*face].points.contains(&point) && !layout.faces.contains(face)
-                })
-                .collect();
-            let mut cell = cells[j - 1];
-            while cell != cells[j] {
-                let Some(next) = around
-                    .iter()
-                    .position(|&face| mesh.faces[face].cells.contains(&cell))
-                else {
-                    return Vec::new();
-                };
-                let face = &mesh.faces[around.swap_remove(next)];
-                way.push(PointFace {
-                    cells: face.cells,
-                    invert: f64::from(face.minimum_elevation),
-                });
-                cell = face.cells[usize::from(face.cells[0] == cell)];
-                if !mesh.is_physical_cell(cell) {
-                    return Vec::new();
-                }
-            }
-            way
+    let (_, face) = mesh.faces.iter().enumerate().find(|(index, face)| {
+        face.points.contains(&point) && face.cells.contains(&cell) && !layout.faces.contains(index)
+    })?;
+    face.cells
+        .iter()
+        .all(|&cell| mesh.is_physical_cell(cell))
+        .then_some(PointFace {
+            cells: face.cells,
+            invert: f64::from(face.minimum_elevation),
+        })
+}
+
+/// For each face, the first and last face point of the run of faces with the same cell of
+/// `cells` around it.
+fn stretches(cells: &[usize]) -> Vec<[usize; 2]> {
+    let mut first = 0;
+    cells
+        .chunk_by(|a, b| a == b)
+        .flat_map(|run| {
+            let ends = [first, first + run.len()];
+            first = ends[1];
+            std::iter::repeat_n(ends, run.len())
         })
         .collect()
 }
 
 /// The crest pieces over one face's station span `[start, end]` of the prepared profile, raised
-/// to `floor` where they lie below it and cut at the middle of the span, where the water line
-/// bends. A piece with an unset end has no crest.
-fn face_pieces(profile: &[[f32; 2]], [start, end]: [f32; 2], floor: f32) -> Vec<Piece> {
+/// to `floor` where they lie below it and cut at each of the `bends` of the two water lines
+/// inside them. A piece with an unset end has no crest.
+fn face_pieces(
+    profile: &[[f32; 2]],
+    [start, end]: [f32; 2],
+    mut bends: [f32; 2],
+    floor: f32,
+) -> Vec<Piece> {
     let mut pieces: Vec<Piece> = Vec::new();
-    let middle = (start + end) * 0.5;
-    let mut push = |piece: Piece| {
-        let ([x0, x1], [z0, z1]) = (piece.stations, piece.elevations);
-        if x0 < middle && middle < x1 {
-            let z = z0 + (z1 - z0) * ((middle - x0) / (x1 - x0));
-            for (stations, elevations) in [([x0, middle], [z0, z]), ([middle, x1], [z, z1])] {
-                pieces.push(Piece {
-                    stations,
-                    elevations,
-                });
+    bends.sort_by(f32::total_cmp);
+    let mut push = |[mut start, end]: [f32; 2], crest: [f32; 2]| {
+        for bend in bends {
+            if start < bend && bend < end {
+                let stations = [start, bend];
+                pieces.push(Piece { stations, crest });
+                start = bend;
             }
-        } else {
-            pieces.push(piece);
         }
+        let stations = [start, end];
+        pieces.push(Piece { stations, crest });
     };
+    let raised = [0.0, floor];
     for pair in profile.windows(2) {
         let ([x0, z0], [x1, z1]) = (pair[0], pair[1]);
         if x0 < start || x1 > end || x1 <= x0 || z0 >= UNSET_CREST || z1 >= UNSET_CREST {
             continue;
         }
+        let crest = crest_line([x0, x1], [z0, z1]);
         if (z0 - floor) * (z1 - floor) < 0.0 {
             // The piece crosses the floor: split it there.
             let x = x0 + (x1 - x0) * ((floor - z0) / (z1 - z0));
-            for (stations, elevations) in [([x0, x], [z0, floor]), ([x, x1], [floor, z1])] {
-                push(Piece {
-                    stations,
-                    elevations: elevations.map(|z| z.max(floor)),
-                });
-            }
+            let [before, after] = if z0 < floor {
+                [raised, crest]
+            } else {
+                [crest, raised]
+            };
+            push([x0, x], before);
+            push([x, x1], after);
         } else {
-            push(Piece {
-                stations: [x0, x1],
-                elevations: [z0.max(floor), z1.max(floor)],
-            });
+            push([x0, x1], if z0.max(z1) <= floor { raised } else { crest });
         }
     }
     pieces
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{EquationOverflow, Piece, PointFace, WeirFace, WeirWater, face_pieces};
+pub(crate) mod tests {
+    use super::{
+        EquationOverflow, Piece, PointFace, WeirFace, WeirWater, crest_line, face_pieces, middle,
+        stretches,
+    };
     use crate::cell_beds::CellBeds;
     use crate::forcing::tests::two_cell_area;
 
@@ -464,11 +538,13 @@ mod tests {
                 cells: [0, 1],
                 first_cell_is_headwater,
                 span: [0.0, length],
+                stretch: [[0.0, length]; 2],
                 points: Default::default(),
-                pieces: face_pieces(profile, [0.0, length], 0.0),
+                pieces: face_pieces(profile, [0.0, length], [length * 0.5; 2], 0.0),
             }],
             coefficient: 3.0,
             submergence_exponent: 1.0,
+            raised: 0.0,
         }
     }
 
@@ -476,8 +552,17 @@ mod tests {
         weir(&[[0.0, crest], [4.0, crest]], 4.0, first_cell_is_headwater)
     }
 
+    /// A level crest over the interior face 2 of the two-cell test area, raised to a cell bed by
+    /// `raised`.
+    pub(crate) fn level_on_the_interior_face(crest: f32, raised: f32) -> EquationOverflow {
+        let mut weir = level(crest, true);
+        weir.faces[0].face = 2;
+        weir.raised = raised;
+        weir
+    }
+
     /// Beds 100 and 100.5 ft, lowered out of the way.
-    fn low_beds() -> CellBeds {
+    pub(crate) fn low_beds() -> CellBeds {
         let mut beds = CellBeds::of(&two_cell_area().mesh);
         beds.lower(0, -10.0);
         beds.lower(1, -10.0);
@@ -519,6 +604,22 @@ mod tests {
         weir.submergence_exponent = 3.0;
         let drowned = flow(&weir, [4.0, 3.6]);
         assert!((drowned - free * 0.93_f32.powi(3)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn submergence_is_the_lower_water_over_the_higher_above_the_crest() {
+        let beds = low_beds();
+        let weir = level(100.0, true);
+        let of = |stage: [f64; 2]| weir.submergence(at(&stage, &beds));
+        assert_eq!(of([104.0, 103.0]), 0.75);
+        assert_eq!(of([103.0, 104.0]), 0.75);
+        assert_eq!(of([104.0, 99.0]), 0.0);
+        assert_eq!(of([99.0, 98.0]), 0.0);
+        assert_eq!(of([100.009, 100.008]), 0.0);
+        // A steep piece that both waters leave partly dry never counts as more than drowned.
+        let steep = super::tests::weir(&[[0.0, 100.0], [4.0, 110.0]], 4.0, true);
+        let submergence = steep.submergence(at(&[104.0, 103.9], &beds));
+        assert!((0.0..=1.0).contains(&submergence), "{submergence}");
     }
 
     /// A sloping piece carries the integral of `C h^1.5` over its wet part: a 10 ft piece rising
@@ -596,15 +697,16 @@ mod tests {
         ];
         for (span, [first, cell, last], native) in faces {
             let point = |cell: usize| {
-                vec![PointFace {
+                Some(PointFace {
                     cells: [cell; 2],
                     invert: 645.0,
-                }]
+                })
             };
             let mut weir = weir(&[[0.0, 1.0]; 2], 1.0, true);
             weir.coefficient = 2.6;
             weir.faces[0].span = span;
-            weir.faces[0].pieces = face_pieces(&crest, span, 0.0);
+            weir.faces[0].stretch = [span; 2];
+            weir.faces[0].pieces = face_pieces(&crest, span, [middle(span); 2], 0.0);
             let water = [cell, 660.8, first, last];
             let water = WeirWater {
                 stage: &water,
@@ -623,11 +725,11 @@ mod tests {
     fn face_pieces_are_cut_at_the_middle_and_raise_the_crest_to_the_cell_beds() {
         let piece = |stations, elevations| Piece {
             stations,
-            elevations,
+            crest: crest_line(stations, elevations),
         };
         let profile = [[0.0, 100.0], [5.0, 100.0], [10.0, 100.0], [20.0, 104.0]];
         assert_eq!(
-            face_pieces(&profile, [0.0, 20.0], 99.0),
+            face_pieces(&profile, [0.0, 20.0], [10.0; 2], 99.0),
             [
                 piece([0.0, 5.0], [100.0; 2]),
                 piece([5.0, 10.0], [100.0; 2]),
@@ -635,7 +737,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            face_pieces(&profile, [0.0, 20.0], 102.0),
+            face_pieces(&profile, [0.0, 20.0], [10.0; 2], 102.0),
             [
                 piece([0.0, 5.0], [102.0; 2]),
                 piece([5.0, 10.0], [102.0; 2]),
@@ -644,10 +746,54 @@ mod tests {
             ]
         );
         assert_eq!(
-            face_pieces(&[[0.0, 1.0], [8.0, 3.0]], [0.0, 8.0], 0.0),
+            face_pieces(&[[0.0, 1.0], [8.0, 3.0]], [0.0, 8.0], [4.0; 2], 0.0),
             [piece([0.0, 4.0], [1.0, 2.0]), piece([4.0, 8.0], [2.0, 3.0])]
         );
-        assert!(face_pieces(&[[0.0, 1.0e38], [5.0, 1.0e38]], [0.0, 5.0], 0.0).is_empty());
-        assert!(face_pieces(&profile, [5.0, 5.0], 0.0).is_empty());
+        let unset = [[0.0, 1.0e38], [5.0, 1.0e38]];
+        assert!(face_pieces(&unset, [0.0, 5.0], [2.5; 2], 0.0).is_empty());
+        assert!(face_pieces(&profile, [5.0, 5.0], [5.0; 2], 0.0).is_empty());
+        // The two water lines bend at the middle of their own stretch, inside the face or not.
+        assert_eq!(
+            face_pieces(&[[0.0, 1.0], [8.0, 3.0]], [0.0, 8.0], [6.0, 2.0], 0.0),
+            [
+                piece([0.0, 2.0], [1.0, 1.5]),
+                piece([2.0, 6.0], [1.5, 2.5]),
+                piece([6.0, 8.0], [2.5, 3.0]),
+            ]
+        );
+        assert_eq!(
+            face_pieces(&[[0.0, 1.0], [8.0, 1.0]], [0.0, 8.0], [8.0, 9.0], 0.0),
+            [piece([0.0, 8.0], [1.0; 2])]
+        );
+    }
+
+    #[test]
+    fn neighbouring_faces_of_one_cell_share_a_stretch() {
+        assert_eq!(
+            stretches(&[4, 7, 7, 7, 4]),
+            [[0, 1], [1, 4], [1, 4], [1, 4], [4, 5]]
+        );
+        // 84 ft and 14 ft faces of cell 2, whose water stands 1 ft over a level crest at its
+        // middle and at the crest at the far end of the stretch.
+        let beds = low_beds();
+        let mut weir = weir(&[[0.0, 100.0], [98.0, 100.0]], 98.0, true);
+        let ends = [
+            None,
+            Some(PointFace {
+                cells: [1, 1],
+                invert: 90.0,
+            }),
+        ];
+        weir.faces[0].points = [ends, Default::default()];
+        let whole = weir.faces[0].half_lines(0, at(&[101.0, 100.0], &beds));
+        assert_eq!(whole[0], [0.0, 101.0]);
+        let height = |x: f32| whole[1][0] * x + whole[1][1];
+        assert!((height(49.0) - 101.0).abs() < 1e-4 && (height(98.0) - 100.0).abs() < 1e-4);
+        assert!((height(90.79) - 100.147).abs() < 1e-3);
+        // The 14 ft face alone lies past the middle: one line, on the same water.
+        weir.faces[0].span = [84.0, 98.0];
+        let short = weir.faces[0].half_lines(0, at(&[101.0, 100.0], &beds));
+        assert_eq!(short[0], short[1]);
+        assert!((short[1][0] * 90.79 + short[1][1] - 100.147).abs() < 1e-3);
     }
 }

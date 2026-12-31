@@ -2530,6 +2530,12 @@ impl Model {
                 "the face Courant record correction",
             ),
             (
+                // The device's largest Courant number takes in the faces of a weir equation, which
+                // HEC-RAS leaves out (`FaceForcing::weir_faces`): the steps would be cut too soon.
+                courant && (self.same_mesh_links.iter()).any(|link| link.has_equation_overflow()),
+                "overflow by the weir equation under Courant stepping",
+            ),
+            (
                 !rules_ok,
                 "an assumed rule that changes the device arithmetic (only the Courant ladder \
                  switches are honoured, and on a fixed step they act nowhere)",
@@ -6095,6 +6101,14 @@ mod tests {
             assert_eq!(model.resident_form_refusal(true), None);
             assert_eq!(model.resident_plan_refusal(), None);
         }
+        // The device's largest Courant number takes in the faces of a weir equation.
+        let weir = vec![crate::same_mesh_link::crest_stop_tests::weir_link().0];
+        let links = std::mem::replace(&mut model.same_mesh_links, weir);
+        assert_eq!(
+            model.resident_plan_refusal().unwrap(),
+            resident_refusal_text("overflow by the weir equation under Courant stepping")
+        );
+        model.same_mesh_links = links;
         // Without the connection the same outputs keep the host-managed route.
         let links = std::mem::take(&mut model.same_mesh_links);
         assert!(model.needs_device_areas());

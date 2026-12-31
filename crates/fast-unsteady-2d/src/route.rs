@@ -2035,7 +2035,8 @@ struct FixedStepPlan<'a> {
 }
 
 /// Why an active breach, or a same-mesh connection without gates, needs its opt-in, or `None` for
-/// the plan form in which both run without it: a fixed-step HEC-RAS 7.0 plan in US Customary units with one diffusion-wave area, no 1D reach,
+/// the plan form in which both run without it (a connection in more forms, see
+/// [`connection_plan_gap`]): a fixed-step HEC-RAS 7.0 plan in US Customary units with one diffusion-wave area, no 1D reach,
 /// no precipitation, no 2D bridge and a computed start. With one 2D area the breach is of a
 /// connection inside the area or from the storage area into it; the model read refuses any other
 /// record. The form of the connection itself keeps its own admission ([`crate::same_mesh`]).
@@ -2066,24 +2067,61 @@ fn fixed_step_gap(plan: FixedStepPlan) -> Option<&'static str> {
 /// Whether the plan has an active breach that runs without `plan.breach` on the CPU solvers
 /// ([`fixed_step_gap`]; docs/2d-breach.md). The caller excludes the GPU solvers.
 pub fn breach_by_default(bundle: &Bundle) -> Result<bool, String> {
-    Ok(crate::breach::present(bundle)? && plan_fixed_step_gap(bundle, false)?.is_none())
+    Ok(crate::breach::present(bundle)? && breach_plan_gap(bundle)?.is_none())
 }
 
-/// Whether gridded rain is the plan's only precipitation input and no area has an infiltration or
-/// percent-impervious layer.
-fn gridded_rain_alone(bundle: &Bundle) -> Result<bool, String> {
-    Ok(has_gridded_rain(bundle)?
-        && !fast_unsteady_bundle::precipitation_hydrograph::present(bundle)?
-        && area_infiltration(&bundle.h5)?
-            .iter()
-            .all(|a| a.layer.is_none() && a.impervious.is_none()))
+/// Whether a same-mesh connection without gates was compared with HEC-RAS in this rain: one
+/// precipitation input, gridded rain (`gridded`) without a loss layer, or area precipitation
+/// hydrographs (`record`) without one or with the qualified curve-number layer, which may have a
+/// percent-impervious layer beside it.
+fn connection_rain_compared(gridded: bool, record: bool, areas: &[AreaInfiltration]) -> bool {
+    gridded != record
+        && areas.iter().all(|a| {
+            (a.layer.is_none() && a.impervious.is_none())
+                || (record && a.is_qualified_curve_number())
+        })
 }
 
-/// [`fixed_step_gap`] of the plan in `bundle`. With `gridded_rain` the form includes gridded rain
-/// without a loss layer: a connection without gates was compared with it, a breach was not.
-pub(crate) fn plan_fixed_step_gap(
+/// Why a breach needs its opt-in in the plan of `bundle`, or `None` ([`fixed_step_gap`]).
+fn breach_plan_gap(bundle: &Bundle) -> Result<Option<&'static str>, String> {
+    let courant = NativeCourantControls::read(&bundle.h5)?.is_some();
+    plan_gap(bundle, courant, precipitation_input(bundle)?)
+}
+
+/// Why a same-mesh connection without gates needs its opt-in in the plan of `bundle`, or `None`.
+/// Beyond the form of a breach ([`fixed_step_gap`]) it was compared with one precipitation input
+/// ([`connection_rain_compared`]): gridded rain on fixed steps, or area precipitation
+/// hydrographs, whose own opt-in stays, on fixed and Courant steps; and with Courant steps from
+/// the start of the run, not after an initial-condition ramp-up (`ramp`).
+pub(crate) fn connection_plan_gap(
     bundle: &Bundle,
-    gridded_rain: bool,
+    ramp: bool,
+) -> Result<Option<&'static str>, String> {
+    let courant = NativeCourantControls::read(&bundle.h5)?.is_some();
+    let gridded = has_gridded_rain(bundle)?;
+    let record = fast_unsteady_bundle::precipitation_hydrograph::present(bundle)?;
+    let rain = precipitation_input(bundle)?;
+    let compared =
+        !rain || connection_rain_compared(gridded, record, &area_infiltration(&bundle.h5)?);
+    Ok(plan_gap(bundle, false, !compared)?.or(courant_connection_gap(courant, ramp, gridded)))
+}
+
+/// The Courant plans in which no same-mesh connection without gates was compared with HEC-RAS.
+fn courant_connection_gap(courant: bool, ramp: bool, gridded: bool) -> Option<&'static str> {
+    if courant && ramp {
+        Some("under Courant-controlled steps after an initial-condition ramp-up")
+    } else if courant && gridded {
+        Some("under Courant-controlled steps with gridded rain")
+    } else {
+        None
+    }
+}
+
+/// [`fixed_step_gap`] of the plan in `bundle`, with the steps and the rain the caller counts.
+fn plan_gap(
+    bundle: &Bundle,
+    courant: bool,
+    precipitation: bool,
 ) -> Result<Option<&'static str>, String> {
     let parameters = &bundle.summary.plan_parameters;
     Ok(fixed_step_gap(FixedStepPlan {
@@ -2092,9 +2130,8 @@ pub(crate) fn plan_fixed_step_gap(
         us_customary: UnitSystem::of(&bundle.summary.units_system) == Some(UnitSystem::UsCustomary),
         equations: &texts(parameters.get("2D Equation Set")),
         areas: rows(bundle, AREAS)?,
-        courant: NativeCourantControls::read(&bundle.h5)?.is_some(),
-        precipitation: precipitation_input(bundle)?
-            && !(gridded_rain && gridded_rain_alone(bundle)?),
+        courant,
+        precipitation,
         bridges: !crate::bridge::refusal_details(bundle)?.is_empty(),
         computed_start: bundle
             .h5
@@ -2597,6 +2634,8 @@ pub const SWE_COURANT_CURVE_NUMBER_EVIDENCE: &str = "Chippewa_2D p02 with SWE-EL
 
 /// Qualification evidence behind the gated same-mesh cells of [`admission::structures`].
 pub const SAME_MESH_GATED_EVIDENCE: &str = "BaldEagleCrkMulti2D p06, stock and with its rain, loss layers or Courant stepping taken out, L2 against HEC-RAS 7.0.2 one-core natives (docs/same-mesh-connections.md)";
+/// The same behind [`admission::structures::SAME_MESH_WEIR_COURANT`].
+pub const SAME_MESH_WEIR_COURANT_EVIDENCE: &str = "derived Chippewa_2D p02 and BaldEagleCrkMulti2D p05 with ungated connections, L2 against HEC-RAS 7.0.2 one-core natives with the native step sequence (docs/same-mesh-connections.md)";
 /// The same behind a plan with gated same-mesh connections under the HEC-RAS 6.6 rule set.
 pub const HECRAS_66_GATED_EVIDENCE: &str = "BaldEagleCrkMulti2D p06 with its breach removed, L2 against a HEC-RAS 6.6 one-core native (docs/rulesets.md)";
 
@@ -2645,13 +2684,18 @@ pub fn qualified_admission(bundle: &Bundle) -> Result<Option<QualifiedAdmission>
     }
     let scope = plan_scope(bundle)?;
     let mut admission = scope.admission();
-    // Structures inside the form are gated same-mesh connections. One that runs only with its
-    // opt-in leaves the plan without this provenance.
+    // Structures inside the form are same-mesh connections. One that runs only with its opt-in
+    // leaves the plan without this provenance.
     if let Some(admission) = &mut admission
         && rows(bundle, STRUCTURES)? != 0
     {
         if !crate::same_mesh::classify(bundle)?.is_empty() {
             return Ok(None);
+        }
+        if scope.courant && !scope.rain && crate::same_mesh::has_only_ungated_connections(bundle)? {
+            admission.switch = "SAME_MESH_WEIR_COURANT";
+            admission.evidence = SAME_MESH_WEIR_COURANT_EVIDENCE;
+            return Ok(Some(*admission));
         }
         admission.switch = match (scope.rain, scope.courant, scope.infiltration) {
             (true, false, false) => "SAME_MESH_GATED_RAIN",
@@ -4294,7 +4338,7 @@ fn run_engine(
                     "{HDF_OUTPUT_FLAG}: {HDF_WRITE_WARMUP} = True: the VRAM-resident backend does not write the warm-up rows; use a CPU solver"
                 ));
             }
-            let (run_s, tree, warnings, redone, restart_output) = if backend.is_resident() {
+            let (run_s, tree, mut warnings, redone, restart_output) = if backend.is_resident() {
                 // Explicitly selected experimental backend: it runs its qualifying
                 // standalone fixed-step form or the run is refused. The hybrid solver is
                 // never substituted.
@@ -4489,6 +4533,11 @@ fn run_engine(
             };
             if truncated_hours.is_some() {
                 unqualified_used.push(crate::bench_window::TRUNCATED_WINDOW_KEY);
+            }
+            let drowned = model.drowned_weir_warnings();
+            if !drowned.is_empty() {
+                unqualified_used.push(crate::same_mesh::UNQUALIFIED_KEY);
+                warnings.extend(drowned);
             }
             Ok(Solved {
                 tree,
@@ -4775,7 +4824,8 @@ mod tests {
         AreaInfiltration, Engine, FixedStepPlan, INFILTRATION, INFILTRATION_DEFICIT_CONSTANT,
         INFILTRATION_GREEN_AMPT, INITIAL_CONDITIONS, InfiltrationContext, PERCENT_IMPERVIOUS,
         QUALIFIED_FORM, RainCourantScope, SWE_CORIOLIS, SWE_COURANT_EVIDENCE, SWE_QUALIFIED_FORM,
-        admitted, curve_number_without_precipitation_admitted, fixed_step_gap,
+        admitted, connection_rain_compared, courant_connection_gap,
+        curve_number_without_precipitation_admitted, fixed_step_gap,
         impervious_without_loss_admitted, infiltration_refusals, model_rejection,
         swe_coriolis_refusals,
     };
@@ -4784,6 +4834,47 @@ mod tests {
     use std::collections::BTreeMap;
 
     const FLOAT32_MAX: f64 = 3.4028234663852886e38;
+
+    /// Courant steps leave a connection without gates its default, except after a ramp-up and
+    /// with gridded rain.
+    #[test]
+    fn courant_steps_beside_a_connection_have_two_gaps() {
+        assert_eq!(courant_connection_gap(true, false, false), None);
+        for (ramp, gridded) in [(true, false), (false, true), (true, true)] {
+            assert!(courant_connection_gap(true, ramp, gridded).is_some());
+            assert_eq!(courant_connection_gap(false, ramp, gridded), None);
+        }
+    }
+
+    /// The curve-number layer, alone or with percent impervious, was compared beside a connection
+    /// with area precipitation hydrographs, not with gridded rain and not in any other form.
+    #[test]
+    fn a_connection_was_compared_with_the_curve_number_beside_area_rain_only() {
+        let bare = AreaInfiltration {
+            layer: None,
+            properties: Vec::new(),
+            ..curve_number()
+        };
+        let impervious_alone = AreaInfiltration {
+            impervious: percent_impervious(),
+            ..bare.clone()
+        };
+        let both = AreaInfiltration {
+            impervious: percent_impervious(),
+            ..curve_number()
+        };
+        let curve_number = curve_number();
+        let compared = |gridded, record, a: &AreaInfiltration| {
+            connection_rain_compared(gridded, record, std::slice::from_ref(a))
+        };
+        assert!(compared(true, false, &bare) && compared(false, true, &bare));
+        for a in [&curve_number, &both] {
+            assert!(compared(false, true, a));
+            assert!(!compared(true, false, a) && !compared(true, true, a));
+        }
+        assert!(!compared(false, true, &impervious_alone));
+        assert!(!compared(true, true, &bare));
+    }
 
     fn text(s: &str) -> Value {
         Value::Text(s.to_owned())

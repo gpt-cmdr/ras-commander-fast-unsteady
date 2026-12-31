@@ -5,6 +5,8 @@
 
 use super::*;
 use crate::forcing::tests::two_cell_area;
+use crate::same_mesh_weir::Overflow;
+use crate::same_mesh_weir::dw::tests::{level_on_the_interior_face, low_beds};
 
 /// A one-face connection on the interior face 2 of the two-cell test area (head water in cell 0,
 /// tail water in cell 1) whose table ends at the knot `last`.
@@ -50,9 +52,62 @@ pub(crate) fn link(last: f32, stepped: bool, gated: bool) -> (SameMeshLink, Flow
         weir_low_station: f32::NAN,
         extends_above_last_knot: false,
         reads: Mutex::default(),
+        drowned: Mutex::default(),
         breach: None,
     };
     (link, two_cell_area())
+}
+
+/// [`link`] with a level weir-equation crest at 100 ft and no gate.
+pub(crate) fn weir_link() -> (SameMeshLink, FlowArea) {
+    let (mut link, area) = link(101.0, false, false);
+    link.equation_overflow = Some(Overflow::Dw(level_on_the_interior_face(100.0, 0.0)));
+    (link, area)
+}
+
+/// A run says from when a weir-equation crest was drowned, and forgets it at hour 0.
+#[test]
+fn a_drowned_weir_crest_is_reported_with_the_hour_it_began() {
+    let beds = low_beds();
+    let step = |link: &SameMeshLink, hour: f32, stage: [f64; 2]| {
+        let water = WeirWater {
+            stage: &stage,
+            start: &stage,
+            beds: &beds,
+        };
+        link.record_submergence(water, hour);
+    };
+    let (weir, _) = weir_link();
+    step(&weir, 0.0, [104.0, 99.0]);
+    step(&weir, 1.0, [104.0, 103.7]);
+    assert_eq!(weir.drowned_warning(), None);
+    for (hour, tail) in [(2.0, 103.9), (3.0, 104.0 - 1e-3), (4.0, 101.0)] {
+        step(&weir, hour, [104.0, tail]);
+    }
+    let warning = weir.drowned_warning().unwrap();
+    assert!(warning.contains("from hour 2.0000 "), "{warning}");
+    assert!(warning.contains("(at most 1.000)"), "{warning}");
+    step(&weir, 0.0, [104.0, 99.0]);
+    assert_eq!(weir.drowned_warning(), None);
+    // Overflow through the mesh has no submergence.
+    let (mesh, _) = link(101.0, false, false);
+    step(&mesh, 1.0, [104.0, 103.9]);
+    assert_eq!(mesh.drowned_warning(), None);
+}
+
+/// A weir-equation crest below a cell bed is refused by name; the rounding of the profile is not.
+#[test]
+fn a_weir_crest_below_a_cell_bed_is_refused() {
+    let raised = |feet| {
+        let weir = Overflow::Dw(level_on_the_interior_face(100.0, feet));
+        refuse_raised_crest("Levee", &weir)
+    };
+    assert_eq!(raised(0.004), Ok(()));
+    let refusal = raised(2.5).unwrap_err();
+    assert!(
+        refusal.starts_with("Levee: ") && refusal.contains("2.50 ft"),
+        "{refusal}"
+    );
 }
 
 /// A crest whose overflow the mesh faces carry leaves the step-start active grid alone; one with

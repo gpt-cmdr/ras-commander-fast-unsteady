@@ -123,6 +123,7 @@ fn sayers() -> (SameMeshLink, FlowArea) {
         weir_low_station: f32::NAN,
         extends_above_last_knot: false,
         reads: Mutex::default(),
+        drowned: Mutex::default(),
         breach: None,
     };
     (link, two_cell_area())

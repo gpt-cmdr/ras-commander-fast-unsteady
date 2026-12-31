@@ -3932,5 +3932,47 @@
   "hec_version": "7.0.2",
   "evidence": "docs/perf1-qualification.md",
   "as_of": "2026-12-29"
+ },
+ {
+  "row": 282,
+  "source": "DW benchmark",
+  "project": "BaldEagle (Sayers Dam as an ungated weir equation, 72 h, derived)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p05",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "2D diffusion wave, fixed step, one connection without gates whose overflow follows the weir equation (up to 16,053 cfs). Engine with faer, one thread, Linux, without an opt-in, against one-core HEC-RAS 7.0.2. Strict L2 pass with harness/compare.py, the same with --follow-ras-exactly: max WSE difference 0.0021 ft over 24,718 cells, relative flow difference 2.7e-5. Six cells were 0.012 to 0.062 ft off before.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/same-mesh-connections.md",
+  "as_of": "2026-12-30"
+ },
+ {
+  "row": 283,
+  "source": "DW benchmark",
+  "project": "BaldEagle (Sayers Dam as an ungated weir equation, Courant steps, 14 h, 1 cfs more inflow, derived)",
+  "prj": "BaldEagleDamBrk",
+  "plan": "p05",
+  "geom": "g03",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "2D diffusion wave, Courant steps of 9.4 to 75 s, one connection without gates by the weir equation (117,318 cfs). Engine with faer, one thread, Linux, without an opt-in. Strict L2 pass with harness/compare.py, the same with --follow-ras-exactly: max WSE difference 0.0041 ft, relative flow difference 3.8e-5, the record of 3,431 steps bitwise equal. With the stock inflow (14 h and 24 h) water surfaces are within 0.0052 ft and L2 is missed only on two Face Flow rows, by 1.3e-3 against 1e-3, where HEC-RAS with 1 cfs more inflow differs from itself by 2.7e-3.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/same-mesh-connections.md",
+  "as_of": "2026-12-30"
+ },
+ {
+  "row": 284,
+  "source": "DW benchmark",
+  "project": "Chippewa_2D (ungated connection, Courant steps, rain hydrograph, curve number, percent impervious, derived)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "2D diffusion wave, Courant steps of 7.5 to 60 s. Connections without gates, through the mesh (up to 28,717 cfs) and by the weir equation (up to 160 cfs), without rain, with an area precipitation hydrograph (opt-in bc.2d_precipitation_hydrograph) and with an SCS curve-number layer with and without percent impervious beside it. Engine with faer, one thread, Linux, without an opt-in for the connection or the Courant steps, against one-core HEC-RAS 7.0.2. Strict L2 pass with harness/compare.py on every run without a drowned crest, by default and with --follow-ras-exactly: max WSE difference 0.000061 ft, relative flow difference 1.9e-6 (6.4e-4 on Face Flow in one run that asked for it), step records bitwise equal. Runs with a drowned weir-equation crest are marked and are not counted.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/same-mesh-connections.md",
+  "as_of": "2026-12-30"
  }
 ]

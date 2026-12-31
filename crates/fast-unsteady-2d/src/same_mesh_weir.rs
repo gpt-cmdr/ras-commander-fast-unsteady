@@ -129,6 +129,13 @@ impl Overflow {
             Self::Dw(w) => w.velocity_sections(water),
         }
     }
+    /// The weir of a diffusion-wave mesh.
+    pub(crate) fn as_dw(&self) -> Option<&dw::EquationOverflow> {
+        match self {
+            Self::Swe(_) => None,
+            Self::Dw(w) => Some(w),
+        }
+    }
     pub(crate) fn sample(&self, water: WeirWater, discharge: f32) -> [f32; 9] {
         match self {
             Self::Swe(w) => w.sample(water.stage, discharge),

@@ -86,6 +86,9 @@ pub(crate) struct SameMeshLink {
     /// The caller opted in to reading stepped faces above their last knot.
     extends_above_last_knot: bool,
     reads: Mutex<CapRowTally>,
+    /// The highest submergence of a weir-equation crest over the accepted steps, and the hour it
+    /// first reached [`DROWNED_FROM`].
+    drowned: Mutex<(f32, f32)>,
     /// The breach's parameters, read-only: its run state is a [`BreachState`] of the run.
     breach: Option<Arc<LinkBreach>>,
 }
@@ -136,6 +139,7 @@ impl SameMeshLink {
             weir_low_station: self.weir_low_station,
             extends_above_last_knot: self.extends_above_last_knot,
             reads: Mutex::default(),
+            drowned: Mutex::default(),
             breach: self.breach.clone(),
         }
     }
@@ -277,7 +281,11 @@ impl SameMeshLink {
             };
             let equation_overflow = if overflow_modes.get(layout.structure) == Some(&0.0) {
                 let area = &geometry.areas[layout.area];
-                Some(EquationOverflow::read(bundle, area, &layout)?)
+                let weir = EquationOverflow::read(bundle, area, &layout)?;
+                if gate.is_none() && culvert.is_none() {
+                    refuse_raised_crest(&layout.name, &weir)?;
+                }
+                Some(weir)
             } else {
                 None
             };
@@ -325,6 +333,7 @@ impl SameMeshLink {
                 weir_low_station,
                 extends_above_last_knot: false,
                 reads: Mutex::default(),
+                drowned: Mutex::default(),
             });
         }
         Ok(links)
@@ -713,6 +722,17 @@ impl SameMeshLink {
         self.gate.is_none() && self.equation_overflow.is_some()
     }
 
+    /// Whether the overflow follows the weir equation.
+    pub(crate) fn has_equation_overflow(&self) -> bool {
+        self.equation_overflow.is_some()
+    }
+
+    /// Whether a step needs the stage the step before began with: a connection that reports it
+    /// ([`Self::reports_step_start`]) or whose crest reads it ([`StructureFlux::before`]).
+    pub(crate) fn keeps_step_start(&self) -> bool {
+        self.reports_step_start() || self.has_equation_overflow()
+    }
+
     /// The station a weir-equation connection refers its `Structure Variables` stages to: the
     /// first culvert group's, else the middle of the lowest run of the centerline profile, else
     /// (no profile) the middle of the connection's stations.
@@ -737,8 +757,9 @@ impl SameMeshLink {
     }
 
     /// One output row after a step: `taken` is this connection's transfers as the step took them
-    /// (empty before any step), `used` is the stage of the step's last gate evaluation,
-    /// `start` the stage that step began with, `stage` and `discharge` the accepted state, and `report` the stage the cell and segment
+    /// (empty before any step), `used` is the stage of the step's last gate evaluation, `points`
+    /// the stage that evaluation took the face points of a weir-equation crest from, `stage` and
+    /// `discharge` the accepted state, and `report` the stage the cell and segment
     /// water surfaces are written at (`reports_step_start`; `used` with a gate). Gate Flow is the
     /// relaxed flow in `taken` (the law at `used` when it is empty), without the tangent the
     /// step's volume balance carries. `breach` and `beds` are the state after the step and
@@ -747,7 +768,7 @@ impl SameMeshLink {
     pub(crate) fn result_sample(
         &self,
         (area, beds): (&FlowArea, &CellBeds),
-        [used, start]: [&[f64]; 2],
+        [used, points]: [&[f64]; 2],
         stage: &[f64],
         report: &[f64],
         discharge: &[f64],
@@ -759,9 +780,10 @@ impl SameMeshLink {
         self.record_cap_rows((area, beds), stage, hour, breach);
         let water = WeirWater {
             stage: used,
-            start,
+            start: points,
             beds,
         };
+        self.record_submergence(water, hour);
         let l = &self.layout;
         let mesh = &area.mesh;
         let n = l.face_points.len();
@@ -798,9 +820,11 @@ impl SameMeshLink {
                 }
             };
             for face in faces {
-                let q = face.headwater_flow();
-                segment_flows[gate_interval(&l.faces, face.face)] += q;
-                weir += q;
+                // As for a gate, the segments take the law at the last evaluation and the weir's
+                // own total the blended flow the step took (derived BaldEagle p05 `dwweq`,
+                // HEC-RAS 7.0.2, one core).
+                segment_flows[gate_interval(&l.faces, face.face)] += face.evaluated;
+                weir += face.headwater_flow();
             }
         } else if let Some(initial) = self
             .culvert
@@ -1106,6 +1130,41 @@ impl SameMeshLink {
             .collect()
     }
 
+    /// Keep the highest submergence of the accepted steps and the hour it first reached
+    /// [`DROWNED_FROM`]. Hour 0 starts the run's record.
+    fn record_submergence(&self, water: WeirWater, hour: f32) {
+        let Some(weir) = self.equation_overflow.as_ref().and_then(|w| w.as_dw()) else {
+            return;
+        };
+        let submergence = weir.submergence(water);
+        let mut record = (self.drowned.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hour == 0.0 {
+            *record = (0.0, 0.0);
+        }
+        if record.0 < DROWNED_FROM && submergence >= DROWNED_FROM {
+            record.1 = hour;
+        }
+        record.0 = record.0.max(submergence);
+    }
+
+    /// The warning of a run in which the tail water drowned this weir-equation crest beyond the
+    /// range compared with HEC-RAS ([`DROWNED_FROM`]).
+    pub(crate) fn drowned_warning(&self) -> Option<String> {
+        let (highest, from) =
+            *(self.drowned.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        (highest >= DROWNED_FROM).then(|| {
+            format!(
+                "{}: from hour {from:.4} the lower water stood at {DROWNED_FROM} or more of the \
+                 higher one above the weir crest (at most {highest:.3}). There the weir equation \
+                 is so steep that HEC-RAS does not repeat its own flows, and with long steps its \
+                 own water levels, when an inflow changes by 0.1 cfs. This run can differ from \
+                 HEC-RAS as much (docs/same-mesh-connections.md, \"Drowned crests\"). A shorter \
+                 computation interval, or overflow by the 2D equations, may help.",
+                self.layout.name
+            )
+        })
+    }
+
     /// The height of each face's table read above its last knot at `stage`, joined to the tally
     /// of the accepted steps (`heights_over_last_knot`).
     fn record_cap_rows(
@@ -1121,6 +1180,30 @@ impl SameMeshLink {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .observe(&stepped, &self.layout.faces, hour, heights);
+    }
+}
+
+/// The submergence from which a weir-equation crest counts as drowned. Runs up to 0.92 equal
+/// HEC-RAS 7.0.2 within L2; a HEC-RAS run first departs from its own copy with 0.01 cfs more
+/// inflow at 0.957 or above (eleven derived Chippewa_2D p02 pairs, one core).
+const DROWNED_FROM: f32 = 0.95;
+
+/// How far a weir-equation crest may lie below a cell bed, ft: the rounding of the stored profile,
+/// as for a connection between two meshes (`geometry.sa_2d_crest_below_cells`).
+const RAISED_CREST_LIMIT: f32 = 0.005;
+
+/// Refuse a weir-equation crest below the bed of a cell beside it. HEC-RAS 7.0.2 raises such a
+/// crest as the run starts. Of the two forms compared, HEC-RAS itself does not converge on one
+/// (derived Chippewa_2D p02) and stays stable on the other, where this engine does not (derived
+/// BaldEagle p05).
+fn refuse_raised_crest(name: &str, weir: &EquationOverflow) -> Result<(), String> {
+    match weir.as_dw().map(|weir| weir.raised()) {
+        Some(raised) if raised > RAISED_CREST_LIMIT => Err(format!(
+            "{name}: the weir crest lies up to {raised:.2} ft below the bed of a cell beside it. \
+             HEC-RAS raises such a crest when the run starts; that rule is not reproduced \
+             (docs/same-mesh-connections.md, \"Crests below a cell bed\")"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1327,6 +1410,10 @@ pub(crate) struct StructureFlux<'a> {
     pub(crate) beds: &'a CellBeds,
     /// The stage the step begins with.
     pub(crate) start: &'a [f64],
+    /// The stage the step before began with; `start` when there was none. The face points of a
+    /// weir-equation crest have the water of that step in this step's first evaluation
+    /// ([`Self::face_point_stage`]).
+    pub(crate) before: &'a [f64],
     pub(crate) hour: f32,
     /// The stage of the latest evaluation: the one the last outer iteration was entered at.
     pub(crate) last: std::cell::RefCell<Vec<f64>>,
@@ -1334,6 +1421,10 @@ pub(crate) struct StructureFlux<'a> {
     pub(crate) tolerance: Option<FlowTolerance>,
     /// The transfers the step takes, after the latest evaluation.
     pub(crate) applied: std::cell::RefCell<Vec<Transfer>>,
+    /// The step's first outer iteration has its flows.
+    pub(crate) entered: std::cell::Cell<bool>,
+    /// The latest evaluation read its face points at the stage the step begins with.
+    pub(crate) last_read_start: std::cell::Cell<bool>,
     /// The part of each transfer the step moves, the evaluated flow (`Transfer::evaluated`)
     /// included: the settled test compares two scaled evaluations. Derived BaldEagle p03 written
     /// with its warm-up rows (HEC-RAS 7.0.2, one core): so each of the 20 combined warm-up steps
@@ -1342,12 +1433,41 @@ pub(crate) struct StructureFlux<'a> {
 }
 
 impl StructureFlux<'_> {
+    /// The stage the face points of a weir-equation crest take their water from in the next
+    /// evaluation.
+    ///
+    /// HEC-RAS 7.0.2 sets the water at the mesh faces for a step after the step's first evaluation
+    /// of the structures, so that evaluation still reads the faces of the step before. Derived
+    /// BaldEagle p05 `dwweq` (one core, 5 s steps) while its pool rises 0.0017 ft a step: the weir
+    /// flow of every row is the law's at a head half a step behind the head-water cells, on the
+    /// first row too, whose step made one evaluation. The blended flow stands 0.0500 of a step's
+    /// change behind the last evaluation after three outer iterations and 0.1000 after two, which
+    /// are the weights of [`crate::gate_coupling`] over exactly one step between the first and the
+    /// last evaluation.
+    fn face_point_stage(&self) -> &[f64] {
+        if self.entered.get() {
+            self.start
+        } else {
+            self.before
+        }
+    }
+
+    /// The stage the latest evaluation took the water of its face points from.
+    pub(crate) fn last_face_point_stage(&self) -> &[f64] {
+        if self.last_read_start.get() {
+            self.start
+        } else {
+            self.before
+        }
+    }
+
     /// Every transfer at `stage`, in opening order, without keeping the stage in `last`.
     pub(crate) fn transfers(&self, stage: &[f64]) -> Result<Vec<Transfer>, String> {
         let mut all = Vec::new();
+        self.last_read_start.set(self.entered.get());
         let water = WeirWater {
             stage,
-            start: self.start,
+            start: self.face_point_stage(),
             beds: self.beds,
         };
         for (group, link) in self.links.iter().enumerate() {
@@ -1408,6 +1528,7 @@ impl crate::dw::InteriorFlux for StructureFlux<'_> {
     }
 
     fn applied(&self, transfers: &[Transfer]) {
+        self.entered.set(true);
         for breach in self.breaches {
             breach.hold_heads();
         }

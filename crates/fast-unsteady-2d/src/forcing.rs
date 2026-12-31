@@ -98,6 +98,12 @@ pub struct FaceForcing<'a> {
     /// A device solves the steps and evaluates the interior face terms itself
     /// ([`Self::leave_interior_terms`]).
     device_terms: bool,
+    /// Per face, whether the weir equation of a same-mesh connection carries its flow; empty
+    /// without such a face. The Courant number of HEC-RAS 7.0.2 leaves them out: `Maximum Face
+    /// Courant` is 0 on every overtopped face of two derived models (BaldEagle p05, Chippewa_2D
+    /// p02, one core), and with them in the first step of the second is halved six minutes too
+    /// soon.
+    weir_faces: Vec<bool>,
     blocks: FaceBlocks,
 }
 
@@ -276,6 +282,7 @@ impl<'a> FaceForcing<'a> {
             cut_faces: Vec::new(),
             lowered: None,
             device_terms: false,
+            weir_faces: Vec::new(),
             blocks: FaceBlocks::new(mesh),
         };
         if !mesh.own_beds.is_empty() {
@@ -1102,6 +1109,12 @@ impl<'a> FaceForcing<'a> {
     pub(crate) fn record_interior_weir_area(&mut self, face: usize, area: f64) {
         self.blocks.touch(face);
         self.flow_area[face] = area;
+        self.weir_faces.resize(self.flow_area.len(), false);
+        self.weir_faces[face] = true;
+    }
+
+    fn is_weir_face(&self, face: usize) -> bool {
+        self.weir_faces.get(face) == Some(&true)
     }
 
     pub(crate) fn record_connection_velocities(
@@ -1832,7 +1845,13 @@ impl<'a> FaceForcing<'a> {
     /// ended at `stage`. It differs from [`Self::velocity`] on perimeter faces only: a closed
     /// face carries a velocity while its cell drains below the face invert, a normal-depth
     /// face uses its normal-depth flow, and another imposed flow uses the binary32 velocity.
-    fn courant_velocity(&self, face: usize, discharge: f64, stage: &[f64]) -> f64 {
+    fn courant_velocity(&self, face: usize, discharge: f64, stage: Option<&[f64]>) -> f64 {
+        if self.is_weir_face(face) {
+            return 0.0;
+        }
+        let Some(stage) = stage else {
+            return self.velocity(face, discharge);
+        };
         if self.area.mesh.boundary_cell(face).is_none() || self.connection_slot[face] != NO_SLOT {
             return self.velocity(face, discharge);
         }
@@ -1871,10 +1890,7 @@ impl<'a> FaceForcing<'a> {
         let _p = crate::prof::phase("model.courant");
         let mut best = (0.0, None);
         for (i, &q) in discharge.iter().enumerate() {
-            let velocity = match stage {
-                Some(stage) => self.courant_velocity(i, q, stage),
-                None => self.velocity(i, q),
-            };
+            let velocity = self.courant_velocity(i, q, stage);
             let courant = velocity.abs() * seconds * self.gradients[i].inverse_distance * scale;
             visit(i, courant);
             if courant > best.0 {
@@ -1921,10 +1937,7 @@ impl<'a> FaceForcing<'a> {
             for (offset, (value, day)) in values.iter_mut().zip(days).enumerate() {
                 let i = first + offset;
                 let q = discharge[i];
-                let velocity = match stage {
-                    Some(stage) => self.courant_velocity(i, q, stage),
-                    None => self.velocity(i, q),
-                };
+                let velocity = self.courant_velocity(i, q, stage);
                 let courant = velocity.abs() * seconds * self.gradients[i].inverse_distance * scale;
                 update(value, day, courant);
                 if courant > best.0 {
@@ -2483,6 +2496,26 @@ pub(crate) mod tests {
         ));
     }
 
+    /// The faces of a weir equation keep their flow in the output and have no Courant number, as in
+    /// HEC-RAS 7.0.2.
+    #[test]
+    fn a_weir_equation_face_has_no_courant_number() {
+        let area = two_cell_area();
+        let mut forcing = FaceForcing::new(&area, &[]).unwrap();
+        let stage = [104.0, 103.0];
+        forcing.update(&stage, 0.0, 1.0).unwrap();
+        let discharge = [0.0, 0.0, 50.0];
+        let largest = |forcing: &FaceForcing<'_>, stage| {
+            forcing.visit_face_courants(30.0, &discharge, stage, 1.0, |_, _| {})
+        };
+        assert_eq!(largest(&forcing, None).1, Some(2));
+        forcing.record_interior_weir_area(2, 4.0);
+        for stage in [None, Some(&stage[..])] {
+            assert_eq!(largest(&forcing, stage).0, 0.0);
+        }
+        assert_eq!(forcing.output_flow(2, 50.0, &stage, false, 1.0), 50.0);
+    }
+
     /// A row of `n` cells whose beds and faces fall one foot in five cells.
     fn sloping_area(n: usize) -> FlowArea {
         let mut mesh = crate::dw_partial::tests::strip_of(n);
@@ -2581,7 +2614,7 @@ pub(crate) mod tests {
                     .map(|face| {
                         (
                             forcing.output_velocity_exact(face, discharge[face], &stage, false),
-                            forcing.courant_velocity(face, discharge[face], &stage),
+                            forcing.courant_velocity(face, discharge[face], Some(&stage)),
                             forcing.output_face_stage_exact(face),
                             forcing.output_flow(face, discharge[face], &stage, false, 1.5),
                         )
