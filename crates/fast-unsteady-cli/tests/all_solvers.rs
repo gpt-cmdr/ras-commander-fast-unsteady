@@ -46,7 +46,9 @@ fn compare(hdf: &Path, flags: &[&str]) -> Value {
             row["available_on_host"].as_bool().unwrap()
         );
         if row["available_on_host"] == false {
-            assert!(!row["unavailable_reason"].as_str().unwrap().is_empty());
+            let reason = row["unavailable_reason"].as_str().unwrap();
+            assert!(!reason.is_empty());
+            assert!(!reason.contains(name), "{reason}");
         }
         assert!(row["qualified"].is_boolean());
         if row["status"] == "supported" {
@@ -170,6 +172,18 @@ fn physical_cells_exit_codes_and_host_availability() {
     if !cfg!(feature = "gpu-amg") {
         assert_eq!(rows[3]["available_on_host"], false);
         assert_eq!(rows[4]["available_on_host"], false);
+        assert!(
+            rows[3]["unavailable_reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("GPU-assisted")
+        );
+        assert!(
+            rows[4]["unavailable_reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("Full GPU")
+        );
     }
     if cfg!(feature = "faer") {
         assert_eq!(rows[1]["exit_code"], 4, "{matrix}");
@@ -352,10 +366,7 @@ fn a_missing_plugin_rules_out_both_gpu_solvers() {
     assert_eq!(matrix["plan_summary"]["host_gpu_available"], false);
     for row in &matrix["solvers"].as_array().unwrap()[3..] {
         assert_eq!(row["available_on_host"], false);
-        assert_eq!(
-            row["unavailable_reason"],
-            "Could not load the CUDA AGMG plugin"
-        );
+        assert_eq!(row["unavailable_reason"], "Could not load the CUDA plugin");
         assert_ne!(matrix["recommended"]["solver"], row["solver"]);
     }
 }

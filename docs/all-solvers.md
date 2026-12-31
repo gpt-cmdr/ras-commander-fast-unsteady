@@ -4,7 +4,7 @@
 fast-unsteady capabilities Channel.p01.tmp.hdf --all-solvers
 ```
 
-Use this command to populate a solver picker. It opens and validates one bundle,
+Use this Fast Unsteady Engine command to populate a solver picker. It opens and validates one bundle,
 checks five explicit solver requests against it and prints one JSON object. It
 doesn't run a time step or write results. Without `--all-solvers`, the existing
 single-solver report and exit codes still apply.
@@ -57,6 +57,19 @@ or `SWE-LIA`), `mixed` for different area settings, or `null` when absent.
 
 ### Solver rows
 
+Use the identifier on the command line and in JSON. A solver picker can show
+the corresponding display name.
+
+| Identifier | Display name |
+| --- | --- |
+| `mkl` | Intel MKL |
+| `faer` | Pure Rust |
+| `amg` | Multigrid |
+| `gpu-amg` | GPU-assisted |
+| `gpu-amg-vram` | Full GPU |
+
+The matrix reports the following fields for each solver.
+
 | Field | Meaning |
 | --- | --- |
 | `solver` | Canonical name to pass to `--solver`. |
@@ -82,7 +95,7 @@ No recommendation grants an opt-in. The matrix uses the same qualification
 table as the solve receipt. A supported solver can be unqualified. Only a
 completed solve can account for events during the run, such as repeated steps.
 
-The host check uses the compiled backend list, the linked oneMKL runtime
+The host check uses the compiled backend list, the linked Intel MKL runtime
 version and the configured CUDA device's plugin, ABI and FP64 checks.
 `host_gpu_available` means the hybrid backend can use that device. A resident
 run also needs the plugin entry points for its equation set. These checks

@@ -162,7 +162,7 @@ USAGE:
       are aliases for --allow-unqualified-feature KEY. Each requires one explicit feature key.
       recommended is null or a solver and a hint of at most 10 words
       based on plan and host facts. Prefer supported over opt-in and skip unavailable solvers.
-      Prefer oneMKL for 1D and coupled plans, faer for 2D-only plans below 8,000 cells and for
+      Prefer Intel MKL for 1D and coupled plans, Pure Rust for 2D-only plans below 8,000 cells and for
       standalone diffusion wave, and GPU for standalone diffusion wave from 292,000 cells.
       See docs/all-solvers.md.
       --solver names the FV 1D backend a later solve will use, so a plan that backend rejects

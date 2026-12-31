@@ -166,13 +166,25 @@ fn recommend(plan: &PlanSummary<'_>, rows: &[Row]) -> Option<Recommendation> {
     Some(Recommendation { solver, hint })
 }
 
+/// Desktop labels are for people. Arguments and JSON identifiers always use Backend::name().
+fn display_name(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Faer => "Pure Rust",
+        Backend::Mkl => "Intel MKL",
+        Backend::Amg => "Multigrid",
+        Backend::GpuAmg => "GPU-assisted",
+        Backend::GpuAmgVram => "Full GPU",
+    }
+}
+
 /// A plugin that loads can still lack a suitable device. Probe the selected device once,
 /// including the ABI and FP64 checks the solver performs before its first system.
 #[cfg(feature = "gpu-amg")]
 fn gpu_probe() -> Result<(), String> {
     use fast_unsteady_gpu_dw_cuda::{AgmgLibrary, backend::device_capabilities_from_info};
-    let options = solver_env::gpu_amg_options(&settings::process_env).map_err(|e| e.detail)?;
-    let plugin = AgmgLibrary::global().map_err(|_| "Could not load the CUDA AGMG plugin")?;
+    let options = solver_env::gpu_amg_options(&settings::process_env)
+        .map_err(|_| "The GPU settings are invalid")?;
+    let plugin = AgmgLibrary::global().map_err(|_| "Could not load the CUDA plugin")?;
     let info = plugin
         .probe(options.device_id)
         .map_err(|_| format!("CUDA device {} failed the plugin probe", options.device_id))?;
@@ -184,7 +196,7 @@ fn gpu_probe() -> Result<(), String> {
 
 #[cfg(not(feature = "gpu-amg"))]
 fn gpu_probe() -> Result<(), String> {
-    Err("This build has no gpu-amg feature".into())
+    Err("This build has no GPU support".into())
 }
 
 fn unavailable(
@@ -195,11 +207,14 @@ fn unavailable(
     #[cfg(not(feature = "gpu-amg"))]
     let _ = plan;
     if !backend.available() {
-        return Some(format!("{} is unavailable in this build", backend.name()));
+        return Some(format!(
+            "{} is unavailable in this build",
+            display_name(backend)
+        ));
     }
     match backend {
         Backend::Mkl if fast_unsteady_linalg::mkl_version().is_none() => {
-            Some("Could not verify the oneMKL runtime version".into())
+            Some("Could not verify the Intel MKL runtime version".into())
         }
         Backend::GpuAmg | Backend::GpuAmgVram => {
             if let Err(reason) = gpu {
@@ -209,10 +224,14 @@ fn unavailable(
             if backend.is_resident() {
                 use fast_unsteady_gpu_dw_cuda::{vram_dw_available, vram_swe_available};
                 if plan.swe() && !vram_swe_available() {
-                    return Some("CUDA plugin lacks resident SWE support".into());
+                    return Some(
+                        "The CUDA plugin lacks Full GPU support for shallow water equations".into(),
+                    );
                 }
                 if !plan.swe() && !vram_dw_available() {
-                    return Some("CUDA plugin lacks resident diffusion-wave support".into());
+                    return Some(
+                        "The CUDA plugin lacks Full GPU support for diffusion wave".into(),
+                    );
                 }
             }
             None
@@ -226,9 +245,11 @@ fn plain_reason(key: &str, opt_in: bool) -> &'static str {
     if opt_in {
         return match key {
             route::UNQUALIFIED_GPU_DW_VRAM => {
-                "Running diffusion wave in GPU memory requires explicit consent."
+                "Using Full GPU for diffusion wave requires explicit consent."
             }
-            route::UNQUALIFIED_GPU_SWE => "The GPU shallow water solver requires explicit consent.",
+            route::UNQUALIFIED_GPU_SWE => {
+                "Solving the shallow water equations on a GPU requires explicit consent."
+            }
             "bc.2d_normal_depth.swe_elm" => {
                 "The shallow water solver needs permission to use the normal depth outlet."
             }
@@ -240,9 +261,7 @@ fn plain_reason(key: &str, opt_in: bool) -> &'static str {
     }
     match key {
         "route.backend_unavailable" => "This build lacks a solver required by the plan.",
-        route::VRAM_RESIDENT_UNAVAILABLE => {
-            "The requested settings do not allow a run in GPU memory."
-        }
+        route::VRAM_RESIDENT_UNAVAILABLE => "The requested settings do not allow a Full GPU run.",
         route::admission::AMG_ROUTE_UNQUALIFIED => {
             "This solver does not support the plan's combination of equations."
         }
@@ -543,6 +562,30 @@ mod tests {
         assert_eq!(pick.solver, expected);
         assert!(pick.hint.split_whitespace().count() <= 10, "{}", pick.hint);
         pick.hint
+    }
+
+    #[test]
+    fn display_names_leave_solver_ids_and_measured_hints_unchanged() {
+        let labels = [
+            "Intel MKL",
+            "Pure Rust",
+            "Multigrid",
+            "GPU-assisted",
+            "Full GPU",
+        ];
+        assert_eq!(describe::SOLVERS.map(display_name), labels);
+        for row in supported() {
+            for plan in [
+                plan(true, None, 0),
+                plan(true, Some("Diffusion Wave"), u64::MAX),
+                plan(false, Some("Diffusion Wave"), GPU_DW_CELLS),
+                plan(false, Some("SWE-ELM"), 20),
+                plan(false, Some("SWE-LIA"), 8_000),
+            ] {
+                let hint = check(&plan, std::slice::from_ref(&row), row.solver);
+                assert!(!labels.iter().any(|label| hint.contains(label)));
+            }
+        }
     }
 
     #[test]
