@@ -37,20 +37,18 @@ pub struct InitialState {
     pub source: IcSource,
     /// Whether the sidecar flows equal the oracle's flows bit for bit (`None` without oracle).
     pub flows_match_oracle: Option<bool>,
-    /// The flows the plan enters, before the steady solution takes the lateral exchange from
-    /// them. Kept under the 6.6 rule set only.
-    #[serde(skip)]
-    pub(crate) entered: Option<Vec<f32>>,
 }
 
 impl InitialState {
-    /// The lateral exchange the start profile takes between section `i` and the next one.
-    /// HEC-RAS 6.6 leaves the plan's own flow changes out of it.
-    pub(crate) fn steady_exchange(&self, i: usize) -> f32 {
-        let step = self.q[i] - self.q[i + 1];
-        match &self.entered {
-            Some(entered) => step - (entered[i] - entered[i + 1]),
-            None => step,
+    /// Flow already exchanged across a lateral before warm-up. The 6.6 startup
+    /// profile defers *all* lateral exchange to warm-up (see Model::read).
+    /// Changes in the entered section flows must not become a lateral source,
+    /// even when the start profile came from a native results file.
+    pub(crate) fn warmup_exchange(&self, i: usize, hecras_6_6: bool) -> f32 {
+        if hecras_6_6 {
+            0.0
+        } else {
+            self.q[i] - self.q[i + 1]
         }
     }
 }
@@ -302,7 +300,6 @@ impl InitialState {
             q: if use_oracle_flow { q_oracle } else { q_side },
             source: IcSource::NativeOracle,
             flows_match_oracle: Some(flows_match_oracle),
-            entered: None,
         })
     }
 
@@ -406,8 +403,6 @@ impl InitialState {
             prescribed.is_some(),
         )?;
         let mixed = crate::lpi::Lpi::from_text(&text)?.is_some();
-        let entered = (b.summary.ruleset == Some(fast_unsteady_bundle::ruleset::RuleSet::Hecras66))
-            .then(|| q.clone());
         let (prof, spill) = if let Some(weir) = weir.filter(|w| {
             let (_, receiver) = w.steady_reach_nodes();
             let reach_count = 1 + usize::from(receiver.is_some());
@@ -453,7 +448,6 @@ impl InitialState {
                 q,
                 source: IcSource::Computed,
                 flows_match_oracle: None,
-                entered,
             },
             prof,
             spill,
@@ -578,7 +572,6 @@ impl InitialState {
                         q,
                         source: IcSource::Computed,
                         flows_match_oracle: None,
-                        entered: None,
                     },
                     applied,
                 ));
@@ -754,6 +747,23 @@ mod tests {
             row_z: (1..=7).map(|i| 2 * i).collect(),
             nrow: 14,
             storage_attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn warmup_defers_lateral_exchange_independently_of_the_profile_source() {
+        use super::{IcSource, InitialState};
+        for source in [IcSource::Computed, IcSource::NativeOracle] {
+            let start = InitialState {
+                z: vec![4.0; 3],
+                q: vec![20.0, 26.0, 22.0],
+                source,
+                flows_match_oracle: None,
+            };
+            assert_eq!(start.warmup_exchange(0, true), 0.0);
+            assert_eq!(start.warmup_exchange(1, true), 0.0);
+            assert_eq!(start.warmup_exchange(0, false), -6.0);
+            assert_eq!(start.warmup_exchange(1, false), 4.0);
         }
     }
 

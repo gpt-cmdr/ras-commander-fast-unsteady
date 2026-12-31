@@ -6,12 +6,57 @@ use crate::htab::XsProps;
 use crate::model::Model;
 use crate::network::Network;
 use crate::structure_rating::{
-    LowTailwaterGap, RatingFamily, read_families, read_river_boundaries,
+    LowTailwaterGap, OutsideRating, RatingFamily, read_families, read_river_boundaries,
 };
 use fast_unsteady_bundle::Bundle;
 use fast_unsteady_linalg::hec_skyline::SkylineSystem;
 use serde::Serialize;
+use std::cell::Cell;
 use std::collections::BTreeMap;
+
+/// One count per out-of-range lookup. The four cause counts can overlap.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct RatingCounts {
+    pub trials: u64,
+    pub accepted: u64,
+    pub high_tailwater: u64,
+    pub low_tailwater: u64,
+    pub free_flow: u64,
+    pub submerged_flow: u64,
+}
+
+impl RatingCounts {
+    fn record(counter: &Cell<Self>, outside: OutsideRating, trial: bool) {
+        if outside == OutsideRating::default() {
+            return;
+        }
+        let mut tally = counter.get();
+        tally.trials += u64::from(trial);
+        tally.accepted += u64::from(!trial);
+        tally.high_tailwater += u64::from(outside.high_tailwater);
+        tally.low_tailwater += u64::from(outside.low_tailwater);
+        tally.free_flow += u64::from(outside.free_flow);
+        tally.submerged_flow += u64::from(outside.submerged_flow);
+        counter.set(tally);
+    }
+}
+
+impl Bridge {
+    pub(crate) fn rating_counts(&self, state: &Assembler) -> RatingCounts {
+        state.rating_counts[self.upstream].get()
+    }
+
+    fn record_range(&self, state: &Assembler, flows: [f32; 2], tailwater: f32, trial: bool) {
+        let index = &state.curve_index[self.upstream];
+        let outside = self.family.outside_rating(
+            flows,
+            tailwater,
+            (index.get() != 0).then_some(index),
+            self.low_tailwater_lookup,
+        );
+        RatingCounts::record(&state.rating_counts[self.upstream], outside, trial);
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Bridge {
@@ -284,6 +329,7 @@ impl Bridge {
         } else {
             (qin.max(0.001), qout.max(0.001))
         };
+        self.record_range(state, [qu, qd], zd, true);
         let (free, free_slope) = self.family.free_headwater(qu);
         let curve_index = m
             .bridge_curve_memory
@@ -343,11 +389,18 @@ impl Bridge {
 pub(crate) fn check_accepted_crossings(
     bridges: &BTreeMap<usize, Bridge>,
     stages: &[[f32; 2]],
+    state: &Assembler,
     flow: impl Fn(usize) -> f32,
     hour: Option<f32>,
 ) -> Result<(), Refusal> {
     for (bridge, &pair) in bridges.values().zip(stages) {
         let flows = [flow(bridge.upstream), flow(bridge.downstream)];
+        let reverse = flows[0] < 0.0;
+        if reverse == (flows[1] < 0.0) {
+            let tailwater = if reverse { pair[0] } else { pair[1] };
+            let magnitudes = flows.map(|q| q.abs().max(0.001));
+            bridge.record_range(state, magnitudes, tailwater, false);
+        }
         if let Some(found) = bridge.low_tailwater_gap(flows, pair) {
             return Err(bridge.gap_refusal(found, flows[0].abs(), hour));
         }
@@ -419,7 +472,13 @@ mod tests {
             hecras_6_6: false,
         };
         let bridges = BTreeMap::from([(3, bridge)]);
-        check_accepted_crossings(&bridges, &[stages], |i| flows[i - 3], hour)
+        check_accepted_crossings(
+            &bridges,
+            &[stages],
+            &Assembler::new(5),
+            |i| flows[i - 3],
+            hour,
+        )
     }
 
     fn check(stages: [f32; 2], flows: [f32; 2], hour: Option<f32>) -> Result<(), Refusal> {

@@ -25,6 +25,15 @@ pub struct RatingFamily {
     submerged: Vec<Vec<RatingPoint>>,
 }
 
+/// Limits crossed by one trial or accepted state. More than one may apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OutsideRating {
+    pub high_tailwater: bool,
+    pub low_tailwater: bool,
+    pub free_flow: bool,
+    pub submerged_flow: bool,
+}
+
 /// In-range interpolation of the submerged family at a prescribed flow and tailwater.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SubmergedHeadwater {
@@ -103,48 +112,86 @@ impl RatingFamily {
         curve_index: Option<&Cell<u32>>,
         low_tailwater: bool,
     ) -> Option<SubmergedHeadwater> {
-        let n = self.submerged.len();
-        if let Some(index) = curve_index
-            && n >= 2
-            && tailwater <= self.submerged[0][0].headwater
-        {
-            // Where the lowest curve gives no headwater the stored pair is left alone;
-            // otherwise it moves to the lowest pair.
-            if self.beyond_the_lowest_curve(flow, tailwater) {
-                return None;
+        let [left, right] = self.crossing_bracket(flow, tailwater, curve_index, low_tailwater)?;
+        let s = self.submerged_from_bracket(flow, tailwater, left, right)?;
+        Some(if tailwater > right[0].headwater && s.elevation > free {
+            SubmergedHeadwater {
+                elevation: tailwater,
+                flow_slope: 0.0,
+                tailwater_slope: 0.0,
             }
-            index.set(2);
+        } else {
+            s
+        })
+    }
+
+    /// Choose the same pair for the solve and for range checks, including curve-memory ties.
+    fn crossing_bracket(
+        &self,
+        flow: f32,
+        tailwater: f32,
+        curve_index: Option<&Cell<u32>>,
+        low_tailwater: bool,
+    ) -> Option<[&[RatingPoint]; 2]> {
+        let n = self.submerged.len();
+        if n < 2 || !tailwater.is_finite() {
+            return None;
         }
-        if low_tailwater && n >= 2 && tailwater <= self.submerged[0][0].headwater {
-            return self.low_tailwater_headwater(flow, tailwater);
+        if tailwater <= self.submerged[0][0].headwater {
+            if let Some(index) = curve_index {
+                if self.beyond_the_lowest_curve(flow, tailwater) {
+                    return None;
+                }
+                index.set(2);
+            }
+            if low_tailwater {
+                return (!self.beyond_the_lowest_curve(flow, tailwater))
+                    .then(|| [self.submerged[0].as_slice(), self.submerged[1].as_slice()]);
+            }
         }
-        if n >= 2 && tailwater > self.submerged[n - 1][0].headwater {
+        if tailwater > self.submerged[n - 1][0].headwater {
             if let Some(index) = curve_index {
                 index.set(n as u32);
             }
-            let s = self.submerged_from_bracket(
-                flow,
-                tailwater,
-                &self.submerged[n - 2],
-                &self.submerged[n - 1],
-            )?;
-            return Some(if s.elevation > free {
-                SubmergedHeadwater {
-                    elevation: tailwater,
-                    flow_slope: 0.0,
-                    tailwater_slope: 0.0,
-                }
-            } else {
-                s
-            });
+            return Some([&self.submerged[n - 2], &self.submerged[n - 1]]);
         }
         match curve_index {
-            Some(index) => {
-                let [left, right] = self.tailwater_bracket_from(tailwater, index)?;
-                self.submerged_from_bracket(flow, tailwater, left, right)
-            }
-            None => self.submerged_headwater(flow, tailwater),
+            Some(index) => self.tailwater_bracket_from(tailwater, index),
+            None => self.tailwater_bracket(tailwater),
         }
+    }
+
+    /// Check the two geometric section discharges separately. A dry tailwater for which the
+    /// solver only uses the free-flow row is not a downward extrapolation. Probing an accepted
+    /// state must never change which pair the following Newton iteration uses.
+    pub(crate) fn outside_rating(
+        &self,
+        [qu, qd]: [f32; 2],
+        tailwater: f32,
+        curve_index: Option<&Cell<u32>>,
+        low_tailwater: bool,
+    ) -> OutsideRating {
+        let mut outside = OutsideRating {
+            free_flow: qu > self.free_flow.last().unwrap().flow,
+            ..Default::default()
+        };
+        let index = curve_index.cloned();
+        if let Some([left, right]) =
+            self.crossing_bracket(qd, tailwater, index.as_ref(), low_tailwater)
+        {
+            outside.low_tailwater = tailwater < left[0].headwater;
+            outside.high_tailwater = tailwater > right[0].headwater;
+            // Beyond the right curve the lookup returns to free flow. Beyond the left
+            // curve only, it substitutes the free ordinate for that side of the blend.
+            let beyond_left = qd > left.last().unwrap().flow;
+            let beyond_right = qd > right.last().unwrap().flow;
+            outside.submerged_flow =
+                beyond_right || (beyond_left && tailwater != right[0].headwater);
+            if beyond_left && !beyond_right {
+                outside.free_flow |= qd > self.free_flow.last().unwrap().flow;
+            }
+        }
+        outside
     }
 
     /// At or below the lowest submerged curve: the free-flow row is taken when the flow reaches
@@ -740,6 +787,63 @@ mod tests {
                 vec![point(0.0, 552.0), point(5000.0, 553.0)],
             ],
         }
+    }
+
+    #[test]
+    fn only_actual_rating_limits_count_and_probing_does_not_move_the_pair() {
+        let family = three_curves();
+        let memory = Cell::new(3);
+        let probe = |qu, qd, tw| family.outside_rating([qu, qd], tw, Some(&memory), true);
+        let inside = OutsideRating::default();
+        for tw in [548.0, 550.0, 552.0] {
+            assert_eq!(probe(10_000.0, 5000.0, tw), inside);
+        }
+        assert_eq!(
+            probe(10_001.0, 5001.0, 553.0),
+            OutsideRating {
+                free_flow: true,
+                submerged_flow: true,
+                high_tailwater: true,
+                ..inside
+            }
+        );
+        assert_eq!(
+            probe(10_000.0, 4999.0, 547.0),
+            OutsideRating {
+                low_tailwater: true,
+                ..inside
+            }
+        );
+        // At the lower curve's end the solver switches to free flow.
+        assert_eq!(probe(10_000.0, 5000.0, 547.0), inside);
+        assert_eq!(family.outside_rating([1.0; 2], 547.0, None, false), inside);
+        assert_eq!(memory.get(), 3);
+    }
+
+    #[test]
+    fn a_shorter_lower_curve_counts_only_when_it_participates_in_the_blend() {
+        let mut family = three_curves();
+        family.submerged[0][1].flow = 3000.0;
+        let flow = [100.0, 4000.0];
+        assert!(
+            family
+                .outside_rating(flow, 549.0, None, true)
+                .submerged_flow
+        );
+        assert_eq!(
+            family.outside_rating(flow, 550.0, None, true),
+            OutsideRating::default()
+        );
+        family.submerged.clear();
+        assert_eq!(
+            family.outside_rating(flow, 553.0, None, true),
+            OutsideRating::default()
+        );
+        assert!(
+            family
+                .outside_rating([12_000.0, 1.0], 550.0, None, false)
+                .free_flow
+        );
     }
 
     #[test]

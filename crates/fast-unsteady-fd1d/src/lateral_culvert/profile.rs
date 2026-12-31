@@ -23,20 +23,6 @@ struct Section {
     width: f32,
 }
 
-fn circular_section(diameter: f32, depth: f32) -> Section {
-    let radius = diameter * 0.5;
-    let ordinate = depth.min(diameter) - radius;
-    let angle = asinf(ordinate / radius);
-    let arc = (angle + angle) + CIRCLE_PI;
-    let width = diameter * cosf(angle);
-    let area = (arc * 0.5) * (radius * radius) + (width * 0.5) * ordinate;
-    Section {
-        area,
-        radius: area / (radius * arc),
-        width,
-    }
-}
-
 enum InletProfile {
     Open(f32),
     Pressurized { open_length: f32 },
@@ -48,9 +34,24 @@ fn area_cube(area: f32) -> f32 {
 }
 
 impl Barrel {
+    fn circular_section(&self, depth: f32) -> Section {
+        let diameter = self.diameter;
+        let radius = diameter * 0.5;
+        let ordinate = depth.min(diameter) - radius;
+        let angle = asinf(ordinate / radius);
+        let arc = (angle + angle) + CIRCLE_PI;
+        let width = diameter * cosf(angle, self.lateral_6_6);
+        let area = (arc * 0.5) * (radius * radius) + (width * 0.5) * ordinate;
+        Section {
+            area,
+            radius: area / (radius * arc),
+            width,
+        }
+    }
+
     fn section(&self, depth: f32) -> Section {
         match self.shape {
-            Shape::Circular | Shape::CircularCmp => circular_section(self.diameter, depth),
+            Shape::Circular | Shape::CircularCmp => self.circular_section(depth),
             Shape::Rectangular { width } => {
                 let y = depth.min(self.diameter);
                 let area = width * y;
@@ -80,7 +81,7 @@ impl Barrel {
         }
         let critical_flow = (flow * flow) / self.gravity;
         let upper = self.diameter * 0.938;
-        let limit = circular_section(self.diameter, upper);
+        let limit = self.circular_section(upper);
         if 1.01 * critical_flow > area_cube(limit.area) / limit.width {
             return self.diameter;
         }
@@ -88,8 +89,8 @@ impl Barrel {
         let mut reaches_upper = 0;
         if depth < self.diameter {
             for _ in 0..10 {
-                let shifted = circular_section(self.diameter, depth + 0.001);
-                let current = circular_section(self.diameter, depth);
+                let shifted = self.circular_section(depth + 0.001);
+                let current = self.circular_section(depth);
                 let area_slope = (shifted.area - current.area) / 0.001;
                 let width_slope = (shifted.width - current.width) / 0.001;
                 let residual = area_cube(current.area) - current.width * critical_flow;
@@ -123,7 +124,7 @@ impl Barrel {
                     self.diameter
                 };
             }
-            let section = circular_section(self.diameter, depth);
+            let section = self.circular_section(depth);
             let residual = critical_flow - area_cube(section.area) / section.width;
             increment *= 0.5;
             if residual >= 0.0 {

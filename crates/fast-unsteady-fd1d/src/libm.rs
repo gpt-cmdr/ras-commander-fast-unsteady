@@ -143,10 +143,29 @@ pub(crate) fn asinf(x: f32) -> f32 {
     }
 }
 
-pub(crate) fn cosf(x: f32) -> f32 {
+/// Circular barrel widths use cos(asin(t)), so the angle is in [-pi/2, pi/2].
+/// Reduce to the nearest multiple of pi/64. On the residual interval [-H,H]
+/// approximate cos(r) and sin(r)/r by even quadratics. Dropping T4 in
+/// r^4 = H^4 (T4(r/H) + 8 (r/H)^2 - 1) / 8 gives the coefficients below.
+/// The 6.6 rounding pattern matters even during warm-up. See docs/libm.md.
+fn lateral_cosine_66(angle: f32) -> f32 {
+    const H: f64 = std::f64::consts::PI / 128.0;
+    const H2: f64 = H * H;
+    const H4: f64 = H2 * H2;
+    let x = f64::from(angle);
+    let center = (x / (2.0 * H)).round() * (2.0 * H);
+    let r = x - center;
+    let cos_r = 1.0 - H4 / 192.0 - r * r * (0.5 - H2 / 24.0);
+    let sin_r = r * (1.0 - H4 / 960.0 - r * r * (1.0 / 6.0 - H2 / 120.0));
+    let (sin, cos) = center.sin_cos();
+    (cos * cos_r - sin * sin_r) as f32
+}
+
+pub(crate) fn cosf(x: f32, lateral_6_6: bool) -> f32 {
     match loaded().cos {
         // SAFETY: the loaded C `cosf` export accepts any f32.
         Some(f) => unsafe { f(x) },
+        None if lateral_6_6 => lateral_cosine_66(x),
         None => f64::from(x).cos() as f32,
     }
 }
@@ -194,6 +213,31 @@ fn load(_path: &str) -> std::io::Result<(PowF, Option<UnaryF>, Option<UnaryF>)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lateral_width_cosine_matches_synthetic_66_samples() {
+        // Sample the two rounding directions on a uniform milliradian grid.
+        for (angle, bits) in [
+            (0.003, 0x3f7f_ffb4),
+            (0.290, 0x3f75_4f78),
+            (0.480, 0x3f63_121a),
+            (0.837, 0x3f2b_710c),
+            (1.439, 0x3e06_91ae),
+        ] {
+            assert_eq!(lateral_cosine_66(angle).to_bits(), bits);
+            assert_eq!(lateral_cosine_66(-angle).to_bits(), bits);
+        }
+        for i in 0..=4096 {
+            let angle = (i as f32 / 4096.0) * std::f32::consts::FRAC_PI_2;
+            let reference = f64::from(angle).cos() as f32;
+            assert!(
+                lateral_cosine_66(angle)
+                    .to_bits()
+                    .abs_diff(reference.to_bits())
+                    <= 1
+            );
+        }
+    }
 
     #[test]
     fn require_switch_accepts_only_zero_or_one() {
