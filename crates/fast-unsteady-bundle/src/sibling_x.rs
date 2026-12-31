@@ -1227,6 +1227,17 @@ mod tests {
 NODE   1Main            1000                                   0\r\n\
 NODE   1Main            500                                    0\r\n";
 
+    fn short_id_mismatch(err: BundleError) -> String {
+        let BundleError::Invalid(checks) = err else {
+            panic!("{err}");
+        };
+        checks
+            .into_iter()
+            .find(|c| !c.ok && c.item == "execution sidecar: plan short ID matches")
+            .expect("short ID mismatch")
+            .detail
+    }
+
     #[test]
     fn default_refuses_mismatched_short_id_and_sibling_flag_admits_matching_geometry() {
         let dir = TempDir::new("admit");
@@ -1235,13 +1246,7 @@ NODE   1Main            500                                    0\r\n";
 
         // Default mode still refuses mismatched execution sidecar short ID.
         let err = Bundle::open(&hdf, None).err().expect("default must refuse");
-        let BundleError::Invalid(checks) = err else {
-            panic!("{err}");
-        };
-        let mismatch = checks
-            .iter()
-            .find(|c| !c.ok && c.item == "execution sidecar: plan short ID matches")
-            .expect("short ID mismatch");
+        let detail = short_id_mismatch(err);
         for hint in [
             "SIBLING_500YR",
             "TARGET_100YR",
@@ -1250,9 +1255,10 @@ NODE   1Main            500                                    0\r\n";
             "Re-prepare",
             "HEC-RAS",
             "--x-from-sibling-plan",
+            "geometry and schematic checks pass",
             "unqualified",
         ] {
-            assert!(mismatch.detail.contains(hint), "{}", mismatch.detail);
+            assert!(detail.contains(hint), "{detail}");
         }
 
         // With sibling flag, matching geometry/schematic invariants admit the bundle and record
@@ -1274,6 +1280,27 @@ NODE   1Main            500                                    0\r\n";
         assert_eq!(sibling.sidecar_short_id, "SIBLING_500YR");
         assert_eq!(sibling.plan_geometry_number, "04");
         assert_eq!(sibling.sidecar_geometry_number, "04");
+    }
+
+    #[test]
+    fn mismatched_short_id_with_another_geometry_points_to_the_x_override() {
+        let dir = TempDir::new("x-override");
+        let target = execution_text(RELEASE, "TARGET", 2, "SynthRiver", TWO_XS);
+        let hdf = write_case(&dir, "TARGET", &target, false, "");
+        let other = execution_text(RELEASE, "OTHER", 2, "SynthRiver", TWO_XS);
+        std::fs::write(dir.0.join("Synth.x05"), other).unwrap();
+
+        let err = Bundle::open(&hdf, Some("05")).err().expect("wrong sidecar");
+        let detail = short_id_mismatch(err);
+        for hint in ["OTHER", "TARGET", ".x05", ".x04", "Remove --x", "--x 04"] {
+            assert!(detail.contains(hint), "{detail}");
+        }
+        assert!(
+            !detail.contains("overwrote") && !detail.contains("Re-prepare"),
+            "{detail}"
+        );
+        assert!(Bundle::open(&hdf, None).is_ok());
+        assert!(Bundle::open(&hdf, Some("04")).is_ok());
     }
 
     #[test]
