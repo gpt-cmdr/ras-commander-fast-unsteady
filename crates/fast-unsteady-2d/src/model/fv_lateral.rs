@@ -17,7 +17,11 @@ use fast_unsteady_fv1d::plan::{self, MeshLateral, MeshTrial};
 use fast_unsteady_fv1d::step::{CellInflows, WetStepSolution};
 use fast_unsteady_h5::build::{attr_f32, attr_str};
 use fast_unsteady_linalg::LinearSolver;
-use fast_unsteady_results::{ResultsTree, UNSTEADY, time::axis, twod::DssIntervals};
+use fast_unsteady_results::{
+    ResultsTree, UNSTEADY,
+    time::{Instant, axis_within},
+    twod::DssIntervals,
+};
 use std::collections::BTreeMap;
 
 pub(crate) struct FvLateralModel {
@@ -144,15 +148,26 @@ impl FvLateralModel {
         self.weirs.len() as u64
     }
 
+    #[allow(dead_code)]
     pub fn solve(
         &self,
         bundle: &Bundle,
         river_solver: &mut dyn LinearSolver,
         mesh_solver: Box<dyn LinearSolver>,
     ) -> Result<(ResultsTree, Output), String> {
+        self.solve_with_stop(bundle, river_solver, mesh_solver, None)
+    }
+
+    pub fn solve_with_stop(
+        &self,
+        bundle: &Bundle,
+        river_solver: &mut dyn LinearSolver,
+        mesh_solver: Box<dyn LinearSolver>,
+        stop_end: Option<Instant>,
+    ) -> Result<(ResultsTree, Output), String> {
         crate::volume_balance::refuse("a plan that couples a 2D area to a 1D reach")?;
         let model = &self.mesh;
-        let times = axis(model.start, model.end, model.output_seconds)?;
+        let times = axis_within(model.start, model.end, model.output_seconds)?;
         let mut area = model.start_area(0, times.len(), mesh_solver, true, None, None)?;
         let mesh = &area.geometry.mesh;
         let mut seeds: Vec<_> = model.boundaries[0]
@@ -176,7 +191,9 @@ impl FvLateralModel {
                 .map(|weir| vec![0.0; weir.pieces.len()])
                 .collect(),
         };
-        let mut tree = plan::solve_mesh_lateral(bundle, river_solver, &mut run)?.tree;
+        let mut tree =
+            plan::solve_mesh_lateral_with_stop(bundle, river_solver, &mut run, stop_end)?.tree;
+        let _results_phase = crate::phases::enter(crate::phases::Phase::Results);
         let mesh_balance = CoupledAreaVolumes {
             start: run.area.volume.initial_storage,
             end: run.area.storage(),

@@ -2,11 +2,12 @@
 
 use fast_unsteady_bundle::BundleSummary;
 use fast_unsteady_fd1d::libm::powf;
-use fast_unsteady_results::time::{parse_datetime, parse_interval};
+use fast_unsteady_results::time::{Instant, parse_datetime, parse_interval};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Schedule {
     dt_hours: f64,
+    step_seconds: i64,
     warmup_steps: usize,
     simulation_steps: usize,
 }
@@ -60,9 +61,37 @@ impl Schedule {
 
         Ok(Self {
             dt_hours: step_seconds as f64 / 3600.0,
+            step_seconds,
             warmup_steps,
             simulation_steps,
         })
+    }
+
+    /// Total modeled simulation span in seconds (excluding warm-up).
+    pub fn simulation_seconds(&self) -> i64 {
+        (self.simulation_steps as i64).saturating_mul(self.step_seconds)
+    }
+
+    /// Shortens the simulation schedule to end at `end` (must lie on the computation step grid and
+    /// not exceed the plan's original window).
+    pub fn cap_window(&mut self, start: Instant, end: Instant) -> Result<(), String> {
+        let duration = end - start;
+        if duration < 0 || self.step_seconds <= 0 || duration % self.step_seconds != 0 {
+            return Err(
+                "capped Q1D simulation window must be a whole number of computation steps".into(),
+            );
+        }
+        let steps = usize::try_from(duration / self.step_seconds)
+            .map_err(|_| "Q1D simulation step count does not fit usize")?;
+        if steps > self.simulation_steps {
+            return Err(format!(
+                "{}: capped window ({steps} steps) exceeds plan window ({} steps)",
+                fast_unsteady_results::bench_window::STOP_AFTER_HOURS_EXCEEDS_WINDOW_KEY,
+                self.simulation_steps
+            ));
+        }
+        self.simulation_steps = steps;
+        Ok(())
     }
 
     /// Steps in solve order. Inlet lookup stays at zero hours during warm-up.
@@ -81,5 +110,58 @@ impl Schedule {
                     warmup,
                 }
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_schedule(
+        step_seconds: i64,
+        warmup_steps: usize,
+        simulation_steps: usize,
+    ) -> Schedule {
+        Schedule {
+            dt_hours: step_seconds as f64 / 3600.0,
+            step_seconds,
+            warmup_steps,
+            simulation_steps,
+        }
+    }
+
+    #[test]
+    fn cap_window_shortens_simulation_steps_and_preserves_warmup() {
+        let start = parse_datetime("01Jan2020 00:00:00").unwrap();
+        let mut sched = sample_schedule(300, 3, 24); // 2 h at 5 min
+        assert_eq!(sched.simulation_seconds(), 7200);
+
+        // Cap to 0.5 h (1800 s = 6 steps).
+        sched.cap_window(start, start + 1800).unwrap();
+        assert_eq!(sched.simulation_seconds(), 1800);
+        let steps: Vec<_> = sched.steps().collect();
+        assert_eq!(steps.len(), 3 + 6);
+        assert_eq!(steps.iter().filter(|s| s.warmup).count(), 3);
+        assert_eq!(steps.iter().filter(|s| !s.warmup).count(), 6);
+        assert!((steps.last().unwrap().elapsed_hours - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cap_window_refuses_exceeding_original_window_or_unaligned_end() {
+        let start = parse_datetime("01Jan2020 00:00:00").unwrap();
+        let mut sched = sample_schedule(300, 0, 12); // 1 h at 5 min
+
+        let err = sched.cap_window(start, start + 3900).unwrap_err();
+        assert!(
+            err.starts_with(
+                fast_unsteady_results::bench_window::STOP_AFTER_HOURS_EXCEEDS_WINDOW_KEY
+            ),
+            "{err}"
+        );
+        // Unchanged on error.
+        assert_eq!(sched.simulation_seconds(), 3600);
+
+        assert!(sched.cap_window(start, start + 450).is_err());
+        assert!(sched.cap_window(start, start - 300).is_err());
     }
 }
