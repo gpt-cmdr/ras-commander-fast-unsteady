@@ -26,8 +26,9 @@ pub fn prepend_base_rows(
     warm: ResultsTree,
     rows: usize,
 ) -> Result<(), String> {
-    if !tree.streamed.is_empty() {
-        return Err("warm-up rows cannot join a series streamed to the result file".into());
+    let slim = fast_unsteady_h5::stage::is_slim();
+    if (!slim && !tree.streamed.is_empty()) || tree.streamed.len() != warm.streamed.len() {
+        return Err("warm-up and main series use incompatible HDF stages".into());
     }
     let root = format!("{BASE_TS}/");
     let length = |tree: &ResultsTree| {
@@ -42,6 +43,21 @@ pub fn prepend_base_rows(
     if extra != rows as u64 || rows == 0 {
         return Err(format!("{extra} warm-up output rows, {rows} expected"));
     }
+    // The slim recorder already sent both spans in time order. Merge only their shapes
+    // and attributes. Stage::finish checks every row against the resulting combined count.
+    for series in &mut tree.streamed {
+        if series.rows != main as usize
+            || !warm.streamed.iter().any(|w| {
+                w.path == series.path
+                    && w.generation == series.generation
+                    && w.width == series.width
+                    && w.rows == rows
+            })
+        {
+            return Err(format!("{}: inconsistent staged warm-up rows", series.path));
+        }
+        series.rows += rows;
+    }
     let mut warm: HashMap<String, Dataset> = warm
         .datasets
         .into_iter()
@@ -55,7 +71,13 @@ pub fn prepend_base_rows(
         let head = warm
             .remove(&dataset.name)
             .ok_or_else(|| format!("{}: no warm-up rows", dataset.name))?;
-        join(dataset, head, main, extra)?;
+        let shape_only = slim
+            && dataset
+                .name
+                .starts_with(fast_unsteady_h5::slim::FIM_SLIM_SERIES_ROOT)
+            && dataset.data.is_empty()
+            && head.data.is_empty();
+        join(dataset, head, main, extra, shape_only)?;
     }
     Ok(())
 }
@@ -73,7 +95,13 @@ fn is_static(name: &str) -> bool {
         .any(|leaf| name.ends_with(leaf))
 }
 
-fn join(dataset: &mut Dataset, head: Dataset, main: u64, extra: u64) -> Result<(), String> {
+fn join(
+    dataset: &mut Dataset,
+    head: Dataset,
+    main: u64,
+    extra: u64,
+    shape_only: bool,
+) -> Result<(), String> {
     let name = &dataset.name;
     let (Some(shape), Some(front)) = (dataset.shape.as_mut(), head.shape.as_ref()) else {
         return Err(format!("{name}: a scalar in the Base Output time series"));
@@ -91,7 +119,7 @@ fn join(dataset: &mut Dataset, head: Dataset, main: u64, extra: u64) -> Result<(
     let width = shape[1..].iter().product::<u64>();
     if dataset.raw_chunks.is_some()
         || rows * extra != front_rows * main
-        || (rows == 0 && width != 0)
+        || (rows == 0 && width != 0 && !shape_only)
     {
         return Err(format!("{name}: the series is not held as plain rows"));
     }

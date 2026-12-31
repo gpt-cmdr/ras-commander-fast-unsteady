@@ -14,7 +14,7 @@ use crate::htab::cell_storage;
 use crate::infiltration::{InfiltrationLoss, LossState};
 use crate::mesh::Mesh;
 use crate::model::warmup_rows::{Recorder, WarmupRows};
-use crate::model::{AreaOutput, Model, Output, PriorState, RegionRun, last_base_row};
+use crate::model::{AreaOutput, BaseSeries, Model, Output, PriorState, RegionRun, last_base_row};
 use crate::pieces::Pieces;
 use crate::precipitation::{GriddedRain, RainState};
 use crate::reference_output::Samples;
@@ -728,8 +728,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
     }
     let mut output =
         AreaOutput::for_run(&area.mesh, boundaries, times.len(), switches.envelope_only);
-    output.in_memory = model.write_warmup;
-    let mut warm_rows = model.warmup_recorder(0);
+    let mut warm_rows = model.warmup_recorder(0, &mut output);
     let locations = model.reference_locations.first().filter(|l| !l.is_empty());
     output.reference =
         locations.map(|l| Samples::new(l, &area.mesh, model.reference_start(l.initial_elevation)));
@@ -1191,6 +1190,9 @@ fn run_fixed_step<'scope, 'env: 'scope>(
                 .map_err(|e| format!("SWE-ELM output at t={time} s: {e}"))?;
             if base && let Some(rain) = &rain {
                 rain.record(&mut output);
+                if let Some(rows) = output.streamed[BaseSeries::CumulativePrecipitation as usize] {
+                    output.stream_row_at(&area.name, rows.rows)?;
+                }
             }
             if (base || dss)
                 && let Some((locations, samples)) = locations.zip(output.reference.as_mut())
@@ -1266,6 +1268,9 @@ fn run_fixed_step<'scope, 'env: 'scope>(
                     precipitation: model.precipitation_group,
                 },
             );
+            if base {
+                output.stream_slim(&area.name)?;
+            }
             if let Some(sources) = &line_sources {
                 // As for a flow line ([`record_with_start`]).
                 let start = (k == 0).then_some(if steps == 0 && model.plan_warmup_count == 0 {
@@ -1385,6 +1390,7 @@ fn record_warmup_row(
         None,
         LineRules::default(),
     );
+    rows.output.stream_slim(&area.name)?;
     overflow.record(area, engine, 0.0)?;
     rows.same_mesh.extend(overflow.rows.pop());
     rows.pool.extend(pool);
@@ -1486,13 +1492,7 @@ fn record_face_outputs(
                 }
             })
             .collect();
-        crate::cell_velocity::append_cell_velocities(
-            mesh,
-            velocity,
-            &weights,
-            &mut output.cell_velocity_x,
-            &mut output.cell_velocity_y,
-        );
+        output.append_velocities(mesh, velocity, &weights);
     }
     if additional.cell_water_surface_error {
         let start = output.cell_water_surface_error.len();
@@ -1627,6 +1627,11 @@ fn record_with_start(
     prior: Option<&PriorState>,
     rules: LineRules,
 ) {
+    let additional = if base && !output.envelope_only {
+        output.select_outputs(additional)
+    } else {
+        additional
+    };
     let lines: Vec<_> = engine.boundary_samples().collect();
     let discharge = engine.output_discharge();
     let row = RowOf {
@@ -1768,7 +1773,7 @@ pub(super) fn record_row(
     let wide = base && !output.envelope_only;
     let mut maximum_velocity = (0.0, -1);
     for (face, velocity) in velocities.enumerate() {
-        if wide {
+        if wide && !output.dropped[BaseSeries::FaceVelocity as usize] {
             output.face_velocity.push(velocity);
         }
         if maximum_velocity.1 < 0 || velocity.abs() > maximum_velocity.0 {
@@ -2129,17 +2134,21 @@ impl<'a> RainRun<'a> {
         values.extend(self.totals.iter().map(|&depth| depth as f32 * 12.0));
         values.resize(end, 0.0);
         if let Some(loss) = &self.loss {
-            output
-                .cumulative_infiltration_inches
-                .extend(loss.cumulative_infiltration_inches());
-            output.cumulative_infiltration_inches.resize(end, 0.0);
+            if output.collect_series(BaseSeries::CumulativeInfiltration, false) {
+                output
+                    .cumulative_infiltration_inches
+                    .extend(loss.cumulative_infiltration_inches());
+                output.cumulative_infiltration_inches.resize(end, 0.0);
+            }
             output
                 .cumulative_excess_inches
                 .extend(loss.cumulative_excess_ft().map(|d| (12.0 * d) as f32));
             output.cumulative_excess_inches.resize(end, 0.0);
             // A deficit-and-constant layer also writes its cumulative percolation, as the
             // diffusion-wave route does.
-            if let Some(percolation) = loss.cumulative_percolation_inches() {
+            if let Some(percolation) = loss.cumulative_percolation_inches()
+                && output.collect_series(BaseSeries::CumulativePercolation, false)
+            {
                 output.cumulative_percolation_inches.extend(percolation);
                 output.cumulative_percolation_inches.resize(end, 0.0);
             }

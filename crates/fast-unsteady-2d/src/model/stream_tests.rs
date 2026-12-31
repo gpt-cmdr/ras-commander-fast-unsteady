@@ -519,3 +519,50 @@ fn a_staged_output_reserves_one_row_of_a_streamed_series() {
     drop(stage);
     assert!(!out.exists());
 }
+
+#[test]
+fn slim_selection_precedes_allocation_and_follows_the_sink_to_a_worker() {
+    use fast_unsteady_h5::stage::{SlimStage, StageOptions};
+    let out = scratch("slim-select.hdf");
+    let stage = Stage::start_slim(
+        template(),
+        &out,
+        StageOptions::default(),
+        SlimStage {
+            policy: Default::default(),
+            beds: None,
+        },
+    )
+    .unwrap();
+    let mesh = wide_mesh(37, 73);
+    let mut output = stage.during(|| AreaOutput::new(&mesh, &[], 20_161, false));
+    assert_eq!(output.water_surface.capacity(), 37);
+    let selected = std::thread::spawn(move || {
+        let selected = output.select_outputs(crate::additional_outputs::AdditionalOutputs {
+            face_flow: true,
+            cell_velocity: true,
+            face_eddy_viscosity: true,
+            face_water_surface: true,
+            summary_face_shear: true,
+            cell_water_surface_error: true,
+            face_courant: true,
+        });
+        for series in BaseSeries::ALL {
+            if series != BaseSeries::WaterSurface {
+                assert_eq!(output.values(series).capacity(), 0, "{series:?}");
+            }
+        }
+        assert!(output.dropped[BaseSeries::FaceVelocity as usize]);
+        assert!(output.dropped[BaseSeries::CellVelocityX as usize]);
+        selected
+    })
+    .join()
+    .unwrap();
+    assert!(selected.face_flow);
+    assert!(
+        !selected.cell_velocity && !selected.face_water_surface && !selected.summary_face_shear
+    );
+    assert!(!selected.cell_water_surface_error && !selected.face_courant);
+    drop(stage);
+    assert!(!out.exists());
+}

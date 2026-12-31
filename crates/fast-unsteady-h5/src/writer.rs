@@ -156,7 +156,7 @@ impl Attr {
 }
 
 /// How a dataset's values are stored.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Storage {
     /// Chunk dimensions; contiguous when `None`.
     pub chunks: Option<Vec<u64>>,
@@ -597,7 +597,7 @@ fn chunk_count(d: &Dataset, chunk: &[u64]) -> usize {
 }
 
 /// A dataset's chunk at row-major chunk `index`: its origin and its stored (filtered) bytes.
-fn chunk_at(d: &Dataset, chunk: &[u64], index: usize) -> Chunk {
+pub(crate) fn chunk_at(d: &Dataset, chunk: &[u64], index: usize) -> Chunk {
     let shape = d.shape.as_deref().unwrap_or_default();
     let esize = d.dtype.size() as usize;
     let rank = shape.len();

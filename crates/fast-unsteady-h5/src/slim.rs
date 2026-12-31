@@ -153,18 +153,11 @@ impl FimSlimPolicy {
         }
         let tc = self.time_chunk_steps.min(shape[0]).max(1);
         let ec = self.space_chunk_size.min(shape[1]).max(1);
-        if self.deflate_level == 0 {
-            Storage {
-                chunks: None,
-                deflate: None,
-                shuffle: false,
-            }
-        } else {
-            Storage {
-                chunks: Some(vec![tc, ec]),
-                deflate: Some(self.deflate_level),
-                shuffle: true,
-            }
+        // An unlimited time axis can be written one band at a time even without filters.
+        Storage {
+            chunks: Some(vec![tc, ec]),
+            deflate: (self.deflate_level != 0).then_some(self.deflate_level),
+            shuffle: self.deflate_level != 0,
         }
     }
 
@@ -205,6 +198,41 @@ pub struct SlimStats {
     pub canonicalized_dry_values: usize,
     pub quantized_values: usize,
     pub quantize_max_abs_err: f32,
+}
+
+impl SlimStats {
+    /// Combine counts from a staged series with the final image's metadata and summaries.
+    pub fn add_values(&mut self, other: &Self) {
+        self.canonicalized_dry_values += other.canonicalized_dry_values;
+        self.quantized_values += other.quantized_values;
+        self.quantize_max_abs_err = self.quantize_max_abs_err.max(other.quantize_max_abs_err);
+    }
+
+    /// Transform one row-major band (or the entire in-memory series) before filtering.
+    pub(crate) fn process_series(
+        &mut self,
+        leaf: &str,
+        data: &mut [u8],
+        width: usize,
+        beds: Option<&[f32]>,
+        tol: Option<f32>,
+    ) {
+        if data.is_empty() || width == 0 {
+            return;
+        }
+        let (dry, count, error) = match leaf {
+            "Water Surface" => process_wse_bytes(data, data.len() / 4 / width, width, beds, tol),
+            "Depth" => process_depth_bytes(data, tol),
+            _ => {
+                let Some(tol) = tol else { return };
+                let (count, error) = quantize_f32_bytes(data, tol);
+                (0, count, error)
+            }
+        };
+        self.canonicalized_dry_values += dry;
+        self.quantized_values += count;
+        self.quantize_max_abs_err = self.quantize_max_abs_err.max(error);
+    }
 }
 
 /// Round-to-nearest-even mantissa bit-grooming for IEEE-754 `f32`.
@@ -375,7 +403,7 @@ fn direct_mesh_summary(path: &str) -> Option<(&str, &str)> {
 
 /// Split a path directly under `FIM_SLIM_SERIES_ROOT/<mesh>/<dataset>` into `(mesh, dataset)`.
 /// Returns `None` for nested subgroups (e.g. `Boundary Conditions/...` or `Computations/...`).
-fn direct_mesh_series(path: &str) -> Option<(&str, &str)> {
+pub(crate) fn direct_mesh_series(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix(FIM_SLIM_SERIES_ROOT)?.strip_prefix('/')?;
     let (mesh, leaf) = rest.split_once('/')?;
     if mesh.is_empty() || leaf.is_empty() || leaf.contains('/') {
@@ -466,37 +494,13 @@ pub fn apply_fim_slim_with_beds(
                     if d.raw_chunks.is_none() {
                         if d.dtype == crate::build::F32 {
                             let beds = bed_elevations.and_then(|m| m.get(mesh)).map(Vec::as_slice);
-                            match leaf {
-                                "Water Surface" => {
-                                    let (dry, q, err) = process_wse_bytes(
-                                        &mut d.data,
-                                        shape[0] as usize,
-                                        shape[1] as usize,
-                                        beds,
-                                        policy.quantize_ft,
-                                    );
-                                    stats.canonicalized_dry_values += dry;
-                                    stats.quantized_values += q;
-                                    stats.quantize_max_abs_err =
-                                        stats.quantize_max_abs_err.max(err);
-                                }
-                                "Depth" => {
-                                    let (dry, q, err) =
-                                        process_depth_bytes(&mut d.data, policy.quantize_ft);
-                                    stats.canonicalized_dry_values += dry;
-                                    stats.quantized_values += q;
-                                    stats.quantize_max_abs_err =
-                                        stats.quantize_max_abs_err.max(err);
-                                }
-                                _ => {
-                                    if let Some(tol) = policy.quantize_ft {
-                                        let (q, err) = quantize_f32_bytes(&mut d.data, tol);
-                                        stats.quantized_values += q;
-                                        stats.quantize_max_abs_err =
-                                            stats.quantize_max_abs_err.max(err);
-                                    }
-                                }
-                            }
+                            stats.process_series(
+                                leaf,
+                                &mut d.data,
+                                shape[1] as usize,
+                                beds,
+                                policy.quantize_ft,
+                            );
                         }
                         d.storage = policy.series_storage(shape);
                         stats.rechunked_datasets += 1;

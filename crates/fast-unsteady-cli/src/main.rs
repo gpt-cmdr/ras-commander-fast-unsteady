@@ -447,7 +447,7 @@ USAGE:
       --output-profile full (default), envelope-only, fim-slim, or fim-slim-full-geom (standalone
       2D areas only). full is 100% bitwise HEC-RAS parity. envelope-only writes compact summary
       extrema without a plan or time series. fim-slim writes the exact FIM Commander / fast-map
-      slimmed HDF5 schema directly from memory (minimal mapping geometry or --shared-geometry
+      slimmed HDF5 schema directly (minimal mapping geometry or --shared-geometry
       external link; kept 2D time series tiled 16x16384 with shuffle+deflate(4), canonicalizing
       dry cells to exact bed_min and skipping the multi-GB hydraulic property table copy).
       fim-slim-full-geom keeps full Geometry + Event Conditions via passthrough while emitting
@@ -457,7 +457,7 @@ USAGE:
       fim-slim), --mesh-cache <DIR> (or FAST_UNSTEADY_MESH_CACHE, SHA-256-keyed .fumesh mmap
       cache), --stage-dir <LOCAL_DIR> (or FAST_UNSTEADY_STAGE_DIR, local NVMe stage + 16 MiB
       async contiguous flush to SMB/NAS), --in-place (write results atomically back into a
-      pre-staged working bundle).
+      pre-staged working bundle with full or fim-slim-full-geom).
       --physics auto|hecras-702 uses the parity route. CPU SWE-ELM defaults to certified PCG.
       --linear-solver direct selects the default direct solver (see --solver).
       --physics swe-sx --allow-unqualified-feature physics.swe_sx selects experimental Mode 2.
@@ -1218,12 +1218,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
     a.resolve_vram();
     // An explicit backend is a direct request regardless of flag order.
     a.switches.force_direct |= direct;
-    check_output_policy(
-        a.output_profile == OutputProfile::Full,
-        a.in_place,
-        false,
-        false,
-    )?;
+    if a.in_place
+        && !matches!(
+            a.output_profile,
+            OutputProfile::Full | OutputProfile::FimSlimFullGeom
+        )
+    {
+        return Err("--in-place requires full or fim-slim-full-geom to preserve the plan".into());
+    }
     Ok(a)
 }
 
@@ -2287,10 +2289,7 @@ fn gpu_amg_notice(s: &fast_unsteady_gpu_dw_cuda::GpuAmgStats, min_n: usize) -> O
     }
 }
 
-fn check_output_policy(full: bool, in_place: bool, pack: bool, si: bool) -> Result<(), String> {
-    if in_place && !full {
-        return Err("--in-place requires --output-profile full to preserve the plan".into());
-    }
+fn check_output_policy(full: bool, pack: bool, si: bool) -> Result<(), String> {
     if si && (!full || pack) {
         return Err("SI Units require --output-profile full without --campaign-pack".into());
     }
@@ -2967,7 +2966,6 @@ fn run_command(
             let pack = writer.as_ref().and_then(|w| w.campaign_path());
             if let Err(e) = check_output_policy(
                 args.output_profile == OutputProfile::Full,
-                args.in_place,
                 pack.is_some(),
                 b.summary.units_system == fast_unsteady_bundle::units::SI,
             ) {
@@ -3177,6 +3175,32 @@ fn run_command(
             let mut restart_files: Vec<(String, Vec<u8>)> = Vec::new();
             let mut restart_written = RestartWritten::default();
             let mut dw_restart_files = false;
+            let slim = args.output_profile.is_slim().then(|| {
+                let policy = fast_unsteady_h5::slim::FimSlimPolicy {
+                    extra_series: args.extra_series.clone(),
+                    deflate_level: args
+                        .slim_deflate_level
+                        .unwrap_or(fast_unsteady_h5::slim::DEFAULT_DEFLATE_LEVEL),
+                    quantize_ft: args.slim_quantize,
+                    ..Default::default()
+                };
+                let beds = b
+                    .shared_geometry("h5.bed_elevations", || {
+                        let mut map = std::collections::BTreeMap::new();
+                        if let Ok((meshes, _)) = b.h5.members("Geometry/2D Flow Areas") {
+                            for m in meshes {
+                                let p =
+                                    format!("Geometry/2D Flow Areas/{m}/Cells Minimum Elevation");
+                                if let Ok((_, v)) = b.h5.f32_array(&p) {
+                                    map.insert(m, v);
+                                }
+                            }
+                        }
+                        Ok::<_, String>(map)
+                    })
+                    .ok();
+                fast_unsteady_h5::stage::SlimStage { policy, beds }
+            });
             let mut staged = None;
             let mut solved_envelopes: Vec<fast_unsteady_2d::route::AreaEnvelope> = Vec::new();
             fn read_template(b: &Bundle) -> fast_unsteady_h5::Result<Arc<fast_unsteady_h5::File>> {
@@ -3284,8 +3308,8 @@ fn run_command(
                         caps.unqualified_features_used
                             .push(fast_unsteady_2d::route::UNVERIFIED_FIRST_ROW_KEY);
                     }
-                    // Small plans, compact profiles, and direct slim profiles keep the in-memory
-                    // path (fim-slim never copies the multi-GB full input HDF to disk).
+                    // Slim tiles do not require native one-row chunks. Even narrow meshes
+                    // can stream, using only the template selected by the profile.
                     let stage_target = if let Some(ref sdir) = effective_stage_dir {
                         match fast_unsteady_h5::flush::allocate_stage_path(sdir, &out) {
                             Ok(p) => Some(p),
@@ -3294,11 +3318,19 @@ fn run_command(
                     } else {
                         None
                     };
-                    if args.output_profile == OutputProfile::Full
-                        && cells.is_some_and(|n| n >= 50_000)
+                    if slim.is_some()
+                        || (args.output_profile == OutputProfile::Full
+                            && cells.is_some_and(|n| n >= 50_000))
                     {
                         let start = Instant::now();
-                        let template = match read_template(&b) {
+                        let template = match if args.output_profile == OutputProfile::FimSlim {
+                            match &args.shared_geometry {
+                                Some(shared) => read_external_template(&b, shared),
+                                None => read_minimal_template(&b),
+                            }
+                        } else {
+                            read_template(&b)
+                        } {
                             Ok(t) => t,
                             Err(e) => return fail(1, e),
                         };
@@ -3307,11 +3339,17 @@ fn run_command(
                             overwrite_dest: args.in_place && stage_target.is_none(),
                             prefix_cache_path: None,
                         };
-                        let stage = match fast_unsteady_h5::stage::Stage::start_with_options(
-                            template.clone(),
-                            stage_dest,
-                            stage_opts,
-                        ) {
+                        use fast_unsteady_h5::stage::Stage;
+                        let stage = match if let Some(config) = &slim {
+                            Stage::start_slim(
+                                template.clone(),
+                                stage_dest,
+                                stage_opts,
+                                config.clone(),
+                            )
+                        } else {
+                            Stage::start_with_options(template.clone(), stage_dest, stage_opts)
+                        } {
                             Ok(s) => s,
                             Err(e) => return fail(1, e),
                         };
@@ -3952,13 +3990,9 @@ fn run_command(
                         f
                     }
                     OutputProfile::FimSlim => {
-                        let tpl = match &args.shared_geometry {
-                            Some(shared) => read_external_template(&b, shared),
-                            None => read_minimal_template(&b),
-                        };
-                        let mut image = match tpl {
-                            Ok(i) => Arc::try_unwrap(i).unwrap_or_else(|i| i.as_ref().clone()),
-                            Err(e) => return fail(1, e),
+                        let mut image = match prepared {
+                            Some(i) => Arc::try_unwrap(i).unwrap_or_else(|i| i.as_ref().clone()),
+                            None => return fail(1, "missing slim geometry template"),
                         };
                         // Refresh root attributes from this bundle's own plan HDF so a pooled
                         // geometry template always carries this plan's exact root metadata
@@ -4034,7 +4068,7 @@ fn run_command(
                 let streamed_rows: usize = streamed.iter().map(|s| s.rows).sum();
                 let streamed_series = streamed.len();
                 tree.apply(&mut image);
-                let mut fim_slim_report = serde_json::Value::Null;
+                let mut slim_stats = None;
                 match args.output_profile {
                     OutputProfile::Full => {}
                     OutputProfile::EnvelopeOnly => {
@@ -4042,58 +4076,14 @@ fn run_command(
                         fast_unsteady_h5::slim::optimize_envelope_storage(&mut image, lvl);
                     }
                     OutputProfile::FimSlim | OutputProfile::FimSlimFullGeom => {
-                        let policy = fast_unsteady_h5::slim::FimSlimPolicy {
-                            extra_series: args.extra_series.clone(),
-                            deflate_level: args
-                                .slim_deflate_level
-                                .unwrap_or(fast_unsteady_h5::slim::DEFAULT_DEFLATE_LEVEL),
-                            quantize_ft: args.slim_quantize,
-                            ..Default::default()
-                        };
-                        let beds = b
-                            .shared_geometry("h5.bed_elevations", || {
-                                let mut map = std::collections::BTreeMap::new();
-                                if let Ok((meshes, _)) = b.h5.members("Geometry/2D Flow Areas") {
-                                    for m in meshes {
-                                        let p = format!(
-                                            "Geometry/2D Flow Areas/{m}/Cells Minimum Elevation"
-                                        );
-                                        if let Ok((_, v)) = b.h5.f32_array(&p) {
-                                            map.insert(m, v);
-                                        }
-                                    }
-                                }
-                                Ok::<_, String>(map)
-                            })
-                            .ok();
+                        let config = slim.as_ref().expect("slim profile");
+                        let policy = &config.policy;
                         let stats = fast_unsteady_h5::slim::apply_fim_slim_with_beds(
                             &mut image,
-                            &policy,
-                            beds.as_deref(),
+                            policy,
+                            config.beds.as_deref(),
                         );
-                        let geom_mode = if args.output_profile == OutputProfile::FimSlimFullGeom {
-                            "full-passthrough"
-                        } else if args.shared_geometry.is_some() {
-                            "external-link"
-                        } else {
-                            "minimal-embedded"
-                        };
-                        fim_slim_report = json!({
-                            "geometry_mode": geom_mode,
-                            "shared_geometry": args.shared_geometry,
-                            "time_chunk_steps": policy.time_chunk_steps,
-                            "space_chunk_size": policy.space_chunk_size,
-                            "deflate_level": policy.deflate_level,
-                            "quantize_ft": policy.quantize_ft,
-                            "canonicalized_dry_values": stats.canonicalized_dry_values,
-                            "quantized_values": stats.quantized_values,
-                            "quantize_max_abs_err": stats.quantize_max_abs_err,
-                            "kept_series": stats.kept_series,
-                            "dropped_series": stats.dropped_series,
-                            "face_velocity_fallback_meshes": stats.face_velocity_fallback_meshes,
-                            "rechunked_datasets": stats.rechunked_datasets,
-                            "rechunked_summaries": stats.rechunked_summaries,
-                        });
+                        slim_stats = Some(stats);
                     }
                 }
                 if let Err(e) = b.h5.verify_source() {
@@ -4298,8 +4288,35 @@ fn run_command(
                     "exit_code": caps.omitted_outputs.exit_code(),
                     "capabilities": caps,
                 });
-                if !fim_slim_report.is_null() {
-                    receipt["fim_slim"] = fim_slim_report;
+                if let (Some(mut stats), Some(config)) = (slim_stats, &slim) {
+                    let policy = &config.policy;
+                    if let Some(metrics) = &staging {
+                        stats.add_values(&metrics.slim_values);
+                    }
+                    let geom_mode = if args.output_profile == OutputProfile::FimSlimFullGeom {
+                        "full-passthrough"
+                    } else if args.shared_geometry.is_some() {
+                        "external-link"
+                    } else {
+                        "minimal-embedded"
+                    };
+                    receipt["fim_slim"] = json!({
+                        "streaming": streamed_series > 0,
+                        "geometry_mode": geom_mode,
+                        "shared_geometry": args.shared_geometry,
+                        "time_chunk_steps": policy.time_chunk_steps,
+                        "space_chunk_size": policy.space_chunk_size,
+                        "deflate_level": policy.deflate_level,
+                        "quantize_ft": policy.quantize_ft,
+                        "canonicalized_dry_values": stats.canonicalized_dry_values,
+                        "quantized_values": stats.quantized_values,
+                        "quantize_max_abs_err": stats.quantize_max_abs_err,
+                        "kept_series": stats.kept_series,
+                        "dropped_series": stats.dropped_series,
+                        "face_velocity_fallback_meshes": stats.face_velocity_fallback_meshes,
+                        "rechunked_datasets": stats.rechunked_datasets,
+                        "rechunked_summaries": stats.rechunked_summaries,
+                    });
                 }
                 if let Some(sibling) = &b.summary.sibling_execution_sidecar {
                     receipt["sibling_execution_sidecar"] = json!(sibling);
@@ -4321,7 +4338,7 @@ fn run_command(
                 if let Some(m) = staging {
                     receipt["hdf_staging"] = json!({
                         "clone_method": m.clone_method,
-                        "template_bytes":m.template_bytes,"row_bytes":m.row_bytes,"row_chunks":m.rows,
+                        "template_bytes":m.template_bytes,"row_bytes":m.row_bytes,"row_chunks":m.row_chunks,
                         "streamed_series":streamed_series,"streamed_rows":streamed_rows,
                         "template_s":m.template_time.as_secs_f64(),"compress_s":m.compress_time.as_secs_f64(),
                         "row_write_s":m.row_write_time.as_secs_f64(),"drain_s":m.drain_time.as_secs_f64()});
@@ -4824,13 +4841,22 @@ mod tests {
     /// The oneMKL thread count is `--threads` unless the environment override gives a count.
     #[test]
     fn output_policy_rejects_lossy_plan_replacement_and_non_full_si() {
-        for profile in ["fim-slim", "fim-slim-full-geom", "envelope-only"] {
+        for profile in ["fim-slim", "envelope-only"] {
             assert!(parse(&argv(&["p.hdf", "--in-place", "--output-profile", profile])).is_err());
         }
-        assert!(check_output_policy(false, false, false, true).is_err());
-        assert!(check_output_policy(true, false, true, true).is_err());
-        assert!(check_output_policy(true, true, false, true).is_ok());
-        assert!(check_output_policy(false, false, true, false).is_ok());
+        assert!(
+            parse(&argv(&[
+                "p.hdf",
+                "--in-place",
+                "--output-profile",
+                "fim-slim-full-geom"
+            ]))
+            .is_ok()
+        );
+        assert!(check_output_policy(false, false, true).is_err());
+        assert!(check_output_policy(true, true, true).is_err());
+        assert!(check_output_policy(true, false, true).is_ok());
+        assert!(check_output_policy(false, true, false).is_ok());
     }
 
     #[test]
