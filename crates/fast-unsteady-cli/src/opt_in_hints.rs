@@ -137,15 +137,26 @@ pub fn find(
     if ruleset {
         every.insert(OptIn::Ruleset);
     }
+    // A rejected model omits features only a built route could assess. Their
+    // absence must not credit the opt-in that let the probe reach the reader.
+    let unresolved = |probe: &Probe| {
+        let mut keys = probe.refused_keys();
+        if keys.contains(fast_unsteady_2d::route::MODEL_REJECTED) {
+            keys.extend(
+                refused_now
+                    .iter()
+                    .filter(|key| crate::dispatch::provisional_2d_key(key))
+                    .cloned(),
+            );
+        }
+        keys
+    };
     let all = run(&every)?;
-    let admitted: BTreeSet<String> = refused_now
-        .difference(&all.refused_keys())
-        .cloned()
-        .collect();
+    let admitted: BTreeSet<String> = refused_now.difference(&unresolved(&all)).cloned().collect();
     if admitted.is_empty() {
         return Ok(None);
     }
-    let admits_all = |p: &Probe| p.refused_keys().is_disjoint(&admitted);
+    let admits_all = |p: &Probe| unresolved(p).is_disjoint(&admitted);
     // The keys the opted-in report shows as used, and keys named like a refusal.
     let mut set: BTreeSet<OptIn<'_>> = every
         .iter()
@@ -175,7 +186,7 @@ pub fn find(
         for o in &set {
             let mut without = set.clone();
             without.remove(o);
-            let back = run(&without)?.refused_keys();
+            let back = unresolved(&run(&without)?);
             for r in admitted.intersection(&back) {
                 admits.entry(r.clone()).or_default().push(o.name());
             }

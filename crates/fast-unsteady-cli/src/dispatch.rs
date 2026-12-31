@@ -447,6 +447,23 @@ const COUPLED_CONVERTS: &[&str] = &[
     "geometry.2d_mesh_authoring",
 ];
 
+/// Bundle refusals that only the constructed model can settle. The precheck
+/// separately refuses every prior water surface the route would not apply.
+const TWO_D_STRUCTURAL: &[&str] = &[
+    "geometry.structures",
+    "geometry.storage_areas",
+    "geometry.calibration_region_output",
+    fast_unsteady_bundle::capability::PRIOR_WS_KEY,
+];
+
+/// Keys that can disappear because a 2D model was rejected before it could
+/// account for them. A plan can only reach the reader with its own conversions.
+pub fn provisional_2d_key(key: &str) -> bool {
+    TWO_D_ONLY_CONVERTS.contains(&key)
+        || COUPLED_CONVERTS.contains(&key)
+        || TWO_D_STRUCTURAL.contains(&key)
+}
+
 /// Supported bundle features qualified on every non-FD path.
 const COMMON_OK: &[&str] = &[
     "plan.breach_ignored",
@@ -1169,14 +1186,6 @@ fn two_d(
     } else {
         COUPLED_CONVERTS
     };
-    // Refusals a built route may account for; they do not stop the model being built.
-    let structural = [
-        "geometry.structures",
-        "geometry.storage_areas",
-        "geometry.calibration_region_output",
-        // The 2D precheck refuses every prior water surface it does not apply.
-        fast_unsteady_bundle::capability::PRIOR_WS_KEY,
-    ];
     let mut admitted = Vec::new();
     let mut pre: Vec<Feature> = Vec::new();
     for r in route::precheck_with(b, options.admissions)? {
@@ -1294,7 +1303,7 @@ fn two_d(
         is_refused(f)
             && !is_advisory(f)
             && !converts.contains(&f.key.as_str())
-            && !structural.contains(&f.key.as_str())
+            && !TWO_D_STRUCTURAL.contains(&f.key.as_str())
             && !((same_mesh_weir || options.allow_unqualified_weir_decay)
                 && f.key == WEIR_DECAY_EXPONENT)
             && !(gate_decay_inactive && f.key == GATE_DECAY_EXPONENT)
@@ -1562,7 +1571,14 @@ fn two_d(
             features.push(ok(&format!("engine.{path}"), r.detail));
             result = Some(Route::TwoD(r.engine));
         }
-        Some(Err(r)) => features.push(refuse(r.key, r.detail, r.planned)),
+        Some(Err(r)) => {
+            if r.key == route::MODEL_REJECTED {
+                // Only a built route can settle these provisional bundle refusals.
+                // Omit them without claiming support or hiding independent refusals.
+                features.retain(|f| !is_refused(f) || !provisional_2d_key(&f.key));
+            }
+            features.push(refuse(r.key, r.detail, r.planned));
+        }
         None => {}
     }
     if result.is_none() {

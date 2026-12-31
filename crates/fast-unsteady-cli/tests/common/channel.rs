@@ -523,6 +523,42 @@ pub fn plan_on(long: usize, wide: usize, flow: &[f32]) -> File {
     file
 }
 
+/// A bridge with a rating table but no upstream or downstream cell samples.
+pub fn bridge_without_samples(file: &mut File) {
+    let fields = [
+        ("Type", "Connection"),
+        ("Mode", "Bridge Opening"),
+        ("Connection", "Crossing"),
+        ("US Type", "2D"),
+        ("US SA/2D", AREA),
+        ("DS Type", "2D"),
+        ("DS SA/2D", AREA),
+        ("Weir Shape", ""),
+    ];
+    let mut row = fields.map(|(_, value)| padded(value)).to_vec();
+    row.push(1_i32.to_le_bytes().to_vec());
+    file.datasets.push(records(
+        "Geometry/Structures/Attributes",
+        &fields.map(|(name, _)| name),
+        &[("SNN ID", I32)],
+        &[row],
+    ));
+    let table = format!("Geometry/Structures/Property Tables/{AREA}, Crossing");
+    file.group_attrs.push((
+        table.clone(),
+        vec![attr_i32("SSN ID", 1), attr_i32("IB Curve Number", 1)],
+    ));
+    file.datasets.extend([
+        i32_dataset(&format!("{table}/Info"), &[1, 2], &[0, 2], vec![]),
+        f32_dataset(
+            &format!("{table}/Values"),
+            &[2, 2],
+            &[0.0, 10.0, 100.0, 11.0],
+            vec![],
+        ),
+    ]);
+}
+
 /// The opt-in of a plan with an [`internal_line`].
 pub const INTERNAL_LINE_KEY: &str = "bc.2d_internal_line";
 

@@ -9,8 +9,8 @@ regions (`LCMann Region` in the geometry). The fast-unsteady writers cover three
   routes write it only for a mesh that stays dry (constant series).
 - **2D-only diffusion wave** (the rules below), on by default. It covers fixed and Courant
   stepping, rain, infiltration, same-mesh gate connections, storage-area connections and
-  two-mesh links. `geometry.calibration_region_output` is now refused only when the plan does
-  not reach a diffusion-wave 2D route for another reason; the refusal detail says so. The
+  two-mesh links. If model construction fails with `route.model_rejected`, the report omits
+  the provisional `geometry.calibration_region_output` refusal. The
   former opt-in key `geometry.calibration_region_output.2d_diffusion_wave` is still accepted
   and changes nothing. Fixed steps with same-mesh gates, storage pools and two-mesh links, and
   Courant steps with gridded rain, curve-number infiltration and a same-mesh gate (stock
