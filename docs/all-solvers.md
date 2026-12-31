@@ -13,8 +13,11 @@ single-solver report and exit codes still apply.
 a solver that still needs the listed opt-ins. **Exit 3 with a matrix means
 none can run it here.** Read stdout in both cases. A row is eligible when
 `available_on_host` is true and `status` is not `refused`.
-Invalid arguments, unreadable or invalid bundles and command-wide setting errors
-still exit nonzero. Don't treat an error report as a matrix.
+Invalid arguments, unreadable or invalid bundles and command-wide assessment
+errors retain the individual command's error code and diagnostic. For example,
+an invalid reference output setting during model assessment produces an error
+on stderr and no matrix. A setting that only applies to one solver family stays
+in the affected rows under `refusals[].detail`.
 
 Use `--all-solvers` in place of `--solver`, `--backend` or `--fv-backend`.
 The same `--x`, `--x-from-sibling-plan`, `--ruleset`, `--allow-unqualified-ruleset`,
@@ -77,9 +80,9 @@ The matrix reports the following fields for each solver.
 | `available_on_host`, `unavailable_reason` | Boolean for this build and host, plus a short explanation if false or `null` if true. |
 | `opt_in_keys` | Additional keys for `supported_with_opt_in`, otherwise `[]`. Pass each as `--allow-unqualified-feature KEY` except the literal `--allow-unqualified-ruleset`, which is a flag on its own. |
 | `plain_reason` | One human-readable sentence explaining the refusal or required permission. This is `null` for supported rows. |
-| `reason_key` | Primary refusal or opt-in key behind that sentence, or `null` for supported rows or an assessment error without a key. |
-| `qualified` | Whether the route, solver, platform, rule set and plan features have qualification evidence before solving. Refusals, pending grants, automatic warnings, unqualified features, sibling reuse and native defect corrections are unqualified. |
-| `exit_code` | Exit of the individual `capabilities --solver NAME` with the flags as given. Usually 0 for supported, 4 for supported with [omitted outputs](omitted-outputs.md), or 3 for a refusal, including one that additional grants would lift. An assessment error retains its own code. |
+| `reason_key` | Primary refusal or opt-in key behind that sentence, or `null` for supported rows. |
+| `qualified` | Whether the route, solver, platform, rule set and plan features have qualification evidence before solving. Refusals, pending grants, automatic warnings, unqualified features, sibling reuse, the experimental first-row rule on 2D routes and native defect corrections are unqualified. |
+| `exit_code` | Exit of the individual `capabilities --solver NAME` with the flags as given. Usually 0 for supported, 4 for supported with [omitted outputs](omitted-outputs.md), or 3 for a refusal, including one that additional grants would lift. |
 | `refusals` | Refused entries from `features`, including their keys, details and any per-feature hints, or the early setting refusal from `refusals`. |
 | `warnings`, `unqualified_keys` | The individual report's `run_with_warning` records and `unqualified_features_used` keys. Absent lists become `[]`. |
 | `omitted_outputs`, `opt_in` | The individual report's structured output omissions and opt-in analysis when present. Partial remedies can appear in `opt_in` even when the solver remains refused. |

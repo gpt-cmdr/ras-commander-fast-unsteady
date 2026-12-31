@@ -201,6 +201,87 @@ fn physical_cells_exit_codes_and_host_availability() {
 }
 
 #[test]
+fn experimental_first_row_keeps_2d_support_but_removes_qualification() {
+    let tmp = Scratch::new("matrix-first-row");
+    let hdf = write_plan(&tmp.path("in"), &plan(&wave(500.0)));
+    let (code, mut expected) = run(&hdf, &[], &["--all-solvers"]);
+    #[cfg(all(feature = "mkl-link", target_os = "windows", target_arch = "x86_64"))]
+    assert_eq!(expected["solvers"][0]["qualified"], true);
+    for row in expected["solvers"].as_array_mut().unwrap() {
+        row["qualified"] = json!(false);
+    }
+    let (actual_code, actual) = run(&hdf, &["--experimental-first-row-rule"], &["--all-solvers"]);
+    assert_eq!(actual_code, code);
+    assert_eq!(actual, expected);
+}
+
+fn check_invalid_setting(hdf: &Path, setting: &str) {
+    let invalid = |flags: &[&str]| {
+        common::cli()
+            .arg("capabilities")
+            .arg(hdf)
+            .args(flags)
+            .env(setting, "invalid")
+            .output()
+            .unwrap()
+    };
+    let solver = if cfg!(feature = "faer") {
+        "faer"
+    } else {
+        "mkl"
+    };
+    let single = invalid(&["--solver", solver]);
+    let matrix = invalid(&["--all-solvers"]);
+    assert!(matches!(single.status.code(), Some(1 | 2)), "{single:?}");
+    assert_eq!(matrix.status.code(), single.status.code(), "{setting}");
+    assert!(matrix.stdout.is_empty());
+    let diagnostic = String::from_utf8(matrix.stderr).unwrap();
+    assert!(
+        diagnostic.contains(setting) && diagnostic.contains("invalid"),
+        "{diagnostic}"
+    );
+    assert_eq!(diagnostic.as_bytes(), single.stderr);
+}
+
+#[test]
+fn command_wide_assessment_errors_keep_the_original_exit_and_diagnostic() {
+    let tmp = Scratch::new("matrix-invalid-setting");
+    let hdf = write_plan(&tmp.path("in"), &plan(&wave(500.0)));
+    check_invalid_setting(&hdf, fast_unsteady_2d::dw::FENCHEL_GATE_ENV);
+    // The reference-output switch is read only when a standalone model can be built.
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    check_invalid_setting(&hdf, fast_unsteady_2d::route::REFERENCE_OUTPUT_ENV);
+}
+
+#[test]
+fn a_solver_setting_refusal_stays_in_its_row_with_the_original_detail() {
+    let tmp = Scratch::new("matrix-amg-setting");
+    let hdf = write_plan(&tmp.path("in"), &plan(&wave(500.0)));
+    let result = common::cli()
+        .arg("capabilities")
+        .arg(&hdf)
+        .arg("--all-solvers")
+        .env("FAST_UNSTEADY_AMG_TOL", "invalid")
+        .output()
+        .unwrap();
+    let matrix: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let row = &matrix["solvers"][2];
+    assert_eq!(row["status"], "refused");
+    assert_eq!(row["exit_code"], 3);
+    assert_eq!(row["plain_reason"], "A solver setting is invalid.");
+    assert_eq!(row["reason_key"], "solver.setting_invalid");
+    let detail = row["refusals"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("FAST_UNSTEADY_AMG_TOL") && detail.contains("invalid"));
+    // The resident solver first refuses the missing grant. Its retry finds the bad setting.
+    #[cfg(feature = "gpu-amg")]
+    assert!(String::from_utf8_lossy(&result.stderr).contains("FAST_UNSTEADY_AMG_TOL"));
+    if cfg!(feature = "faer") {
+        assert_eq!(result.status.code(), Some(0));
+        assert_eq!(matrix["recommended"]["solver"], "faer");
+    }
+}
+
+#[test]
 fn swe_warning_grants_and_ruleset_do_not_leak_between_solvers() {
     let tmp = Scratch::new("matrix-swe");
     let mut file = plan(&wave(500.0));

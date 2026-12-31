@@ -285,6 +285,16 @@ fn plain_reason(key: &str, opt_in: bool) -> &'static str {
     }
 }
 
+/// Options known to disqualify a solve before stepping. Only 2D routes record the
+/// experimental first-row rule in the solve receipt.
+fn unqualified_options(args: &Args, route: Route) -> bool {
+    !args.run_with_warning.is_empty()
+        || args.corrections != Default::default()
+        || args.rain_scale.is_some()
+        || args.physics != route::PhysicsMode::HecRas702
+        || (matches!(route, Route::TwoD(_)) && args.switches.unverified_first_row)
+}
+
 /// The same evidence table and supported features that a solve uses, limited to what is
 /// known before stepping. A future retry or a convergence failure cannot be predicted here.
 fn qualified(
@@ -297,12 +307,7 @@ fn qualified(
     let (Some(route), Some(rules)) = (route, b.summary.ruleset) else {
         return false;
     };
-    if b.summary.ruleset_requested
-        || !args.run_with_warning.is_empty()
-        || args.corrections != Default::default()
-        || args.rain_scale.is_some()
-        || args.physics != route::PhysicsMode::HecRas702
-    {
+    if b.summary.ruleset_requested || unqualified_options(args, route) {
         return false;
     }
     if matches!(route, Route::TwoD(_))
@@ -337,33 +342,43 @@ fn with_keys(args: &Args, keys: &[String]) -> Args {
     trial
 }
 
+/// Hint discovery is optional. Keep the underlying refusal and explain a failed probe.
+fn hints_for(b: &Bundle, args: &Args, caps: &CapabilityReport) -> Option<opt_in_hints::Hints> {
+    capability_hints(b, args, caps).unwrap_or_else(|e| {
+        eprintln!("fast-unsteady: hint: opt-in probe failed: {e}");
+        None
+    })
+}
+
 /// A grant can expose the next refusal. For example, admitting the SWE outlet can
 /// reveal that the GPU solver needs its own key. Keep the individual hint report
 /// unchanged, and verify the complete set through the normal admission path.
-fn required_keys(b: &Bundle, args: &Args, first: &opt_in_hints::Hints) -> Vec<String> {
+fn required_keys(
+    b: &Bundle,
+    args: &Args,
+    first: &opt_in_hints::Hints,
+) -> Result<Vec<String>, (u8, String)> {
     let mut keys = Vec::new();
     let mut hints = first.clone();
     loop {
         // Each search considers only grants absent from the previous trial.
         if hints.keys.is_empty() && !hints.ruleset {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         keys.extend(hints.keys);
         if hints.ruleset {
             keys.push(opt_in_hints::RULESET_FLAG.into());
         }
         let mut trial = with_keys(args, &keys);
-        let Ok(Assessment { caps, .. }) = assess_capabilities(b, &mut trial) else {
-            return Vec::new();
-        };
+        let Assessment { caps, .. } = assess_capabilities(b, &mut trial)?;
         if caps.is_supported() {
             break;
         }
         if correction_refused(&caps) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let Ok(Some(next)) = capability_hints(b, &trial, &caps) else {
-            return Vec::new();
+        let Some(next) = hints_for(b, &trial, &caps) else {
+            return Ok(Vec::new());
         };
         hints = next;
     }
@@ -373,15 +388,23 @@ fn required_keys(b: &Bundle, args: &Args, first: &opt_in_hints::Hints) -> Vec<St
         for i in (0..keys.len()).rev() {
             let key = keys.remove(i);
             let mut trial = with_keys(args, &keys);
-            if !assess_capabilities(b, &mut trial).is_ok_and(|result| result.caps.is_supported()) {
+            if !assess_capabilities(b, &mut trial)?.caps.is_supported() {
                 keys.insert(i, key);
             }
         }
     }
-    keys
+    Ok(keys)
 }
 
-fn assess(b: &Bundle, mut args: Args, backend: Backend, plan: &PlanSummary<'_>, row: &mut Row) {
+/// Solver refusals carry their own diagnostics in the row. An assessment error means
+/// the command could not inspect the bundle or its settings, just as for one solver.
+fn assess(
+    b: &Bundle,
+    mut args: Args,
+    backend: Backend,
+    plan: &PlanSummary<'_>,
+    row: &mut Row,
+) -> Result<(), (u8, String)> {
     // Start every solver from the caller's grants. admit() may add warning keys for this row.
     if backend.is_resident() {
         args.vram_flag = Some(backend.name().into());
@@ -403,7 +426,7 @@ fn assess(b: &Bundle, mut args: Args, backend: Backend, plan: &PlanSummary<'_>, 
             // The individual command stops before admission in this case. Preserve its refusal,
             // but test the relevant grant on this bundle before offering it as a remedy.
             if args.vram_flag.is_none() || args.no_opt_in_hints || !backend.available() {
-                return;
+                return Ok(());
             }
             let key = if plan.swe() {
                 route::UNQUALIFIED_GPU_SWE
@@ -412,36 +435,26 @@ fn assess(b: &Bundle, mut args: Args, backend: Backend, plan: &PlanSummary<'_>, 
             };
             args.allow_unqualified.push(key.into());
             args.resolve_vram();
-            let Ok(settings) =
-                solver_env::check(args.solver_family(), None, &settings::process_env)
-            else {
-                return;
-            };
-            settings.install();
+            match solver_env::check(args.solver_family(), None, &settings::process_env) {
+                Ok(settings) => settings.install(),
+                Err(e) => {
+                    eprintln!("fast-unsteady: hint: opt-in probe failed: {}", e.detail);
+                    return Ok(());
+                }
+            }
             resident_key = Some(key);
         }
     }
-    let Assessment { caps, route, .. } = match assess_capabilities(b, &mut args) {
-        Ok(result) => result,
-        Err((code, _)) => {
-            if resident_key.is_none() {
-                row.exit_code = code;
-                row.plain_reason = Some("The solver could not assess this plan.");
-            }
-            return;
-        }
-    };
+    let Assessment { caps, route, .. } = assess_capabilities(b, &mut args)?;
     let hints = if !args.no_opt_in_hints && !caps.is_supported() && !correction_refused(&caps) {
-        capability_hints(b, &args, &caps).unwrap_or_else(|e| {
-            eprintln!("fast-unsteady: hint: opt-in probe failed: {e}");
-            None
-        })
+        hints_for(b, &args, &caps)
     } else {
         None
     };
     let mut keys = hints
         .as_ref()
         .map(|h| required_keys(b, &args, h))
+        .transpose()?
         .unwrap_or_default();
     if let Some(key) = resident_key {
         if caps.is_supported() || !keys.is_empty() {
@@ -494,19 +507,21 @@ fn assess(b: &Bundle, mut args: Args, backend: Backend, plan: &PlanSummary<'_>, 
         };
         row.opt_in_keys = keys;
     }
+    Ok(())
 }
 
 pub(crate) fn report(b: &Bundle, args: &Args) -> Result<(Value, u8), (u8, String)> {
     let gpu = gpu_probe();
     let plan = PlanSummary::read(b, gpu.is_ok()).map_err(|e| (1, e))?;
-    let rows = describe::SOLVERS.map(|backend| {
+    let mut rows = Vec::with_capacity(describe::SOLVERS.len());
+    for backend in describe::SOLVERS {
         let mut row = Row::new(backend, unavailable(backend, &gpu, &plan));
-        assess(b, args.clone(), backend, &plan, &mut row);
+        assess(b, args.clone(), backend, &plan, &mut row)?;
         if let Some(key) = &row.reason_key {
             row.plain_reason = Some(plain_reason(key, row.status == Status::SupportedWithOptIn));
         }
-        row
-    });
+        rows.push(row);
+    }
     b.h5.verify_source().map_err(|e| (1, e))?;
     let recommended = recommend(&plan, &rows);
     let code = if recommended.is_some() { 0 } else { 3 };
@@ -562,6 +577,25 @@ mod tests {
         assert_eq!(pick.solver, expected);
         assert!(pick.hint.split_whitespace().count() <= 10, "{}", pick.hint);
         pick.hint
+    }
+
+    #[test]
+    fn experimental_first_row_disqualifies_only_routes_that_use_it() {
+        let default = crate::parse(&[]).unwrap();
+        let experimental = crate::parse(&[route::UNVERIFIED_FIRST_ROW_FLAG.into()]).unwrap();
+        for engine in [
+            route::Engine::DiffusionWave,
+            route::Engine::CoupledDiffusionWave,
+            route::Engine::SweElm,
+        ] {
+            assert!(!unqualified_options(&default, Route::TwoD(engine)));
+            assert!(unqualified_options(&experimental, Route::TwoD(engine)));
+        }
+        assert!(!unqualified_options(&experimental, Route::Fd1d));
+        assert!(!unqualified_options(
+            &experimental,
+            Route::Fv1d { crossings: false }
+        ));
     }
 
     #[test]
