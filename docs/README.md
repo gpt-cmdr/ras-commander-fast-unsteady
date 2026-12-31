@@ -131,6 +131,7 @@ copies of your project and grades the comparison on a transparent parity ladder:
 | [Known Gaps](known-gaps.md) | Refused features, scope-guard keys, solver/platform limits, and open work. |
 | [HEC-RAS 2025 Explicit Scheme](ras2025-explicit.md) | Opt-in `--physics ras2025-explicit`: the scheme, what it refuses, and how close it comes to HEC-RAS 2025. |
 | [Shared warm-up](warmup-fork.md) | `solve-ensemble --warmup-fork`: when storms share an SWE-ELM warm-up, and what the receipt records. |
+| [Compare Solvers](all-solvers.md) | `capabilities --all-solvers` checks the five solver choices and recommends one available on this host. |
 | [Early Check](early-check.md) | `early-check`: what no solver runs of a 2D plan, found before HEC-RAS spends hours preparing it. |
 | [Omitted Outputs](omitted-outputs.md) | Exit code 4 behavior and `<RESULT_HDF>.omitted_outputs.json` contract. |
 | [Project DSS File](dss-output.md) | The HEC-DSS 7 file of a plan with `Write DSS File = T`: records, rules, and what is not written. |

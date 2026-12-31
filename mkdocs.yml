@@ -54,6 +54,7 @@ nav:
       - Output and Storm Ensembles: output-and-ensembles.md
       - Streaming 2D Output: streaming-output.md
       - Linked Watersheds (solve-dag): linked-watersheds-dag.md
+      - Compare Solvers for One Plan: all-solvers.md
       - Choosing Hardware, Solver and Packing (advise): advise.md
       - GPU Feature Parity: gpu-feature-parity.md
       - GPU VRAM-Resident DW Solver: gpu-dw-vram.md
