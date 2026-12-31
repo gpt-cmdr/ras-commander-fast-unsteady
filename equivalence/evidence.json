@@ -4100,5 +4100,19 @@
   "hec_version": "7.0.2",
   "evidence": "docs/2d-rain-adaptive.md",
   "as_of": "2026-12-30"
+ },
+ {
+  "row": 294,
+  "source": "SWE-ELM benchmark",
+  "project": "Chippewa_2D (area rain, SWE-ELM, stage-flooded outlet, fixed)",
+  "prj": "Chippewa_2D",
+  "plan": "p02",
+  "geom": "g01",
+  "stage": "unsteady",
+  "status": "near",
+  "detail": "Fixed 20 s steps, 2 h, no ramp or pool. Downstream stage 679 ft used for initialization. Upstream normal depth slope 0.00022. Row 0 outlet line and all five face stages matched bitwise. HEC-RAS 7.0.2 on one core in 94.930 s. One thread with --follow-ras-exactly, MKL / faer in 0.5816 / 0.3485 s. Both passed strict L2 with harness/compare.py. Max WSE 6.1035156e-05 ft, physical-cell p99.99 0 ft, max 6.1035156e-05 ft, 100% within 0.01 ft, 0/354 over. Relative flow 8.1287847e-08, volume gap 2.8902624e-08% of basis.",
+  "hec_version": "7.0.2",
+  "evidence": "docs/known-gaps.md",
+  "as_of": "2026-12-30"
  }
 ]

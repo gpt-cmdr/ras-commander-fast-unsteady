@@ -1253,6 +1253,7 @@ fn run_fixed_step<'scope, 'env: 'scope>(
                         || unconnected_warmup(model),
                     warm_section: unconnected_warmup(model),
                     unstepped: steps == 0 && model.plan_warmup_count == 0,
+                    unramped_pool: k == 0 && model.unramped_area_pool(),
                     precipitation: model.precipitation_group,
                 },
             );
@@ -1560,6 +1561,9 @@ pub(crate) struct LineRules {
     /// value split over the line, the line at its lowest face stage, and each normal-depth face
     /// at its invert while it carries no flow (HEC-RAS 7.0.2, m012k benchmark SWE-ELM run).
     unstepped: bool,
+    /// A wet pool with unramped imposed flow sets the still outlet's first-row stage.
+    /// Flooding from an initial stage line alone leaves that report at the invert.
+    unramped_pool: bool,
     /// Native's per-area precipitation flag (`Model::precipitation_group`): it selects the
     /// normal-depth line stage rule ([`crate::forcing::normal_depth_line_stage`]).
     precipitation: bool,
@@ -1573,6 +1577,7 @@ impl LineRules {
             flows_at_start: warmed,
             warm_section: warmed,
             unstepped: initial && model.unramped_area_flow,
+            unramped_pool: initial && model.unramped_area_pool(),
             precipitation: model.unramped_area_flow,
         }
     }
@@ -1660,6 +1665,7 @@ pub(super) fn record_row(
         flows_at_start,
         warm_section,
         unstepped,
+        unramped_pool,
         precipitation,
     } = rules;
     let mesh = &area.mesh;
@@ -1689,7 +1695,7 @@ pub(super) fn record_row(
                     }
                     Prescription::NormalDepth(_) => {
                         let outward = f64::from(face.outward_sign) * discharge(face.index);
-                        let elevation = if outward == 0.0 && !precipitation {
+                        let elevation = if outward == 0.0 && !unramped_pool {
                             invert
                         } else {
                             (stage[face.cell] as f32).max(invert)
@@ -2421,6 +2427,55 @@ mod tests {
         }
         assert_eq!(bits(&serial.totals), bits(&parallel.totals));
         assert!(serial.totals[0] > 0.0 && serial.volumes.iter().sum::<f64>() > 0.0);
+    }
+
+    #[cfg(feature = "faer")]
+    #[test]
+    fn a_flooded_outlet_reports_its_invert_unless_an_unramped_pool_sets_the_stage() {
+        use crate::boundary::{BoundaryFace, BoundaryKind, BoundaryLine};
+        use crate::swe_elm::test_strip::{EAST, Plan, strip};
+
+        let area = strip();
+        let lines = [BoundaryLine {
+            name: "Outlet".into(),
+            kind: BoundaryKind::NormalDepth {
+                energy_slope: 0.001,
+            },
+            faces: vec![BoundaryFace {
+                index: EAST,
+                fraction: 1.0,
+            }],
+        }];
+        let plan = Plan::new("rain-outlet");
+        let engine = plan.engine_with(&area, &lines);
+        // Both starts have 2 ft of water over the outlet cell. With zero imposed
+        // flow a stage line can flood the cell, but the still outlet reports its invert.
+        for (unramped_pool, expected) in [(false, 0.0), (true, 2.0)] {
+            let mut output = AreaOutput::for_run(&area.mesh, &lines, 1, false);
+            record(
+                &mut output,
+                &area,
+                &engine,
+                AdditionalOutputs::default(),
+                20.0,
+                true,
+                true,
+                true,
+                None,
+                LineRules {
+                    unstepped: true,
+                    precipitation: true,
+                    unramped_pool,
+                    ..LineRules::default()
+                },
+            );
+            let line = &output.boundaries[0];
+            for block in [&line.base, &line.hydrograph] {
+                assert_eq!(block.total, [[expected, 0.0]]);
+                assert_eq!(block.stages, [expected]);
+                assert_eq!(block.flows, [0.0]);
+            }
+        }
     }
 
     /// An envelope-only output records the extrema a full one does and keeps no row by cells or

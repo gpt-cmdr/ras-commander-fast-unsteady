@@ -12,7 +12,7 @@ fn run_start(
     dir: &std::path::Path,
     elm: bool,
     adaptive: bool,
-    pool: bool,
+    pool: Option<f32>,
     start: f32,
 ) -> std::process::Output {
     let mut file = plan(&[start, 60., 70., 80., 90.]);
@@ -24,10 +24,10 @@ fn run_start(
         courant(&mut file);
     }
     let input = write_plan(dir, &file);
-    if pool {
+    if let Some(level) = pool {
         let path = dir.join("Channel.b01");
         let header = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(path, header.replace("3.1E+38", "101.0")).unwrap();
+        std::fs::write(path, header.replace("3.1E+38", &level.to_string())).unwrap();
     }
     let result = dir.join("result.hdf");
     let mut command = common::cli();
@@ -53,7 +53,7 @@ fn unramped_inflow_with_area_rain_reports_the_start_without_advancing_the_mesh()
     for (elm, adaptive) in [(false, false), (false, true), (true, false), (true, true)] {
         for pool in [false, true] {
             let dir = scratch.path(&format!("elm-{elm}-adaptive-{adaptive}-pool-{pool}"));
-            let done = run_start(&dir, elm, adaptive, pool, 50.);
+            let done = run_start(&dir, elm, adaptive, pool.then_some(101.), 50.);
             assert!(
                 done.status.success(),
                 "{dir:?}\n{}\n{}",
@@ -100,7 +100,7 @@ fn unramped_inflow_with_area_rain_reports_the_start_without_advancing_the_mesh()
 fn initial_withdrawal_with_area_rain_needs_a_diffusion_wave_pool() {
     let scratch = Scratch::new("area-rain-withdrawal");
     let wet = scratch.path("wet");
-    let done = run_start(&wet, false, false, true, -10.);
+    let done = run_start(&wet, false, false, Some(101.), -10.);
     assert!(
         done.status.success(),
         "{}",
@@ -113,8 +113,16 @@ fn initial_withdrawal_with_area_rain_needs_a_diffusion_wave_pool() {
         &h.f32_array(&format!("{path} - Flow per Face")).unwrap().1[..2],
         &[-5.; 2]
     );
-    for (elm, pool) in [(false, false), (true, false), (true, true)] {
-        let dir = scratch.path(&format!("elm-{elm}-pool-{pool}"));
+    // The lowest bed is 97.3 ft. Neither an elevation below it nor one
+    // exactly at it supplies any water for an initial withdrawal.
+    for (elm, pool) in [
+        (false, None),
+        (false, Some(90.)),
+        (false, Some(97.3)),
+        (true, None),
+        (true, Some(101.)),
+    ] {
+        let dir = scratch.path(&format!("elm-{elm}-pool-{pool:?}"));
         let refused = run_start(&dir, elm, false, pool, -10.);
         let verdict = String::from_utf8_lossy(&refused.stdout);
         assert_eq!(refused.status.code(), Some(3), "{verdict}");

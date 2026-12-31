@@ -78,8 +78,14 @@ initial cell stages. The mesh starts at rest. A normal-depth outlet reports zero
 and the initial pool level raised to each face invert, or the inverts for a dry start.
 The line reports the lowest of those stages. The first hydraulic step then applies the
 outlet and the first rain rate. A withdrawal at time zero requires diffusion wave with
-an initial pool. Restart, prior-water-surface and combined warm-up starts remain outside
-this zero-ramp form with imposed flow. See the [one-core comparisons](2d-rain-adaptive.md#area-rain-with-inflow-at-time-zero).
+an initial pool above at least one physical cell bed. Restart, prior-water-surface and
+combined warm-up starts remain outside this zero-ramp form with imposed flow. See the
+[one-core comparisons](2d-rain-adaptive.md#area-rain-with-inflow-at-time-zero).
+
+Flooding from a stage boundary alone leaves a still normal-depth outlet at its inverts
+on row 0. In a fixed-step SWE-ELM variant of Chippewa_2D p02, a 679 ft stage on
+Downstream flooded the cells at Upstream. The five outlet faces reported their inverts
+and the outlet line reported 667.67474 ft with zero discharge (HEC-RAS 7.0.2).
 
 On regular records, the second ordinate sets the first rate back to simulation start, even
 when the first ordinate is later than one interval. Use a zero second depth for a dry lead.

@@ -5027,6 +5027,21 @@
     }
    ],
    "note": "One-core HEC-RAS result used for both direct solvers."
+  },
+  {
+   "row": 294,
+   "project": "Chippewa_2D (area rain, SWE-ELM, stage-flooded outlet, fixed)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "recorded",
+   "native": [
+    {
+     "sha256": "4a31940e1a27f9f3ee3df5c4a15849aeca4294f42a773d2df3345cca5b2efcf2",
+     "tie": "credited_report"
+    }
+   ],
+   "note": "One-core HEC-RAS result used for both direct solvers."
   }
  ]
 }

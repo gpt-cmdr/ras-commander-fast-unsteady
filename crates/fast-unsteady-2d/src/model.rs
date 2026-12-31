@@ -1871,7 +1871,10 @@ impl Model {
                 let flow = series.at(0.0);
                 // An initially dry withdrawal can diverge after the first row. SWE-ELM
                 // also books the withdrawn volume differently from HEC-RAS (ND-2).
-                if flow < 0.0 && (equation == "SWE-ELM" || initial_elevations[0].is_none()) {
+                if flow < 0.0
+                    && (equation == "SWE-ELM"
+                        || !pool_wets_cells(&geometry.areas[0].mesh, initial_elevations[0]))
+                {
                     return Err(format!(
                         "{}: an initial withdrawal with area precipitation requires diffusion wave and an initial pool",
                         precipitation_hydrograph::OUT_OF_SCOPE
@@ -2221,6 +2224,12 @@ impl Model {
             apply_point_levels(mesh, &mut stage, levels)?;
         }
         Ok(stage)
+    }
+
+    /// A stage boundary can wet cells even in the absence of an initial pool.
+    pub(crate) fn unramped_area_pool(&self) -> bool {
+        self.unramped_area_flow
+            && pool_wets_cells(&self.geometry.areas[0].mesh, self.initial_elevations[0])
     }
 
     /// The SWE-ELM area rain start uses the same pool and boundary seed as diffusion wave.
@@ -3325,6 +3334,15 @@ impl PriorState {
     pub(crate) fn velocity(&self) -> Vec<f64> {
         self.face_velocity.iter().map(|&v| f64::from(v)).collect()
     }
+}
+
+/// Only physical cells strictly below the authored pool level gain water at startup.
+fn pool_wets_cells(mesh: &Mesh, level: Option<f32>) -> bool {
+    level.is_some_and(|z| {
+        mesh.cells[..mesh.physical_cell_count]
+            .iter()
+            .any(|cell| z > cell.minimum_elevation)
+    })
 }
 
 /// Per-area initial water surfaces from the execution sidecar. After the steady boundary cards
