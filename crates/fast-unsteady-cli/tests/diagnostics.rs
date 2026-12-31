@@ -120,10 +120,29 @@ fn a_rejected_2d_model_reports_the_missing_dataset_once() {
     let refused = caps.refused_features();
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0]["key"], "route.model_rejected");
+    // Missing 2DBR tables now trigger layout derivation. Its first missing
+    // input on this deliberately incomplete mesh is the face perimeter table.
     assert_eq!(
         refused[0]["detail"],
-        "2d_diffusion_wave: missing dataset Geometry/Structures/2DBR US Cells"
+        "2d_diffusion_wave: missing dataset Geometry/2D Flow Areas/Mesh/Faces Perimeter Info"
     );
+    for extra in [&[][..], &flags[..]] {
+        let matrix = run(
+            &[&["capabilities", text(&hdf), "--all-solvers"][..], extra].concat(),
+            &[],
+        );
+        assert_eq!(matrix.code, Some(3));
+        let row = &matrix.report["solvers"][1];
+        assert_eq!(row["solver"], "faer");
+        assert_eq!(row["status"], "refused");
+        assert_eq!(row["reason_key"], "route.model_rejected");
+        assert_eq!(row["refusals"], json!([refused[0]]));
+        assert_eq!(row["opt_in_keys"], json!([]));
+        assert!(!row.to_string().contains("this route was not built"));
+        assert!(!row["plain_reason"].as_str().unwrap().contains("Geometry/"));
+        let single = run(&[&args[..], extra].concat(), &[]);
+        assert_eq!(single.refused_features(), refused);
+    }
     assert!(!caps.report.to_string().contains("this route was not built"));
 
     let out = scratch.path("out.hdf");

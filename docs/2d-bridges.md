@@ -22,7 +22,9 @@ The route precheck refuses each such bridge under `geometry.2d_bridges`. With
 - Each bridge reads its footprint faces (`2DBR Faces`), approach samples (`2DBR US Cells`,
   `2DBR DS Cells`), deck cells (`2DBR Cells`), the ordered centerline from the `Conn  32`
   execution record, and the rating family at `Geometry/Structures/Property Tables/<area>,
-  <bridge>` (`IB Curve Number`, `SSN ID` checked against the structure's `SNN ID`).
+  <bridge>` (`IB Curve Number`, `SSN ID` checked against the structure's `SNN ID`). Files of
+  HEC-RAS 6.6 and 6.4.1 lack some or all of the `2DBR *` tables; see
+  [Files of HEC-RAS 6.6 and 6.4.1](#files-of-hec-ras-66-and-641).
 - Before each step (area warm-up, the 20 combined warm-up steps and the run) a drag controller
   per bridge reads the step-start state. The flow is the signed sum of the centerline face flows
   (positive from headwater to tailwater). The two approach stages are volume- and
@@ -49,6 +51,75 @@ Two qualification knobs, unset by default, replace the controller rules for a co
 `FAST_UNSTEADY_BRIDGE_LOOKUP=max|direct|max-direct` (`direct` is the default; `max` takes the
 largest of the free-flow headwater, the tailwater and the in-range submerged headwater) and
 `FAST_UNSTEADY_BRIDGE_PID=kp:ki:kd:smoothing:blend`.
+
+## Files of HEC-RAS 6.6 and 6.4.1
+
+Under `--ruleset 7.0` the engine fills in the `2DBR *` tables an older file lacks, with the rules
+HEC-RAS 7.0.2 follows, and says so on stderr:
+
+| Written by | Tables in `Geometry/Structures` | Read | Derived |
+|---|---|---|---|
+| 7.0 | all six | all six | nothing |
+| 6.6 | `2DBR US Cells`, `2DBR DS Cells`, `2DBR Cells`, `2DBR Faces` | the three cell tables | the footprint faces |
+| 6.4.1 | none | nothing | approach samples, deck cells and footprint faces |
+
+The `2DBR Faces` of HEC-RAS 6.6 are not used: they are another set of faces than those of 7.0.2
+(6 against 16 on one narrow deck, 90 against 54 on a skewed one), and the drag acts on them.
+`2DBR BU Faces` and `2DBR BD Faces` (deck edges) and the deck chords are not derived, because no
+solver reads them. On a deck wider than its cells the edge faces are not the centerline faces.
+
+The inputs are the mesh, the structure's centerline, `Weir Width` (the deck width) and
+`Upstream Distance`, and from the bridge's `Conn  32` record in the `.x##` file the
+`Mesh Connectivity` lists and the `Connectivity Stationing Maps`. The rules:
+
+- Upstream is right of the centerline.
+- An approach section is the centerline moved sideways by half the deck width plus the upstream
+  distance. At a bend its segments meet on the inside, and a straight cut joins them on the
+  outside. It is cut where it crosses the cell boundaries. HEC-RAS also lists some cells the section
+  only touches, with an interval of zero length; these are left out, as they have no weight.
+- A deck cell has its center between the deck edges, or touches a centerline face.
+- A footprint face lies between two deck cells, or belongs to one and has its face center within
+  1.02 half widths of the centerline. The face center is where the line between the two cell
+  centers crosses the face, or the middle of the face where that crossing is within about 5% of a
+  face end.
+
+The plan is refused, with the bridge and the reason named, when only some other part of the tables
+is there, when the `.x##` record or its stationing maps are missing or malformed, when the section
+lengths or face stations in the `.x##` file differ from the geometry by more than 0.05 ft (for the
+face stations 2% of the half width, if more), and wherever the rules are not established: a section
+that leaves the mesh, runs along a face or crosses a cell twice, a centerline that turns by more
+than 60 degrees at one point, a cell center on a deck edge, a perimeter face inside the footprint,
+a face at the very edge of the footprint, and SI plans.
+
+A cell on both the upstream and the downstream side of a bridge is refused for every file, with the
+bridge and all such cells named, and never moved to one side or dropped. HEC-RAS 7.0.2 stops on such
+a geometry ("Cell #s found on both the US and DS sides"). How HEC-RAS 6.6 and 6.4.1 compute such a
+bridge is not established, and `--ruleset 6.6` refuses every 2D bridge.
+
+A HEC-RAS 6.4.1 file with a land-cover calibration region is still refused for another reason: its
+`Land Cover (Manning's n)/Attributes` has no `2D Area Name`.
+
+### Evidence for the derived tables
+
+All on derivatives of the public BaldEagleCrkMulti2D p05/g03 with seven bridges, preprocessed by
+official HEC-RAS on Windows through RAS Commander.
+
+- Tables: twelve geometries (deck widths 15 to 300 ft, straight and bent centerlines) preprocessed
+  by 7.0.2 give 84 bridges. The derived cells, footprint faces and centerlines equal the stored
+  tables, and the stations agree within 3.3e-9 ft. HEC-RAS lists 66 more cells with a zero-length
+  interval. (`derived_layouts_match_the_native_tables`)
+- Other versions: two of the geometries preprocessed by 6.4.1 and by 6.6 give the layout of 7.0.2 on
+  all 28 bridges. (`older_geometries_give_the_native_layout`)
+- Solves: 72 h of diffusion wave at 5 s on the bridges alone (as `dwbr` below, with this engine's
+  faer build), each compared with the solve on the complete 7.0.2 file by `harness/compare.py`. These
+  compare the engine with itself, not with HEC-RAS.
+
+| File | Largest water-surface difference | Remarks |
+|---|---|---|
+| 7.0.2, all six tables removed | 0 | every series bitwise, except that the cell lists of `2D Bridges` leave out the cells the sections only touch |
+| 6.6 | 0 | every series bitwise, except for the order of the cells in some `2D Bridges` lists; the file's 1D placeholder groups (`GeomPreprocess`, `Cross Sections`) are those of 7.0.2, because HEC-RAS 6.6 stopped on this derivative before it kept them |
+| 6.4.1 | 0.0066 ft | flows within 8e-5 relative; the rating family of one bridge differs between the versions; the land-cover table is that of 7.0.2 |
+| 7.0.2 with the `2DBR Faces` of 6.6 | 0.33 ft | why the engine does not use them |
 
 ## Evidence
 

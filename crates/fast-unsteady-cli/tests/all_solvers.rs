@@ -298,7 +298,7 @@ fn model_rejection_survives_multiple_missing_grants() {
         expected[0]["detail"]
             .as_str()
             .unwrap()
-            .contains("2DBR US Cells")
+            .contains("Geometry/2D Flow Areas/Mesh/Faces Perimeter Info")
     );
     for flags in [&[][..], &["--qualified-only"]] {
         let (code, single) = run(&hdf, flags, &solver);

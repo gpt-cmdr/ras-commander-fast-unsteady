@@ -12,9 +12,22 @@ use fast_unsteady_fd1d::structure_rating::{RatingFamily, read_families};
 use fast_unsteady_results::twod::{BridgeSample, BridgeSeries};
 use std::collections::BTreeSet;
 
+mod derived;
+
 const ROOT: &str = "Geometry/Structures";
 const ATTRIBUTES: &str = "Geometry/Structures/Attributes";
 const AREAS: &str = "Geometry/2D Flow Areas/Attributes";
+
+/// The bridge layout tables HEC-RAS 7.0 writes. HEC-RAS 6.6 writes all but the last two, and
+/// HEC-RAS 6.4.1 none.
+const LAYOUT_TABLES: [&str; 6] = [
+    "2DBR US Cells",
+    "2DBR DS Cells",
+    "2DBR Cells",
+    "2DBR Faces",
+    "2DBR BU Faces",
+    "2DBR BD Faces",
+];
 
 /// Refusal and opt-in key of mode-32 SA/2D bridges inside one 2D flow area.
 pub const KEY: &str = "geometry.2d_bridges";
@@ -54,8 +67,8 @@ pub struct SampleCell {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeckCell {
     pub cell: usize,
-    pub low_chord: f32,
-    pub high_chord: f32,
+    /// Low and high chord, absent when the layout was derived. No solver reads them.
+    pub chords: Option<[f32; 2]>,
 }
 
 /// One edge face and its directed endpoint indices.
@@ -86,9 +99,33 @@ pub struct Bridge {
     pub deck: Vec<DeckCell>,
     pub centerline: Vec<CenterlineFace>,
     pub faces: Vec<usize>,
+    /// Faces along the deck edges, empty when the layout was derived. No solver reads them.
     pub upstream_edges: Vec<EdgeFace>,
     pub downstream_edges: Vec<EdgeFace>,
     pub rating: RatingFamily,
+}
+
+/// The `2DBR *` tables of a geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LayoutTables {
+    /// All six, as HEC-RAS 7.0 writes them.
+    Complete,
+    /// Without the deck edge faces, as HEC-RAS 6.6 writes them. Its `2DBR Faces` are not the
+    /// footprint of the 7.0 rule set, which is derived instead.
+    WithoutEdges,
+    /// None, as HEC-RAS 6.4.1 writes them.
+    Absent,
+}
+
+/// The parts of a [`Bridge`] that the `2DBR *` tables hold.
+struct Layout {
+    upstream: Vec<SampleCell>,
+    downstream: Vec<SampleCell>,
+    deck: Vec<DeckCell>,
+    faces: Vec<usize>,
+    upstream_edges: Vec<EdgeFace>,
+    downstream_edges: Vec<EdgeFace>,
+    centerline: Vec<CenterlineFace>,
 }
 
 struct BridgeRow {
@@ -488,6 +525,22 @@ impl Bridge {
         let sidecar = &bundle.summary.execution_sidecar.path;
         let text = std::fs::read(sidecar).map_err(|e| format!("{}: {e}", sidecar.display()))?;
         let text = String::from_utf8_lossy(&text);
+        let tables = layout_tables(|table| h.exists(&format!("{ROOT}/{table}")))?;
+        static NOTE: std::sync::Once = std::sync::Once::new();
+        let derived = match tables {
+            LayoutTables::Complete => None,
+            LayoutTables::WithoutEdges => Some("footprint faces"),
+            LayoutTables::Absent => Some("layout"),
+        };
+        if let Some(part) = derived {
+            NOTE.call_once(|| {
+                eprintln!(
+                    "fast-unsteady: the geometry lacks 2DBR tables of HEC-RAS 7.0: deriving the {part} \
+                     of its 2D bridges from the mesh and the execution sidecar"
+                );
+            });
+        }
+        let mut meshes = derived::Meshes::default();
         rows.into_iter()
             .map(|row| {
                 let path = format!("{ROOT}/Property Tables/{}, {}", row.area_name, row.name);
@@ -506,33 +559,188 @@ impl Bridge {
                 let points = row_count(h, &format!("{mesh_path}/FacePoints Coordinate"))?;
                 let cells = index(cell_counts[row.mesh], usize::MAX)
                     .ok_or_else(|| format!("{}: invalid physical cell count", row.name))?;
-                let (upstream, downstream) = (
-                    read_samples(h, &row, "2DBR US Cells", cells)?,
-                    read_samples(h, &row, "2DBR DS Cells", cells)?,
-                );
-                let deck = read_deck(h, &row, cells)?;
-                let footprint = read_members(h, &row, "2DBR Faces", "Face Index", faces)?;
-                let upstream_edges = read_edges(h, &row, "2DBR BU Faces", faces, points)?;
-                let downstream_edges = read_edges(h, &row, "2DBR BD Faces", faces, points)?;
-                let centerline = read_centerline(&text, &row, cells, points, &footprint)?;
-                validate_centerline(h, &mesh_path, &row, &centerline)?;
+                let layout = if tables == LayoutTables::Complete {
+                    read_layout(h, &row, &text, cells, faces, points)?
+                } else {
+                    let mesh = meshes.get(h, &mesh_path, cells)?;
+                    derive_layout(h, &row, &text, mesh, tables)?
+                };
+                derived::check_sides(
+                    layout.upstream.iter().map(|sample| sample.cell),
+                    layout.downstream.iter().map(|sample| sample.cell),
+                )
+                .map_err(|why| format!("{}: {why}", row.name))?;
+                validate_centerline(h, &mesh_path, &row, &layout.centerline)?;
                 Ok(Self {
                     name: row.name,
                     structure: row.id,
                     area: row.mesh,
                     node_pointer: row.node,
-                    upstream,
-                    downstream,
-                    deck,
-                    centerline,
-                    faces: footprint.into_iter().map(|(_, face)| face).collect(),
-                    upstream_edges,
-                    downstream_edges,
+                    upstream: layout.upstream,
+                    downstream: layout.downstream,
+                    deck: layout.deck,
+                    centerline: layout.centerline,
+                    faces: layout.faces,
+                    upstream_edges: layout.upstream_edges,
+                    downstream_edges: layout.downstream_edges,
                     rating,
                 })
             })
             .collect()
     }
+}
+
+/// Which `2DBR *` tables the geometry has. Any set that no HEC-RAS version writes is an error.
+fn layout_tables(exists: impl Fn(&str) -> Result<bool, String>) -> Result<LayoutTables, String> {
+    let mut missing = Vec::new();
+    for table in LAYOUT_TABLES {
+        if !exists(table)? {
+            missing.push(table);
+        }
+    }
+    if missing.is_empty() {
+        Ok(LayoutTables::Complete)
+    } else if missing == LAYOUT_TABLES[4..] {
+        Ok(LayoutTables::WithoutEdges)
+    } else if missing == LAYOUT_TABLES {
+        Ok(LayoutTables::Absent)
+    } else {
+        Err(format!(
+            "{ROOT}: some 2D bridge tables are missing ({})",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// The layout HEC-RAS stored in the `2DBR *` tables.
+fn read_layout(
+    h: &H5,
+    row: &BridgeRow,
+    sidecar: &str,
+    cells: usize,
+    faces: usize,
+    points: usize,
+) -> Result<Layout, String> {
+    let footprint: Vec<usize> = read_members(h, row, "2DBR Faces", "Face Index", faces)?
+        .into_iter()
+        .map(|(_, face)| face)
+        .collect();
+    let (centerline, _) = read_centerline(sidecar, row, cells, points, footprint.len())?;
+    if centerline
+        .iter()
+        .any(|face| !footprint.contains(&face.face))
+    {
+        return Err(invalid_centerline(row));
+    }
+    Ok(Layout {
+        upstream: read_samples(h, row, "2DBR US Cells", cells)?,
+        downstream: read_samples(h, row, "2DBR DS Cells", cells)?,
+        deck: read_deck(h, row, cells)?,
+        upstream_edges: read_edges(h, row, "2DBR BU Faces", faces, points)?,
+        downstream_edges: read_edges(h, row, "2DBR BD Faces", faces, points)?,
+        faces: footprint,
+        centerline,
+    })
+}
+
+/// The layout of a geometry without all six `2DBR *` tables ([`derived`]).
+fn derive_layout(
+    h: &H5,
+    row: &BridgeRow,
+    sidecar: &str,
+    mesh: &derived::MeshArrays,
+    tables: LayoutTables,
+) -> Result<Layout, String> {
+    let refuse = |why: String| {
+        format!(
+            "{}: the geometry lacks 2DBR tables and the bridge layout cannot be derived: {why}",
+            row.name
+        )
+    };
+    if h.presents_us_customary_view() {
+        return Err(refuse("the plan is in SI units".into()));
+    }
+    let (centerline, mut rest) = read_centerline(
+        sidecar,
+        row,
+        mesh.cell_faces.len(),
+        mesh.points.len(),
+        mesh.face_points.len(),
+    )?;
+    let maps = derived::read_maps(&mut rest)
+        .ok_or_else(|| refuse("invalid Connectivity Stationing Maps in the sidecar".into()))?;
+    let line = read_structure_line(h, row).map_err(refuse)?;
+    let number = |column: &str| -> Result<f64, String> {
+        h.compound_number(ATTRIBUTES, column)?
+            .get(row.id)
+            .copied()
+            .ok_or_else(|| format!("{ATTRIBUTES}: no {column}"))
+    };
+    let deck = derived::Deck {
+        centerline: &line,
+        width: number("Weir Width").map_err(refuse)?,
+        upstream_distance: number("Upstream Distance").map_err(refuse)?,
+    };
+    if tables == LayoutTables::WithoutEdges {
+        let cells = mesh.cell_faces.len();
+        let members = read_deck(h, row, cells)?;
+        let ids = members.iter().map(|deck| deck.cell).collect();
+        return Ok(Layout {
+            upstream: read_samples(h, row, "2DBR US Cells", cells)?,
+            downstream: read_samples(h, row, "2DBR DS Cells", cells)?,
+            deck: members,
+            faces: derived::footprint(mesh, &deck, &centerline, &maps, &ids).map_err(refuse)?,
+            upstream_edges: Vec::new(),
+            downstream_edges: Vec::new(),
+            centerline,
+        });
+    }
+    let layout = derived::derive(mesh, &deck, &centerline, &maps).map_err(refuse)?;
+    let samples = |section: Vec<derived::Section>| {
+        section
+            .into_iter()
+            .map(|derived::Section { cell, station }| SampleCell { cell, station })
+            .collect()
+    };
+    Ok(Layout {
+        upstream: samples(layout.upstream),
+        downstream: samples(layout.downstream),
+        deck: layout
+            .deck
+            .into_iter()
+            .map(|cell| DeckCell { cell, chords: None })
+            .collect(),
+        faces: layout.faces,
+        upstream_edges: Vec::new(),
+        downstream_edges: Vec::new(),
+        centerline,
+    })
+}
+
+/// The structure's centerline from `Geometry/Structures/Centerline *`.
+fn read_structure_line(h: &H5, row: &BridgeRow) -> Result<Vec<[f64; 2]>, String> {
+    let path = format!("{ROOT}/Centerline Info");
+    let (shape, info) = h.i32_array(&path)?;
+    let columns = shape.get(1).map_or(0, |&n| n as usize);
+    let invalid = || format!("{path}: no single-part centerline for structure {}", row.id);
+    let record = (columns == 4)
+        .then(|| info.as_chunks::<4>().0.get(row.id))
+        .flatten()
+        .ok_or_else(invalid)?;
+    let (Ok(start), Ok(count), 1) = (
+        usize::try_from(record[0]),
+        usize::try_from(record[1]),
+        record[3],
+    ) else {
+        return Err(invalid());
+    };
+    let path = format!("{ROOT}/Centerline Points");
+    let points = derived::pairs(h.f64_array(&path)?, &path)?;
+    start
+        .checked_add(count)
+        .and_then(|end| points.get(start..end))
+        .map(<[_]>::to_vec)
+        .ok_or_else(invalid)
 }
 
 fn validate_centerline(
@@ -662,8 +870,7 @@ fn read_deck(h: &H5, row: &BridgeRow, cells: usize) -> Result<Vec<DeckCell>, Str
             }
             Ok(DeckCell {
                 cell,
-                low_chord,
-                high_chord,
+                chords: Some([low_chord, high_chord]),
             })
         })
         .collect()
@@ -698,13 +905,42 @@ fn read_edges(
         .collect()
 }
 
-fn read_centerline(
-    sidecar: &str,
+fn invalid_centerline(row: &BridgeRow) -> String {
+    format!(
+        "{}: invalid mode-32 centerline in execution sidecar",
+        row.name
+    )
+}
+
+/// A count line, then that many values in 8-character fields.
+fn read_list<T: std::str::FromStr>(
+    lines: &mut std::str::Lines<'_>,
+    max_count: usize,
+) -> Option<Vec<T>> {
+    let count = lines.next()?.trim().parse::<usize>().ok()?;
+    if count == 0 || count > max_count {
+        return None;
+    }
+    let mut values = Vec::new();
+    while values.len() < count {
+        for field in lines.next()?.as_bytes().chunks(8) {
+            let value = std::str::from_utf8(field).ok()?.trim();
+            if !value.is_empty() {
+                values.push(value.parse().ok()?);
+            }
+        }
+    }
+    (values.len() == count).then_some(values)
+}
+
+/// The `Mesh Connectivity` lists of the bridge's `Conn  32` record, and the lines after them.
+fn read_centerline<'a>(
+    sidecar: &'a str,
     row: &BridgeRow,
     cells: usize,
     points: usize,
-    footprint: &[(usize, usize)],
-) -> Result<Vec<CenterlineFace>, String> {
+    max_faces: usize,
+) -> Result<(Vec<CenterlineFace>, std::str::Lines<'a>), String> {
     let header = |line: &str| {
         line.starts_with("Conn  32") && line.get(64..).is_some_and(|name| name.trim() == row.name)
     };
@@ -712,40 +948,18 @@ fn read_centerline(
     let valid_header = lines.find(|line| header(line)).is_some()
         && lines.next().and_then(|line| line.trim().parse().ok()) == Some(row.mesh + 1)
         && lines.next() == Some("Mesh Connectivity - Faces, FacePoints, Cells US, Cells DS");
-    let invalid = || {
-        format!(
-            "{}: invalid mode-32 centerline in execution sidecar",
-            row.name
-        )
-    };
+    let invalid = || invalid_centerline(row);
     if !valid_header {
         return Err(invalid());
     }
-
-    let read = |lines: &mut std::str::Lines<'_>, max_count: usize| -> Option<Vec<usize>> {
-        let count = lines.next()?.trim().parse::<usize>().ok()?;
-        if count == 0 || count > max_count {
-            return None;
-        }
-        let mut values = Vec::with_capacity(count);
-        while values.len() < count {
-            for field in lines.next()?.as_bytes().chunks(8) {
-                let value = std::str::from_utf8(field).ok()?.trim();
-                if !value.is_empty() {
-                    values.push(value.parse::<usize>().ok()?);
-                }
-            }
-        }
-        (values.len() == count).then_some(values)
-    };
-    let faces = read(&mut lines, footprint.len()).ok_or_else(invalid)?;
-    let face_points = read(&mut lines, faces.len() + 1).ok_or_else(invalid)?;
-    let hw = read(&mut lines, faces.len()).ok_or_else(invalid)?;
-    let tw = read(&mut lines, faces.len()).ok_or_else(invalid)?;
+    let faces: Vec<usize> = read_list(&mut lines, max_faces).ok_or_else(invalid)?;
+    let face_points: Vec<usize> = read_list(&mut lines, faces.len() + 1).ok_or_else(invalid)?;
+    let hw: Vec<usize> = read_list(&mut lines, faces.len()).ok_or_else(invalid)?;
+    let tw: Vec<usize> = read_list(&mut lines, faces.len()).ok_or_else(invalid)?;
     if face_points.len() != faces.len() + 1 || hw.len() != faces.len() || tw.len() != faces.len() {
         return Err(invalid());
     }
-    faces
+    let chain = faces
         .iter()
         .enumerate()
         .map(|(i, &face)| {
@@ -757,7 +971,6 @@ fn read_centerline(
                 || headwater_cell == tailwater_cell
                 || headwater_cell >= cells
                 || tailwater_cell >= cells
-                || !footprint.iter().any(|&(_, candidate)| candidate == face)
             {
                 return Err(invalid());
             }
@@ -768,7 +981,8 @@ fn read_centerline(
                 tailwater_cell,
             })
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok((chain, lines))
 }
 
 #[cfg(test)]
@@ -806,6 +1020,193 @@ mod tests {
         let mut state = Controller::default();
         state.advance_with(integral, 10.0, 2.0, 5.0);
         assert!((state.drag - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn layout_tables_are_those_of_a_hecras_version() {
+        let without = |absent: &[&str]| layout_tables(|table| Ok(!absent.contains(&table)));
+        assert_eq!(without(&[]), Ok(LayoutTables::Complete));
+        assert_eq!(
+            without(&["2DBR BU Faces", "2DBR BD Faces"]),
+            Ok(LayoutTables::WithoutEdges)
+        );
+        assert_eq!(without(&LAYOUT_TABLES), Ok(LayoutTables::Absent));
+        for table in LAYOUT_TABLES {
+            let partial = without(&[table]).unwrap_err();
+            assert!(partial.contains(&format!("({table})")), "{partial}");
+        }
+        assert!(without(&LAYOUT_TABLES[1..]).is_err());
+        assert!(without(&LAYOUT_TABLES[3..]).is_err());
+        assert!(layout_tables(|_| Err("unreadable".into())).is_err());
+    }
+
+    #[test]
+    fn centerline_record_is_followed_by_its_stationing_maps() {
+        let row = BridgeRow {
+            id: 0,
+            mesh: 0,
+            name: "Crossing".into(),
+            area_name: "Area".into(),
+            node: 1,
+        };
+        let text = format!(
+            "{:<64}{:<16}\n       1\n\
+             Mesh Connectivity - Faces, FacePoints, Cells US, Cells DS\n\
+             {:>8}\n{:>8}{:>8}\n{:>8}\n{:>8}{:>8}{:>8}\n\
+             {:>8}\n{:>8}{:>8}\n{:>8}\n{:>8}{:>8}\n\
+             Connectivity Stationing Maps - Face Stationing\n",
+            "Conn  32", "Crossing", 2, 7, 8, 3, 10, 11, 12, 2, 0, 1, 2, 2, 3
+        );
+        let (faces, mut rest) = read_centerline(&text, &row, 4, 13, 20).expect("valid record");
+        assert_eq!(
+            faces[1],
+            CenterlineFace {
+                face: 8,
+                points: [11, 12],
+                headwater_cell: 1,
+                tailwater_cell: 3,
+            }
+        );
+        assert!(
+            rest.next()
+                .unwrap()
+                .starts_with("Connectivity Stationing Maps")
+        );
+        // A list longer than the mesh, a cell or a face point outside it, and another name.
+        assert!(read_centerline(&text, &row, 4, 13, 1).is_err());
+        assert!(read_centerline(&text, &row, 3, 13, 20).is_err());
+        assert!(read_centerline(&text, &row, 4, 12, 20).is_err());
+        assert!(read_centerline(&text.replace("Crossing", "Other"), &row, 4, 13, 20).is_err());
+        let short = text.replace(
+            "       3\n      10      11      12",
+            "       2\n      10      11",
+        );
+        assert_ne!(short, text);
+        assert!(read_centerline(&short, &row, 4, 13, 20).is_err());
+    }
+
+    /// Derives the layout of every 2D bridge of the listed plan HDFs and compares it with the
+    /// `2DBR *` tables HEC-RAS wrote. Native also lists some cells a section only touches, with an
+    /// interval of zero length up to rounding, which the derivation leaves out.
+    #[test]
+    #[ignore = "requires public HEC-RAS 7.0 plan HDFs with 2D bridges and their .x## files"]
+    fn derived_layouts_match_the_native_tables() {
+        let paths = std::env::var("FAST_UNSTEADY_2D_BRIDGE_TABLES")
+            .expect("set FAST_UNSTEADY_2D_BRIDGE_TABLES to plan HDF paths separated by ;");
+        let (mut bridges, mut touched, mut widest) = (0, 0, 0.0_f32);
+        for path in paths.split(';') {
+            let bundle = Bundle::open(std::path::Path::new(path), None).expect(path);
+            let h = &bundle.h5;
+            let areas = h.compound_strings(AREAS, &["Name"]).unwrap();
+            let counts = h.compound_number(AREAS, "Cell Count").unwrap();
+            let sidecar = std::fs::read(&bundle.summary.execution_sidecar.path).unwrap();
+            let sidecar = String::from_utf8_lossy(&sidecar);
+            let mut meshes = derived::Meshes::default();
+            for native in Bridge::read_all(&bundle).expect(path) {
+                let row = BridgeRow {
+                    id: native.structure,
+                    mesh: native.area,
+                    name: native.name.clone(),
+                    area_name: areas[native.area][0].clone(),
+                    node: native.node_pointer,
+                };
+                let mesh_path = format!("Geometry/2D Flow Areas/{}", row.area_name);
+                let mesh = meshes
+                    .get(h, &mesh_path, counts[native.area] as usize)
+                    .unwrap();
+                let layout = derive_layout(h, &row, &sidecar, mesh, LayoutTables::Absent)
+                    .unwrap_or_else(|e| panic!("{path}: {e}"));
+                for (derived, native) in [
+                    (&layout.upstream, &native.upstream),
+                    (&layout.downstream, &native.downstream),
+                ] {
+                    let crossed: Vec<_> = native
+                        .iter()
+                        .filter(|s| s.station[1] - s.station[0] > 1e-6)
+                        .collect();
+                    touched += native.len() - crossed.len();
+                    let cells = |s: &[&SampleCell]| s.iter().map(|s| s.cell).collect::<Vec<_>>();
+                    let derived: Vec<_> = derived.iter().collect();
+                    assert_eq!(cells(&derived), cells(&crossed), "{path}: {}", row.name);
+                    for (a, b) in derived.iter().zip(&crossed) {
+                        for (a, b) in a.station.iter().zip(&b.station) {
+                            widest = widest.max((a - b).abs());
+                        }
+                    }
+                }
+                let cells = |deck: &[DeckCell]| deck.iter().map(|d| d.cell).collect::<Vec<_>>();
+                assert_eq!(
+                    cells(&layout.deck),
+                    cells(&native.deck),
+                    "{path}: {}",
+                    row.name
+                );
+                assert_eq!(layout.faces, native.faces, "{path}: {}", row.name);
+                assert_eq!(layout.centerline, native.centerline, "{path}: {}", row.name);
+                // Only the footprint is derived beside the other HEC-RAS 6.6 tables.
+                let layout =
+                    derive_layout(h, &row, &sidecar, mesh, LayoutTables::WithoutEdges).unwrap();
+                assert_eq!(layout.upstream, native.upstream, "{path}: {}", row.name);
+                assert_eq!(layout.downstream, native.downstream, "{path}: {}", row.name);
+                assert_eq!(layout.deck, native.deck, "{path}: {}", row.name);
+                assert_eq!(layout.faces, native.faces, "{path}: {}", row.name);
+                bridges += 1;
+            }
+        }
+        println!("{bridges} bridges, {touched} touched cells, stations within {widest} ft");
+        assert!(
+            bridges > 0 && widest < 5e-4,
+            "{bridges} bridges, {widest} ft"
+        );
+    }
+
+    /// The same model preprocessed by HEC-RAS 6.4.1 or 6.6 and by 7.0 gives one layout.
+    #[test]
+    #[ignore = "requires public plan HDFs of one model from HEC-RAS 6.4.1 or 6.6 and from 7.0"]
+    fn older_geometries_give_the_native_layout() {
+        let pairs = std::env::var("FAST_UNSTEADY_2D_BRIDGE_VERSIONS")
+            .expect("set FAST_UNSTEADY_2D_BRIDGE_VERSIONS to older=7.0 pairs separated by ;");
+        // As `--ruleset 7.0`, for the whole test process: run this test on its own.
+        use fast_unsteady_bundle::ruleset::{RuleSet, request};
+        request(RuleSet::Hecras70).unwrap();
+        let read = |path: &str| {
+            let bundle = Bundle::open(std::path::Path::new(path), None).expect(path);
+            Bridge::read_all(&bundle).expect(path)
+        };
+        for pair in pairs.split(';') {
+            let (older, native) = pair.split_once('=').expect(pair);
+            let (older, native) = (read(older), read(native));
+            assert_eq!(older.len(), native.len(), "{pair}");
+            for (a, b) in older.iter().zip(&native) {
+                assert_eq!(a.name, b.name, "{pair}");
+                assert_eq!(a.centerline, b.centerline, "{pair}: {}", a.name);
+                assert_eq!(a.faces, b.faces, "{pair}: {}", a.name);
+                let deck = |bridge: &Bridge| {
+                    let cells = bridge.deck.iter().map(|deck| deck.cell);
+                    cells.collect::<BTreeSet<_>>()
+                };
+                assert_eq!(deck(a), deck(b), "{pair}: {}", a.name);
+                for (a, b) in [(&a.upstream, &b.upstream), (&a.downstream, &b.downstream)] {
+                    let crossed = |section: &[SampleCell]| {
+                        let mut cells: Vec<_> = section
+                            .iter()
+                            .filter(|s| s.station[1] - s.station[0] > 1e-6)
+                            .cloned()
+                            .collect();
+                        cells.sort_by_key(|s| s.cell);
+                        cells
+                    };
+                    let (a, b) = (crossed(a), crossed(b));
+                    assert_eq!(a.len(), b.len(), "{pair}");
+                    for (a, b) in a.iter().zip(&b) {
+                        assert_eq!(a.cell, b.cell, "{pair}");
+                        for (a, b) in a.station.iter().zip(&b.station) {
+                            assert!((a - b).abs() < 5e-4, "{pair}: {a} {b}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1473,7 +1473,26 @@ fn admit(b: &Bundle, args: &mut Args) -> Result<(CapabilityReport, Option<Route>
     });
     let keys = match chosen {
         Ok(Some(keys)) => keys,
-        Ok(None) => return Ok(first),
+        Ok(None) => {
+            // A warning-only bridge can reach the reader and fail there. Recheck
+            // just that gate so unrelated trial settings cannot change the refusal.
+            let bridge = Gate::Bridges2d.name();
+            if candidates.contains(&bridge)
+                && refused.iter().any(|k| k == bridge)
+                && refused
+                    .iter()
+                    .all(|k| k == bridge || dispatch::provisional_2d_key(k))
+                && let Ok((caps, None)) =
+                    dispatch::assess(b, args.dispatch_options_with(&[bridge], false))
+                && caps
+                    .refusals()
+                    .map(|f| f.key.as_str())
+                    .eq([fast_unsteady_2d::route::MODEL_REJECTED])
+            {
+                return Ok((caps, None));
+            }
+            return Ok(first);
+        }
         // The refusal stands; only the second look failed.
         Err(e) => {
             eprintln!(
