@@ -10,7 +10,7 @@ use crate::hdf::{H5, Result, Value};
 use crate::omitted_outputs::OmittedOutputs;
 use crate::ruleset::RuleSet;
 use crate::units::UnitSystem;
-use crate::{Bundle, RUN_PRODUCT_GROUPS};
+use crate::{Bundle, RUN_PRODUCT_GROUPS, SiblingExecutionSidecar};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -43,6 +43,9 @@ pub struct CapabilityReport {
     /// Experimental features the available route would use under explicit opt-in.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unqualified_features_used: Vec<&'static str>,
+    /// Sibling execution sidecar provenance when `--x-from-sibling-plan` admitted a sibling `.x##`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sibling_execution_sidecar: Option<SiblingExecutionSidecar>,
     pub features: Vec<Feature>,
     /// Outputs the plan requests and the engine does not produce. A run is not blocked by them;
     /// the CLI reports them and exits with the warning code.
@@ -1209,9 +1212,17 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
             "straight broad-crested Hager weir and single level pool",
         ));
     }
-    let pool_network = !finite_volume
-        && !two_d_geometry
-        && crate::lateral_weir::network(h, b.summary.ruleset, forms.pool_network)?.is_some();
+    let pool_network_value = if !finite_volume && !two_d_geometry {
+        crate::lateral_weir::network(h, b.summary.ruleset, forms.pool_network)?
+    } else {
+        None
+    };
+    let pool_network = pool_network_value.is_some();
+    let submergeable_pool_network = pool_network_value
+        .as_ref()
+        .map(|net| crate::lateral_weir::has_submergeable_pool_network(h, net))
+        .transpose()?
+        .unwrap_or(false);
     let gate_and_culvert = forms.lateral_gate_and_culvert
         && !plain_lateral_weir
         && !finite_volume
@@ -1362,11 +1373,19 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
                             "inline weirs with standard river crossings",
                         ));
                     } else if pool_network {
-                        f.push(ok(
-                            POOL_NETWORK_KEY,
-                            "river crossings beside lateral weirs into storage areas, with any \
-                             inline structures and linear-routing storage-area connections",
-                        ));
+                        if submergeable_pool_network {
+                            f.push(ok(
+                                POOL_NETWORK_KEY,
+                                "river crossings beside lateral weirs into storage areas, with any \
+                                 inline structures and linear-routing storage-area connections",
+                            ));
+                        } else {
+                            f.push(ok(
+                                "geometry.lateral_weir",
+                                "river crossings beside out-of-system lateral structures (and any \
+                                 inline structures)",
+                            ));
+                        }
                     } else if compound {
                         f.push(ok(
                             "geometry.compound_river_storage",
@@ -1701,17 +1720,37 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
     if two_d_geometry {
         crate::omitted_outputs::add_reference_outputs(&mut omitted_outputs, b);
     }
+    let mut unqualified_features_used = Vec::new();
+    // No grade covers a plan solved as another release than the one that wrote it.
+    if b.summary.ruleset_requested {
+        unqualified_features_used.push(NAMED_RULESET_KEY);
+    }
+    // No grade covers a plan solved with another plan's `.x##` execution sidecar.
+    if let Some(sibling) = &b.summary.sibling_execution_sidecar {
+        let file = b
+            .summary
+            .execution_sidecar
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        f.push(ok(
+            SIBLING_EXECUTION_SIDECAR_KEY,
+            format!(
+                "execution sidecar {file} (short ID {:?}) reused for plan short ID {:?} via \
+                 --x-from-sibling-plan after geometry and schematic validation (unqualified)",
+                sibling.sidecar_short_id, sibling.plan_short_id,
+            ),
+        ));
+        unqualified_features_used.push(SIBLING_EXECUTION_SIDECAR_KEY);
+    }
     let supported = f.iter().all(|x| matches!(x.support, Support::Supported));
     Ok(CapabilityReport {
         schema: "fast-unsteady-capabilities/v1",
         verdict: if supported { "supported" } else { "refused" },
         ruleset: b.summary.ruleset,
-        // No grade covers a plan solved as another release than the one that wrote it.
-        unqualified_features_used: if b.summary.ruleset_requested {
-            vec![NAMED_RULESET_KEY]
-        } else {
-            Vec::new()
-        },
+        unqualified_features_used,
+        sibling_execution_sidecar: b.summary.sibling_execution_sidecar.clone(),
         features: f,
         omitted_outputs,
     })
@@ -1719,6 +1758,10 @@ pub fn assess_admitting(b: &Bundle, forms: Forms, admit: Admissions) -> Result<C
 
 /// Marks a plan solved under rules named with `--ruleset` that are not those of its own release.
 pub const NAMED_RULESET_KEY: &str = "ruleset.named";
+
+/// Marks a plan opened with `--x-from-sibling-plan` using an `.x##` execution sidecar written by
+/// a sibling plan on the same geometry.
+pub const SIBLING_EXECUTION_SIDECAR_KEY: &str = "execution_sidecar.sibling_plan";
 
 /// Refusal key for a cross section `Minor Loss` the engine does not apply.
 pub const XS_MINOR_LOSS_KEY: &str = "geometry.xs_minor_loss";

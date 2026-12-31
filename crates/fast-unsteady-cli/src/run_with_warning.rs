@@ -50,6 +50,9 @@ pub struct Plan {
     pub theta_below_one: bool,
     /// The plan has storage areas or lateral structures.
     pub pools_or_laterals: bool,
+    /// The plan has at least one lateral structure with a tailwater receiver (`DS Type != "--"`,
+    /// such as a storage area or another reach) that can submerge.
+    pub submergeable_laterals: bool,
     /// One reach drains into a 2D area at its downstream end ([`route::drains_into_area`]).
     pub drains_into_area: bool,
     pub gpu: bool,
@@ -75,11 +78,17 @@ impl Plan {
                 .unwrap_or(0))
         };
         let two_d = rows("Geometry/2D Flow Areas/Attributes")? > 0;
-        let laterals = rows(STRUCTURES)? > 0
-            && b.h5
-                .compound_strings(STRUCTURES, &["Type"])?
-                .iter()
-                .any(|row| row[0] == "Lateral");
+        let (laterals, submergeable_laterals) = if rows(STRUCTURES)? > 0 {
+            let types = b.h5.compound_strings(STRUCTURES, &["Type", "DS Type"])?;
+            (
+                types.iter().any(|row| row[0] == "Lateral"),
+                types
+                    .iter()
+                    .any(|row| row[0] == "Lateral" && row[1] != "--"),
+            )
+        } else {
+            (false, false)
+        };
         Ok(Self {
             two_d,
             two_d_only: p.get("2D Only").and_then(Value::as_text) == Some("True"),
@@ -92,6 +101,7 @@ impl Plan {
                 None => false,
             },
             pools_or_laterals: laterals || rows("Geometry/Storage Areas/Attributes")? > 0,
+            submergeable_laterals,
             drains_into_area: two_d && route::drains_into_area(b)?,
             gpu: matches!(solver, SolverChoice::GpuAmg | SolverChoice::GpuAmgVram),
             onemkl: match solver {
@@ -197,9 +207,10 @@ fn feature_stance(key: &str, plan: &Plan) -> Stance {
         same_mesh::CREST_ABOVE_LAST_KNOT_KEY => {
             Run("compared with HEC-RAS on one SWE-ELM model, which matches after time zero")
         }
-        POOL_NETWORK_KEY => {
+        POOL_NETWORK_KEY if !plan.hecras66 || plan.submergeable_laterals => {
             stop("flows of nearly level submerged lateral weirs differ by more than 0.1 %")
         }
+        POOL_NETWORK_KEY => stop("coupled storage-area networks have limited HEC-RAS comparisons"),
         GATE_AND_CULVERT_KEY => stop("flow is up to 0.15 % off, against a limit of 0.1 %"),
         dispatch::GATE_REGIMES_KEY => stop("water levels are up to 0.022 ft and flow 0.4 % off"),
         fast_unsteady_2d::wind::WIND_KEY => stop("winds of 30 ft/s and more are up to 0.13 ft off"),
@@ -375,7 +386,7 @@ mod tests {
 
     #[test]
     fn every_key_has_an_entry() {
-        for bits in 0..1024_u32 {
+        for bits in 0..2048_u32 {
             let bit = |n: u32| bits >> n & 1 == 1;
             let plan = Plan {
                 two_d: bit(0),
@@ -385,6 +396,7 @@ mod tests {
                 hecras66: bit(4),
                 theta_below_one: bit(5),
                 pools_or_laterals: bit(6),
+                submergeable_laterals: bit(10),
                 gpu: bit(7),
                 onemkl: bit(8),
                 drains_into_area: bit(9),
@@ -436,6 +448,25 @@ mod tests {
         for key in [POOL_NETWORK_KEY, "event.wind"] {
             assert!(!runs(key, &dw()) && !runs(key, &Plan::default()), "{key}");
         }
+        // HEC-RAS 6.6 submerged-lateral-weir message requires submergeable laterals.
+        let oos_66 = Plan {
+            hecras66: true,
+            pools_or_laterals: true,
+            submergeable_laterals: false,
+            ..Plan::default()
+        };
+        assert_eq!(
+            stance(POOL_NETWORK_KEY, &oos_66),
+            stop("coupled storage-area networks have limited HEC-RAS comparisons")
+        );
+        let sa_66 = Plan {
+            submergeable_laterals: true,
+            ..oos_66
+        };
+        assert_eq!(
+            stance(POOL_NETWORK_KEY, &sa_66),
+            stop("flows of nearly level submerged lateral weirs differ by more than 0.1 %")
+        );
     }
 
     type Calls = Vec<Vec<&'static str>>;

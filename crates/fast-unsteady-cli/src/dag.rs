@@ -24,8 +24,8 @@ use fast_unsteady_2d::hydro::{
     self, BoundaryEntry, Clock, Handoff, HandoffAborted, HydroChannel, InflowSeries, LineKind,
     Location, Member,
 };
-use fast_unsteady_bundle::Bundle;
 use fast_unsteady_bundle::pool::Pool;
+use fast_unsteady_bundle::{Bundle, OpenOptions};
 use graph::{Edge, EdgeName, Graph, Refusal, Storm};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -397,6 +397,7 @@ fn open_plans(
     dir: &Path,
     order: &[String],
     storms: &[Storm],
+    open_options: OpenOptions,
 ) -> Result<Plans, Stop> {
     let mut plans = BTreeMap::new();
     let mut pools = Vec::new();
@@ -422,8 +423,9 @@ fn open_plans(
                 Some(plan) => plan.clone(),
                 None => {
                     let wrong = |e: String| format!("node {name:?}: {}: {e}", path.display());
-                    let bundle = Bundle::open_shared(path, node.x.as_deref())
-                        .map_err(|e| wrong(e.to_string()))?;
+                    let bundle =
+                        Bundle::open_shared_with_options(path, node.x.as_deref(), open_options)
+                            .map_err(|e| wrong(e.to_string()))?;
                     if bundle.summary.cross_sections != 0 {
                         refusals.push(Refusal::new(
                             NOT_2D,
@@ -483,7 +485,10 @@ fn prepare(req: &Request) -> Result<Prepared, Stop> {
         )));
     }
     let dir = req.graph.parent().unwrap_or(Path::new(""));
-    let (plans, pools) = open_plans(&graph, dir, &order, &storms)?;
+    let open_options = OpenOptions {
+        allow_sibling_execution_sidecar: req.rest.iter().any(|f| f == "--x-from-sibling-plan"),
+    };
+    let (plans, pools) = open_plans(&graph, dir, &order, &storms, open_options)?;
 
     let mut refusals: Vec<Refusal> = Vec::new();
     let mut refuse = |refusal: Refusal| {

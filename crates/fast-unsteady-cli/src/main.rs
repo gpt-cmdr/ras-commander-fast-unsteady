@@ -43,7 +43,7 @@ use fast_unsteady_bundle::capability::{
 use fast_unsteady_bundle::node_index;
 use fast_unsteady_bundle::omitted_outputs::{self, OmittedOutputs, RestartWritten};
 use fast_unsteady_bundle::ruleset::{self, RuleSet};
-use fast_unsteady_bundle::{Bundle, BundleError, RUN_PRODUCT_GROUPS};
+use fast_unsteady_bundle::{Bundle, BundleError, OpenOptions, RUN_PRODUCT_GROUPS};
 use fast_unsteady_fd1d::{LateralWeirSwitches, engine::Engine, libm, model::Model, report};
 use fast_unsteady_fv1d::plan::PlanResult;
 use fast_unsteady_linalg::settings;
@@ -140,10 +140,10 @@ SWE-ELM, and 1D finite difference coupled to 2D diffusion wave)
 
 USAGE:
   fast-unsteady --help | --version
-  fast-unsteady inspect <PLAN_HDF> [--x XNN]
+  fast-unsteady inspect <PLAN_HDF> [--x XNN] [--x-from-sibling-plan]
       Open the pre-solve bundle (<project>.p##.tmp.hdf, or a completed <project>.p##.hdf),
       validate it, identify the .b## and .x## sidecars and print a JSON report.
-  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--ruleset 6.6|7.0] [--allow-unqualified-ruleset] [--solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram]
+  fast-unsteady capabilities <PLAN_HDF> [--x XNN] [--x-from-sibling-plan] [--ruleset 6.6|7.0] [--allow-unqualified-ruleset] [--solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram]
         [--allow-unqualified-feature KEY]... [--qualified-only] [--no-opt-in-hints]
       Classify every plan feature as supported or refused (JSON). Exit 3 when refused. Exit 4
       when the plan is supported but requests outputs the engine does not produce (a restart or
@@ -253,13 +253,22 @@ USAGE:
       marked unqualified (docs/2d-bridges.md).
       --allow-unqualified-feature geometry.2d_ic_points raises cells to initial-condition point
       levels on 2D-only diffusion wave and refuses a level below the area's starting level.
+      --x-from-sibling-plan admits an .x## execution sidecar written by a sibling plan on the
+      same geometry (relaxing only the execution sidecar's Line 3 plan short-ID match). The
+      boundary sidecar (.b##) short ID, the .x## release header, Section - Arrays Sizes, and
+      strict geometry and schematic cross-checks (NODE2IBC schematic count, River/Reach/RS
+      cross-section ordering, storage/2D areas, structures, connections, pump stations,
+      junctions, gate groups, no ungaged NODE 7 or rule-gate mismatch) remain strictly enforced.
+      When sibling reuse occurs, both the plan's short ID and the sibling .x## short ID are
+      recorded in the JSON reports and result provenance, and the run is marked unqualified
+      (execution_sidecar.sibling_plan).
       Opt-in hints: when the plan is refused, capabilities assesses it again with the opt-in
       keys not already given and names, for each refusal one of them admits, the key that does
       (the refused feature's opt_in_keys and the report's opt_in block: keys, flags, the verdict
       with them and the refusals no key admits), with one stderr hint line each. The verdict and
       exit code stay those of the flags given; the keys run unqualified. --no-opt-in-hints skips
       the extra assessments.
-  fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram] [--threads N] [--x XNN]
+  fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> [--ic-oracle <NATIVE_HDF>] [--solver auto|direct|mkl|faer|amg|gpu-amg|gpu-amg-vram] [--threads N] [--x XNN] [--x-from-sibling-plan]
         [--rust-mode strict] [--spd-cache-mb N] [--ruleset 6.6|7.0] [--allow-unqualified-ruleset] [--require-intel-libm]
         [--qualified-only] [--no-opt-in-hints] [--no-dss]
         [--allow-unqualified-feature KEY]... [--linear-solver auto|direct] [--faer-threads N]
@@ -512,9 +521,9 @@ USAGE:
       is refused before any solve starts (exit 3; dag.cycle_unsupported names the cycle's edges).
       When a solve fails, the solves downstream of it do not run or stop without a result. Prints
       a JSON summary. Exit 0 when every solve exits 0 or 4, else 1.
-  fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> --placeholder [--x XNN]
+  fast-unsteady solve <PLAN_HDF> --out <RESULT_HDF> --placeholder [--x XNN] [--x-from-sibling-plan]
       As P0: write a schema-only placeholder (every hydraulic value NaN, marked).
-  fast-unsteady time <PLAN_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer] [--repeat N] [--x XNN]
+  fast-unsteady time <PLAN_HDF> [--ic-oracle <NATIVE_HDF>] [--solver mkl|faer] [--repeat N] [--x XNN] [--x-from-sibling-plan]
         [--require-intel-libm]
       Load once, run the engine N times (default 20) and print wall-time statistics (JSON).
   fast-unsteady describe
@@ -578,6 +587,9 @@ impl OutputProfile {
 struct Args {
     positional: Vec<String>,
     x: Option<String>,
+    /// `--x-from-sibling-plan`: admit an `.x##` execution sidecar written by a sibling plan on the
+    /// same geometry after strict geometry and schematic validation.
+    x_from_sibling_plan: bool,
     out: Option<PathBuf>,
     placeholder: bool,
     ic_oracle: Option<PathBuf>,
@@ -626,6 +638,12 @@ struct Args {
 }
 
 impl Args {
+    fn open_options(&self) -> OpenOptions {
+        OpenOptions {
+            allow_sibling_execution_sidecar: self.x_from_sibling_plan,
+        }
+    }
+
     fn select_small_mesh_solver(&mut self, cells: u64) {
         if self.auto_solver && cfg!(feature = "faer") && (1..8_000).contains(&cells) {
             self.backend = Some("faer".into());
@@ -810,6 +828,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut a = Args {
         positional: Vec::new(),
         x: None,
+        x_from_sibling_plan: false,
         out: None,
         placeholder: false,
         ic_oracle: None,
@@ -867,6 +886,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         }
         match s.as_str() {
             "--x" => a.x = Some(it.next().ok_or("--x needs a value")?.clone()),
+            "--x-from-sibling-plan" => a.x_from_sibling_plan = true,
             "--out" => a.out = Some(it.next().ok_or("--out needs a value")?.into()),
             "--placeholder" => a.placeholder = true,
             "--allow-unqualified-ruleset" => a.allow_unqualified_ruleset = true,
@@ -2412,7 +2432,11 @@ fn run_command(
             let [hdf] = positional.as_slice() else {
                 return fail(2, USAGE);
             };
-            let mut b = match Bundle::open(Path::new(hdf), args.x.as_deref()) {
+            let mut b = match Bundle::open_with_options(
+                Path::new(hdf),
+                args.x.as_deref(),
+                args.open_options(),
+            ) {
                 Ok(b) => b,
                 Err(e) => return bundle_error(e),
             };
@@ -2492,6 +2516,21 @@ fn run_command(
                 }
                 record_run_with_warning(&mut report, &args);
                 warn_unqualified(&args);
+                if let Some(sibling) = &b.summary.sibling_execution_sidecar {
+                    let file = b
+                        .summary
+                        .execution_sidecar
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    eprintln!(
+                        "Warning: execution sidecar {file} (short ID {:?}) reused for plan short \
+                         ID {:?} via --x-from-sibling-plan; geometry and schematic invariants \
+                         matched (unqualified).",
+                        sibling.sidecar_short_id, sibling.plan_short_id,
+                    );
+                }
                 if !caps.is_supported()
                     && !correction_refused(&caps)
                     && let Some(hints) = print_hints(&b, &args, &caps)
@@ -2568,18 +2607,24 @@ fn run_command(
                 && matches!(args.solver_family(), solver_env::Family::GpuAmgVram))
             .then(fast_unsteady_gpu_dw_cuda::start_early);
             let t_open = Instant::now();
+            let open_opts = args.open_options();
             let mut b = if args.in_place {
-                match Bundle::open_in_memory(Path::new(hdf), args.x.as_deref()) {
+                match Bundle::open_in_memory_with_options(
+                    Path::new(hdf),
+                    args.x.as_deref(),
+                    open_opts,
+                ) {
                     Ok(b) => Arc::new(b),
                     Err(e) => return bundle_error(e),
                 }
             } else if args.corrections.bc_node_index {
-                match Bundle::open(Path::new(hdf), args.x.as_deref()) {
+                match Bundle::open_with_options(Path::new(hdf), args.x.as_deref(), open_opts) {
                     Ok(b) => Arc::new(b),
                     Err(e) => return bundle_error(e),
                 }
             } else {
-                match Bundle::open_shared(Path::new(hdf), args.x.as_deref()) {
+                match Bundle::open_shared_with_options(Path::new(hdf), args.x.as_deref(), open_opts)
+                {
                     Ok(b) => b,
                     Err(e) => return bundle_error(e),
                 }
@@ -2589,6 +2634,20 @@ fn run_command(
             }
             let mut input_warnings = b.summary.interval_notes.clone();
             input_warnings.extend(b.boundary_line_warning());
+            if let Some(sibling) = &b.summary.sibling_execution_sidecar {
+                let file = b
+                    .summary
+                    .execution_sidecar
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                input_warnings.push(format!(
+                    "execution sidecar {file} (short ID {:?}) reused for plan short ID {:?} via \
+                     --x-from-sibling-plan; geometry and schematic invariants matched (unqualified)",
+                    sibling.sidecar_short_id, sibling.plan_short_id,
+                ));
+            }
             for warning in &input_warnings {
                 eprintln!("fast-unsteady: warning: {warning}");
             }
@@ -2922,6 +2981,9 @@ fn run_command(
                                 ),
                                 &caps.unqualified_features_used,
                                 &[],
+                            )
+                            .with_sibling_execution_sidecar(
+                                b.summary.sibling_execution_sidecar.clone(),
                             );
                             run.member = writer.as_ref().and_then(|w| w.member).cloned();
                             provenance::publish(&run);
@@ -3287,7 +3349,8 @@ fn run_command(
                 &applied_switches,
             )
             .with_corrections(&applied_corrections)
-            .with_solver_and_tier(&hdf_solver, hdf_tier);
+            .with_solver_and_tier(&hdf_solver, hdf_tier)
+            .with_sibling_execution_sidecar(b.summary.sibling_execution_sidecar.clone());
             run_provenance.member = writer.as_ref().and_then(|w| w.member).cloned();
             provenance::publish(&run_provenance);
             // Unqualified features that no line at the start told of: keys the caller gave, and
@@ -3728,6 +3791,9 @@ fn run_command(
                 if !fim_slim_report.is_null() {
                     receipt["fim_slim"] = fim_slim_report;
                 }
+                if let Some(sibling) = &b.summary.sibling_execution_sidecar {
+                    receipt["sibling_execution_sidecar"] = json!(sibling);
+                }
                 if !stage_flush_report.is_null() {
                     receipt["stage_flush"] = stage_flush_report;
                 }
@@ -3831,7 +3897,11 @@ fn run_command(
             if require_intel_libm && !missing.is_empty() {
                 return fail(3, format!("refused: {}", intel_libm_detail(&missing)));
             }
-            let mut b = match Bundle::open(Path::new(hdf), args.x.as_deref()) {
+            let mut b = match Bundle::open_with_options(
+                Path::new(hdf),
+                args.x.as_deref(),
+                args.open_options(),
+            ) {
                 Ok(b) => b,
                 Err(e) => return bundle_error(e),
             };
@@ -4045,7 +4115,11 @@ fn take_steps(mut args: Args, require_intel_libm: bool, probe: step_stats::Probe
             "a probe has no result: no --out, --placeholder or --ic-oracle",
         );
     }
-    let mut b = match Bundle::open_shared(Path::new(hdf), args.x.as_deref()) {
+    let mut b = match Bundle::open_shared_with_options(
+        Path::new(hdf),
+        args.x.as_deref(),
+        args.open_options(),
+    ) {
         Ok(b) => b,
         Err(e) => return bundle_error(e),
     };

@@ -2,6 +2,7 @@
 //! the run: the solve receipt, the result HDF and the summary of an ensemble or graph.
 
 use crate::request::RunRequest;
+use fast_unsteady_bundle::SiblingExecutionSidecar;
 use fast_unsteady_results::{ResultsTree, RunMarks};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -34,6 +35,10 @@ pub(crate) struct RunProvenance {
     /// The accuracy tier (`L1`, `L2` or `unqualified`); `unqualified` until the solve path
     /// sets it from the evidence table.
     pub accuracy_tier: String,
+    /// Sibling `.x##` execution sidecar provenance when `--x-from-sibling-plan` reused another
+    /// plan's execution sidecar on the same geometry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sibling_execution_sidecar: Option<SiblingExecutionSidecar>,
 }
 
 impl RunProvenance {
@@ -68,7 +73,18 @@ impl RunProvenance {
             rain_scale: request.rain_scale.unwrap_or(1.0),
             member: None,
             accuracy_tier: crate::accuracy_tier::UNQUALIFIED.to_owned(),
+            sibling_execution_sidecar: None,
         }
+    }
+
+    /// Records sibling `.x##` execution sidecar provenance when `--x-from-sibling-plan` reused
+    /// another plan's sidecar on the same geometry.
+    pub fn with_sibling_execution_sidecar(
+        mut self,
+        sibling: Option<SiblingExecutionSidecar>,
+    ) -> Self {
+        self.sibling_execution_sidecar = sibling;
+        self
     }
 
     /// Sets the user-facing solver and accuracy tier the solve path resolved (the same
@@ -97,6 +113,17 @@ impl RunProvenance {
         map.insert("physics".into(), json!(self.physics));
         map.insert("producer".into(), json!(fast_unsteady_results::PRODUCER));
         map.insert("rain_scale".into(), json!(self.rain_scale));
+        if let Some(sibling) = &self.sibling_execution_sidecar {
+            map.insert(
+                "sibling_execution_sidecar".into(),
+                json!({
+                    "plan_geometry_number": sibling.plan_geometry_number,
+                    "plan_short_id": sibling.plan_short_id,
+                    "sidecar_geometry_number": sibling.sidecar_geometry_number,
+                    "sidecar_short_id": sibling.sidecar_short_id,
+                }),
+            );
+        }
         map.insert(
             "unqualified_features_used".into(),
             json!(self.unqualified_features_used),
@@ -482,5 +509,45 @@ mod tests {
             assert_eq!(exit_number(std::process::ExitCode::from(n)), Some(n));
         }
         assert_eq!(exit_number(std::process::ExitCode::from(77)), None);
+    }
+
+    #[test]
+    fn sibling_execution_sidecar_is_recorded_in_provenance_json_and_omitted_by_default() {
+        let plain = RunProvenance::new(&request(None), (Some("mkl".into()), "host"), &[], &[]);
+        let plain_json: Value = serde_json::from_str(&plain.provenance_json()).unwrap();
+        assert!(plain_json.get("sibling_execution_sidecar").is_none());
+
+        let sibling = SiblingExecutionSidecar {
+            plan_short_id: "TARGET_100YR".into(),
+            sidecar_short_id: "SIBLING_500YR".into(),
+            plan_geometry_number: "04".into(),
+            sidecar_geometry_number: "04".into(),
+        };
+        let with_sibling = RunProvenance::new(
+            &request(None),
+            (Some("mkl".into()), "host"),
+            &[fast_unsteady_bundle::capability::SIBLING_EXECUTION_SIDECAR_KEY],
+            &[],
+        )
+        .with_sibling_execution_sidecar(Some(sibling));
+        let parsed: Value = serde_json::from_str(&with_sibling.provenance_json()).unwrap();
+        assert_eq!(
+            parsed["sibling_execution_sidecar"]["plan_short_id"],
+            "TARGET_100YR"
+        );
+        assert_eq!(
+            parsed["sibling_execution_sidecar"]["sidecar_short_id"],
+            "SIBLING_500YR"
+        );
+        // Keys remain sorted alphabetically.
+        let keys: Vec<&str> = parsed
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted);
     }
 }

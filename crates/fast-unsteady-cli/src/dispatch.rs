@@ -26,7 +26,8 @@ use fast_unsteady_2d::{mesh_connection, route, same_mesh};
 use fast_unsteady_bundle::capability::{
     Admissions, CENTERLINE_GATE_KEY, CapabilityReport, Feature, Forms, GATE_AND_CULVERT_KEY,
     IC_POINTS, INEFFECTIVE_AREAS, OBSERVED_DATA, POOL_NETWORK_KEY, REACH_PUMP_KEY,
-    REFERENCE_OUTPUT, SAME_MESH_CONNECTION_LINES, SI_UNITS_KEY, Support, XS_MINOR_LOSS_KEY,
+    REFERENCE_OUTPUT, SAME_MESH_CONNECTION_LINES, SI_UNITS_KEY, SIBLING_EXECUTION_SIDECAR_KEY,
+    Support, XS_MINOR_LOSS_KEY,
 };
 use fast_unsteady_bundle::precipitation_hydrograph::KEY as AREA_PRECIPITATION;
 use fast_unsteady_bundle::ruleset::{RuleSet, TwoDEquations};
@@ -450,6 +451,7 @@ const COUPLED_CONVERTS: &[&str] = &[
 const COMMON_OK: &[&str] = &[
     "plan.breach_ignored",
     "ruleset.hecras_7_0",
+    SIBLING_EXECUTION_SIDECAR_KEY,
     "input.results_present",
     "units.us_customary",
     "event.observed_high_water_marks",
@@ -491,6 +493,7 @@ const TWO_D_ONLY_OK: &[&str] = &[
 /// opted in to.
 const SI_OK: &[&str] = &[
     "ruleset.hecras_7_0",
+    SIBLING_EXECUTION_SIDECAR_KEY,
     SI_UNITS_KEY,
     "plan.1d_finite_difference",
     "plan.1d_pardiso_solver",

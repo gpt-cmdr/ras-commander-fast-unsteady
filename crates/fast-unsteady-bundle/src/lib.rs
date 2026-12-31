@@ -28,6 +28,7 @@ pub mod pump_rules;
 pub mod restart;
 pub mod restart_write;
 pub mod ruleset;
+pub mod sibling_x;
 pub mod sidecar;
 pub mod storage_connection;
 pub mod theta;
@@ -99,6 +100,29 @@ pub enum InputKind {
     CompletedPlan,
 }
 
+/// Options controlling bundle opening and sidecar validation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct OpenOptions {
+    /// Admit an `.x##` execution sidecar written by a sibling plan on the same geometry
+    /// (`--x-from-sibling-plan`), relaxing only the execution sidecar's Line 3 plan short-ID match
+    /// while enforcing strict geometry and schematic invariants ([`sibling_x::validate`]).
+    pub allow_sibling_execution_sidecar: bool,
+}
+
+/// Provenance recorded when `--x-from-sibling-plan` admits an `.x##` execution sidecar written by
+/// a sibling plan on the same geometry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SiblingExecutionSidecar {
+    /// The target plan's `Plan ShortID` from the plan HDF.
+    pub plan_short_id: String,
+    /// The sibling plan's `Short Identifier` recorded on Line 3 of the `.x##` sidecar.
+    pub sidecar_short_id: String,
+    /// Two-digit geometry number from the plan HDF's `Geometry Filename` (e.g. `"04"`).
+    pub plan_geometry_number: String,
+    /// Two-digit geometry number of the opened `.x##` sidecar (e.g. `"04"`).
+    pub sidecar_geometry_number: String,
+}
+
 /// One validation check.
 #[derive(Debug, Clone, Serialize)]
 pub struct Check {
@@ -147,6 +171,10 @@ pub struct BundleSummary {
     pub boundary_conditions: BTreeMap<String, Vec<String>>,
     pub boundary_sidecar: SidecarInfo,
     pub execution_sidecar: SidecarInfo,
+    /// Present when `--x-from-sibling-plan` admitted an execution sidecar written by a sibling
+    /// plan (different `Short Identifier`, or geometry suffix overridden via `--x`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sibling_execution_sidecar: Option<SiblingExecutionSidecar>,
     /// Boundary-condition lines whose `Node Index` is that of no 2D flow area ([`node_index`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unloaded_boundary_lines: Vec<String>,
@@ -295,19 +323,38 @@ impl Bundle {
     /// Opens the bundle around a plan HDF. `geometry_token` is the solver's `x##` argument
     /// (`x03` or `03`); when `None`, it comes from `Plan Information/Geometry Filename`.
     pub fn open(hdf: &Path, geometry_token: Option<&str>) -> Result<Self, BundleError> {
-        Self::open_with_mode(hdf, geometry_token, false)
+        Self::open_with_options(hdf, geometry_token, OpenOptions::default())
+    }
+
+    /// As [`Bundle::open`], with caller-supplied [`OpenOptions`].
+    pub fn open_with_options(
+        hdf: &Path,
+        geometry_token: Option<&str>,
+        options: OpenOptions,
+    ) -> Result<Self, BundleError> {
+        Self::open_with_mode(hdf, geometry_token, false, options)
     }
 
     /// As [`Bundle::open`], reading the plan HDF fully into memory so no file handle or mapping
     /// remains open on `hdf` (used by `--in-place` so `hdf` can be atomically replaced on Windows).
     pub fn open_in_memory(hdf: &Path, geometry_token: Option<&str>) -> Result<Self, BundleError> {
-        Self::open_with_mode(hdf, geometry_token, true)
+        Self::open_in_memory_with_options(hdf, geometry_token, OpenOptions::default())
+    }
+
+    /// As [`Bundle::open_in_memory`], with caller-supplied [`OpenOptions`].
+    pub fn open_in_memory_with_options(
+        hdf: &Path,
+        geometry_token: Option<&str>,
+        options: OpenOptions,
+    ) -> Result<Self, BundleError> {
+        Self::open_with_mode(hdf, geometry_token, true, options)
     }
 
     fn open_with_mode(
         hdf: &Path,
         geometry_token: Option<&str>,
         in_memory: bool,
+        options: OpenOptions,
     ) -> Result<Self, BundleError> {
         if !hdf.is_file() {
             return Err(BundleError::Missing(hdf.to_owned()));
@@ -350,13 +397,14 @@ impl Bundle {
             output_interval: text(&info, "Base Output Interval"),
         };
 
+        let plan_geometry_number = plan
+            .geometry_filename
+            .rsplit_once('.')
+            .map(|(_, e)| e.trim_start_matches(['g', 'G']).to_owned())
+            .filter(|n| n.len() == 2 && n.bytes().all(|c| c.is_ascii_digit()));
         let geometry_number = match geometry_token {
             Some(t) => t.trim_start_matches(['x', 'X']).to_owned(),
-            None => plan
-                .geometry_filename
-                .rsplit_once('.')
-                .map(|(_, e)| e.trim_start_matches(['g', 'G']).to_owned())
-                .unwrap_or_default(),
+            None => plan_geometry_number.clone().unwrap_or_default(),
         };
         if geometry_number.len() != 2 || !geometry_number.bytes().all(|c| c.is_ascii_digit()) {
             return Err(BundleError::Read(format!(
@@ -477,19 +525,62 @@ impl Bundle {
             h5.exists("Event Conditions/Unsteady/Initial Conditions")?,
             String::new(),
         );
-        for s in [&boundary_sidecar, &execution_sidecar] {
-            let kind = format!("{:?}", s.kind).to_lowercase();
+        let written_by = ruleset::written_by(&file_version);
+        let execution_short_id_matches =
+            execution_sidecar.short_id.as_deref() == Some(plan.plan_short_id.as_str());
+        let geometry_suffix_matches =
+            plan_geometry_number.as_deref() == Some(geometry_number.as_str());
+        let use_sibling_execution = options.allow_sibling_execution_sidecar
+            && (!execution_short_id_matches || !geometry_suffix_matches);
+
+        // Boundary sidecar checks are always strictly enforced (never relaxed).
+        check(
+            "boundary sidecar: release header matches HDF File Version",
+            boundary_sidecar.release_header == file_version,
+            boundary_sidecar.release_header.clone(),
+        );
+        check(
+            "boundary sidecar: plan short ID matches",
+            boundary_sidecar.short_id.as_deref() == Some(plan.plan_short_id.as_str()),
+            boundary_sidecar.short_id.clone().unwrap_or_default(),
+        );
+        // Execution sidecar release header is always strictly enforced.
+        check(
+            "execution sidecar: release header matches HDF File Version",
+            execution_sidecar.release_header == file_version,
+            execution_sidecar.release_header.clone(),
+        );
+        let sibling_execution_sidecar = if use_sibling_execution {
+            let sibling_checks = sibling_x::validate(
+                &h5,
+                &plan,
+                &boundary_sidecar,
+                &execution_sidecar,
+                plan_geometry_number.as_deref(),
+                &geometry_number,
+                geometry_token.is_some(),
+                written_by,
+            )?;
+            checks.extend(sibling_checks);
+            Some(SiblingExecutionSidecar {
+                plan_short_id: plan.plan_short_id.clone(),
+                sidecar_short_id: execution_sidecar
+                    .short_id
+                    .clone()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                plan_geometry_number: plan_geometry_number.unwrap_or_default(),
+                sidecar_geometry_number: geometry_number.clone(),
+            })
+        } else {
             check(
-                &format!("{kind} sidecar: release header matches HDF File Version"),
-                s.release_header == file_version,
-                s.release_header.clone(),
+                "execution sidecar: plan short ID matches",
+                execution_short_id_matches,
+                execution_sidecar.short_id.clone().unwrap_or_default(),
             );
-            check(
-                &format!("{kind} sidecar: plan short ID matches"),
-                s.short_id.as_deref() == Some(plan.plan_short_id.as_str()),
-                s.short_id.clone().unwrap_or_default(),
-            );
-        }
+            None
+        };
 
         let summary = BundleSummary {
             hdf: hdf.to_owned(),
@@ -499,7 +590,7 @@ impl Bundle {
             geometry_number,
             file_type,
             ruleset_requested: ruleset != RuleSet::from_file_version(&file_version),
-            written_by: ruleset::written_by(&file_version),
+            written_by,
             file_version,
             ruleset,
             units_system,
@@ -510,6 +601,7 @@ impl Bundle {
             boundary_conditions,
             boundary_sidecar,
             execution_sidecar,
+            sibling_execution_sidecar,
             unloaded_boundary_lines,
             interval_notes,
             validation: checks,
