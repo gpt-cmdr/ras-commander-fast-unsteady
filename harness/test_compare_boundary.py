@@ -94,6 +94,20 @@ class Category(unittest.TestCase):
 
 
 class BoundaryLines(Case):
+    def test_line_name_ending_in_flow_per_cell_still_grades_stage(self):
+        name = "Outlet - Flow per Cell"
+        a, b = [write(self.dir / path, {name: (200.0, 50.0)}) for path in ("a.hdf", "b.hdf")]
+        # Change only the main table so the companion stages cannot trigger the failure.
+        with h5py.File(b, "a") as f:
+            f[f"{GROUP}/{name}"][0, 0] = 200.1
+        report = cmp.compare(a, b, 0.01, 1e-3)
+        self.assertFalse(report["l2"]["pass"])
+        metrics = report["l2"]["metrics"]
+        self.assertEqual(metrics["wse"]["worst_dataset"], f"{GROUP}/{name} [Stage]")
+        self.assertAlmostEqual(metrics["wse"]["max_abs"], 0.1, places=4)
+        self.assertEqual(metrics["flow"]["max_abs"], 0.0)
+        self.assertEqual(metrics["flow"]["floor"]["line"], name)
+
     def test_internal_line_cells_are_all_flows(self):
         # The companion table has one flow column per cell, even for a two-cell line.
         key = f"{GROUP}/{MAIN} - Flow per Cell"
