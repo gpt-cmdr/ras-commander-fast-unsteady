@@ -2,12 +2,14 @@
 //! depends on both engines. No Mode 1 routing, output or solver is called.
 use fast_unsteady_2d::infiltration::{
     CURVE_NUMBER_DATASETS, DEFICIT_CONSTANT_DATASETS, GREEN_AMPT_DATASETS, InfiltrationLoss,
-    LossState, PERCENT_IMPERVIOUS_DATASETS,
+    LossState, PERCENT_IMPERVIOUS_DATASETS, cn_loss_mode, cn_rounding_native_from_env,
 };
 use fast_unsteady_bundle::{hdf::H5, ruleset::RuleSet};
 use fast_unsteady_swe_mode2::ras2025::infiltration::{Model, State, Volumes};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
+
+const CURVE_NUMBER: &str = "SCS Curve Number";
 
 #[derive(Debug)]
 struct Loss(InfiltrationLoss);
@@ -20,7 +22,7 @@ impl Model for Loss {
         } else if self.0.is_deficit_constant() {
             "Deficit and Constant"
         } else {
-            "SCS Curve Number"
+            CURVE_NUMBER
         }
     }
     fn start(&self) -> Box<dyn State + '_> {
@@ -90,6 +92,31 @@ pub(super) fn read(h: &H5, area: &str, cells: usize) -> Result<Arc<dyn Model>, S
     let loss = InfiltrationLoss::read(h, area, cells, RuleSet::Hecras70)?
         .ok_or_else(|| format!("{base}: missing Infiltration"))?;
     Ok(Arc::new(Loss(loss)))
+}
+
+/// Resolve the same switches as the layer reader before any output is written.
+/// Rounding also affects pervious fractions. Only Curve Number uses the loss mode.
+pub(super) fn settings(
+    problem: &fast_unsteady_swe_mode2::ras2025::MultiProblem,
+) -> Result<Map<String, Value>, String> {
+    let mut methods = problem
+        .areas
+        .iter()
+        .filter_map(|area| area.infiltration.as_ref())
+        .map(|layer| layer.method());
+    let mut fields = Map::new();
+    if methods.clone().any(|method| method != "none") {
+        fields.insert(
+            "cn_rounding_native".into(),
+            json!(cn_rounding_native_from_env()?),
+        );
+    }
+    if methods.any(|method| method == CURVE_NUMBER) {
+        let mode = cn_loss_mode()?;
+        fields.insert("cn_loss_mode".into(), json!(mode.as_str()));
+        fields.insert("cn_loss_divides".into(), json!(mode.divides()));
+    }
+    Ok(fields)
 }
 
 pub(super) fn add_totals(summary: &mut Value, v: Volumes) {

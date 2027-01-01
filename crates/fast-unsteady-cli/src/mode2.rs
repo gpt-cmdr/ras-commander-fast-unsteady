@@ -99,6 +99,7 @@ fn drive_ras2025(
         infiltration::read,
     );
     let problem = ras2025::multi_area::load_with(input, extension.as_ref())?;
+    let loss_settings = infiltration::settings(&problem).map_err(Mode2Error::Input)?;
     let read_s = t_read.elapsed().as_secs_f64();
     let engine = if gpu { "gpu" } else { "cpu" };
     let t_solve = Instant::now();
@@ -212,9 +213,9 @@ fn drive_ras2025(
         }
     }
     if extension.is_some() {
-        receipt
-            .as_object_mut()
-            .unwrap()
+        let fields = receipt.as_object_mut().unwrap();
+        fields.extend(loss_settings);
+        fields
             .entry("unqualified_features_used")
             .or_insert_with(|| json!([]))
             .as_array_mut()

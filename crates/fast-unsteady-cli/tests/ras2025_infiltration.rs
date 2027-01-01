@@ -97,9 +97,9 @@ fn storm() -> Case {
         .rained_on(Rain::Constant(RATE, 1.0))
 }
 
-fn solve(input: &Scratch, out: &Scratch, keys: &[&str]) -> std::process::Output {
-    common::cli()
-        .arg("solve")
+fn solve_command(input: &Scratch, out: &Scratch, keys: &[&str]) -> std::process::Command {
+    let mut cmd = common::cli();
+    cmd.arg("solve")
         .arg(&input.0)
         .args(["--physics", "ras2025-explicit"])
         .args(
@@ -107,9 +107,59 @@ fn solve(input: &Scratch, out: &Scratch, keys: &[&str]) -> std::process::Output 
                 .flat_map(|&k| ["--allow-unqualified-feature", k]),
         )
         .arg("--out")
-        .arg(&out.0)
-        .output()
-        .unwrap()
+        .arg(&out.0);
+    cmd
+}
+
+fn solve(input: &Scratch, out: &Scratch, keys: &[&str]) -> std::process::Output {
+    solve_command(input, out, keys).output().unwrap()
+}
+
+#[test]
+fn the_receipt_records_only_the_loss_settings_used_by_the_layers() {
+    use fast_unsteady_2d::infiltration::{CN_LOSS_DIVIDES_ENV, CN_ROUNDING_NATIVE_ENV};
+
+    let run = |file: File, keys: &[&str], overrides: &[(&str, &str)]| {
+        let input = Scratch::new("settings-in");
+        let out = Scratch::new("settings-out");
+        write_new(&file, &input.0).unwrap();
+        let result = solve_command(&input, &out, keys)
+            .env_remove(CN_ROUNDING_NATIVE_ENV)
+            .env_remove(CN_LOSS_DIVIDES_ENV)
+            .envs(overrides.iter().copied())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let keys = &[PHYSICS, KEY];
+    let overrides = [(CN_ROUNDING_NATIVE_ENV, "1"), (CN_LOSS_DIVIDES_ENV, "1")];
+    for (kind, env, rounding, divides) in [
+        ("cn", &[][..], false, false),
+        ("cn", &overrides[..1], true, false),
+        ("cn", &overrides[1..], false, true),
+        ("pi", &overrides[..], true, true),
+    ] {
+        let receipt = run(layer(&storm(), kind), keys, env);
+        assert_eq!(receipt["cn_rounding_native"], rounding);
+        assert_eq!(
+            receipt["cn_loss_mode"],
+            if divides { "linux" } else { "windows" }
+        );
+        assert_eq!(receipt["cn_loss_divides"], divides);
+    }
+
+    let soil = run(layer(&storm(), "ga"), keys, &overrides);
+    assert_eq!(soil["cn_rounding_native"], true);
+    assert!(soil.get("cn_loss_mode").is_none());
+    assert!(soil.get("cn_loss_divides").is_none());
+
+    for grants in [&[PHYSICS][..], &keys[..]] {
+        let plain = run(prepared(&storm()), grants, &overrides);
+        for key in ["cn_rounding_native", "cn_loss_mode", "cn_loss_divides"] {
+            assert!(plain.get(key).is_none(), "{key}");
+        }
+    }
 }
 
 #[test]
