@@ -621,6 +621,22 @@ impl CurveNumberLoss {
 }
 
 impl InfiltrationLoss {
+    #[cfg(all(test, feature = "faer"))]
+    pub(crate) fn mixed_curve_numbers(n: usize) -> Self {
+        Self {
+            method: Method::CurveNumber {
+                cells: (0..n)
+                    .map(|i| Parameters::new(99.8 - (i % 4) as f32 * 0.1, 0.2, 0.05))
+                    .collect(),
+                reset_seconds: 86400.0,
+            },
+            pervious: (0..n)
+                .map(|i| if i % 3 == 0 { 1.0 } else { 0.75 })
+                .collect(),
+            native_rounding: false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn fully_pervious_curve_numbers(curve_numbers: &[f32]) -> Self {
         Self {
@@ -707,6 +723,10 @@ impl InfiltrationLoss {
     /// Whether any cell has an impervious part.
     pub fn has_impervious(&self) -> bool {
         self.pervious.iter().any(|&f| f != 1.0)
+    }
+
+    pub(crate) fn is_curve_number(&self) -> bool {
+        matches!(self.method, Method::CurveNumber { .. })
     }
 
     /// Whether this is a deficit-and-constant layer.
@@ -1194,6 +1214,28 @@ impl InfiltrationLoss {
 }
 
 impl LossState<'_> {
+    /// Independent storm history for a refinement attempt. The coarse trial
+    /// remains available for every cell outside the final region.
+    pub(crate) fn refinement_trial(&self) -> Self {
+        Self {
+            loss: self.loss,
+            accepted: self.accepted.clone(),
+            trial: self.accepted.clone(),
+        }
+    }
+
+    /// The caller accepts the merged trial exactly once on the outer clock.
+    pub(crate) fn stage_refinement(&mut self, fine: &Self, cells: &[usize]) {
+        let (Cells::CurveNumber(coarse), Cells::CurveNumber(refined)) =
+            (&mut self.trial, &fine.accepted)
+        else {
+            unreachable!("local refinement requires curve-number losses");
+        };
+        for &i in cells {
+            coarse[i] = refined[i];
+        }
+    }
+
     /// Write the accepted state of every cell (a slab checkpoint).
     pub(crate) fn save(&self, out: &mut crate::checkpoint::Writer) {
         out.u64(self.accepted.len() as u64);

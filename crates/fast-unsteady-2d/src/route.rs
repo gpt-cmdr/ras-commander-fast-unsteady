@@ -3365,6 +3365,9 @@ pub fn planned_substep(bundle: &Bundle) -> Result<(), String> {
             .as_ref()
             .filter(|(id, _)| *id == bundle.instance())
             .ok_or("local refinement requires a routed standalone diffusion-wave model")?;
+        if crate::model::slab::Checkpoints::from_env()?.alters_results() {
+            return Err("local refinement cannot restore slope history from a slab".into());
+        }
         model.check_substep()
     })
 }
@@ -4417,7 +4420,7 @@ fn run_engine(
             };
             let mut unqualified_used = Vec::new();
             unqualified_used.extend(jacobi.then_some(UNQUALIFIED_CPU_JACOBI));
-            let mut substep = None;
+            let substep;
             if switches.dw_local_substep {
                 unqualified_used.push(crate::dw_substep::KEY);
             }
@@ -4448,6 +4451,7 @@ fn run_engine(
                 // never substituted.
                 #[cfg(feature = "gpu-amg")]
                 {
+                    substep = None;
                     let host_steps = model.needs_device_areas();
                     if host_steps {
                         model.prepare_device_areas()?;
@@ -4589,6 +4593,7 @@ fn run_engine(
                 if output.short_steps > 0 {
                     unqualified_used.push(UNQUALIFIED_SHORT_STEP);
                 }
+                substep = model.substep.zip(output.areas[0].substep);
                 let run_s = start.elapsed().as_secs_f64();
                 let restart_output = writer.map(|writer| {
                     writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)

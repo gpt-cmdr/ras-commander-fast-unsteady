@@ -544,5 +544,164 @@ fn substep_refuses_structures_and_internal_lines() {
     assert!(model.check_substep().unwrap_err().contains("internal"));
     model.internal_lines.clear();
     model.bridge_trial = true;
-    assert!(model.check_substep().unwrap_err().contains("bridge"));
+    assert_eq!(
+        model.check_substep().unwrap_err(),
+        "solver.dw_local_substep excludes 2D bridges"
+    );
+    model.bridge_trial = false;
+    model.infiltration[0] = Some(Arc::new(InfiltrationLoss::fully_pervious_deficit_constant(
+        &[[0.1, 0.3, 0.2]; 2],
+    )));
+    let detail = model.check_substep().unwrap_err();
+    assert!(detail.contains("unsupported infiltration method"));
+    assert!(!detail.contains("bridge") && !detail.contains("restart"));
+}
+
+#[cfg(feature = "faer")]
+pub(super) fn adaptive_valley(loss: bool) -> Model {
+    let mut model = valley("30SEC", false);
+    model.additional.face_flow = true;
+    model.native_courant = Some(crate::adaptive::NativeCourantControls {
+        minimum: 0.15,
+        maximum: 0.8,
+        count_to_double: 2,
+        max_doublings: 0,
+        max_halvings: 3,
+    });
+    if loss {
+        model.infiltration[0] = Some(Arc::new(InfiltrationLoss::mixed_curve_numbers(720)));
+    }
+    model
+}
+
+#[cfg(feature = "faer")]
+thread_local! {
+    static TRACE: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "faer")]
+pub(super) fn trace_step(state: &Step) {
+    TRACE.with_borrow_mut(|bits| {
+        if let Some(bits) = bits {
+            bits.extend(
+                state
+                    .stage
+                    .iter()
+                    .chain(&state.discharge)
+                    .map(|v| v.to_bits()),
+            );
+        }
+    });
+}
+
+#[cfg(feature = "faer")]
+fn adaptive_bits(model: &Model) -> (CourantOutput, Vec<u64>) {
+    TRACE.set(Some(Vec::new()));
+    let out = model.run_native_courant(solver, 30, 30, false).unwrap();
+    let mut bits = TRACE.take().unwrap();
+    assert_eq!(
+        bits.len(),
+        (out.computation_seconds.len() - 1) * (720 + out.areas[0].face_count)
+    );
+    bits.extend(
+        out.computation_seconds
+            .iter()
+            .chain(&out.computation_days)
+            .map(|v| v.to_bits()),
+    );
+    bits.extend(out.courant.iter().map(|v| u64::from(v.0.to_bits())));
+    let area = &out.areas[0];
+    assert!(!area.face_flow.is_empty());
+    bits.extend(area.face_flow.iter().map(|v| u64::from(v.to_bits())));
+    bits.extend(
+        written(area)
+            .into_iter()
+            .flat_map(|(_, v)| v)
+            .map(f64::to_bits),
+    );
+    (out, bits)
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_adaptive_no_marks() {
+    // Captured on v0.7.2 with the same synthetic input and one faer thread.
+    for (loss, expected) in [
+        (false, 0xc825_3881_6c50_42cc),
+        (true, 0x4976_63de_d4db_c94e),
+    ] {
+        let mut model = adaptive_valley(loss);
+        let (off, bits) = adaptive_bits(&model);
+        assert_eq!(off.computation_seconds.len(), 12);
+        assert_eq!(&off.computation_seconds[..4], &[0.0, 30.0, 60.0, 75.0]);
+        assert_eq!(off.computation_seconds[8], 150.0);
+        assert_eq!(off.computation_seconds[9].round(), 180.0);
+        assert_eq!(
+            bits.iter()
+                .fold(0u64, |a, &b| a.rotate_left(7).wrapping_add(b)),
+            expected
+        );
+        model.substep = Some(dw_substep::Config {
+            tol_ft: 1e6,
+            ..Default::default()
+        });
+        let (quiet, repeat) = adaptive_bits(&model);
+        assert_eq!(off.computation_seconds, quiet.computation_seconds);
+        assert_eq!(off.courant, quiet.courant);
+        assert_eq!(bits.len(), repeat.len());
+        assert!(
+            bits == repeat,
+            "adaptive stages, flows, losses or clock differ"
+        );
+        let stats = quiet.areas[0].substep.unwrap();
+        assert_eq!(
+            (stats.steps, stats.widened_steps, stats.full_fallbacks),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (
+                stats.substep_seconds,
+                stats.marked_cell_fraction_mean,
+                stats.marked_cell_fraction_max
+            ),
+            (0.0, 0.0, 0.0)
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_adaptive_refines_on_the_accepted_clock() {
+    for loss in [false, true] {
+        let mut model = adaptive_valley(loss);
+        let coarse = model.run_native_courant(solver, 30, 30, false).unwrap();
+        model.substep = Some(dw_substep::Config::default());
+        let out = model.run_native_courant(solver, 30, 30, false).unwrap();
+        let area = &out.areas[0];
+        let stats = area.substep.unwrap();
+        let balance = &area.volume_accounting;
+        println!(
+            "loss={loss}, {stats:?}, {:?}, {balance:?}",
+            out.computation_seconds
+        );
+        // The release first triggers refinement at 60 s. The ladder
+        // must use its coarse Courant number and halve to 15 s.
+        assert_eq!(out.courant[..3], coarse.courant[..3]);
+        assert_eq!(&out.computation_seconds[..4], &[0.0, 30.0, 60.0, 75.0]);
+        assert_ne!(area.water_surface, coarse.areas[0].water_surface);
+        assert!(stats.steps > stats.full_fallbacks);
+        assert!(stats.widened_steps <= stats.steps);
+        assert!(stats.substep_seconds > 0.0 && stats.substep_seconds.is_finite());
+        assert!(
+            stats.marked_cell_fraction_mean > 0.0
+                && stats.marked_cell_fraction_mean <= stats.marked_cell_fraction_max
+        );
+        assert!(stats.marked_cell_fraction_max <= stats.fraction_max);
+        assert!(balance.error_percent.abs() < 1e-8);
+        assert!(stats.mass_closure_ft3 < 1e-10 * f64::from(balance.flux_in) * 43560.0);
+        if loss {
+            assert!(area.cumulative_infiltration_inches.iter().any(|&v| v > 0.0));
+            assert!(area.cumulative_excess_inches.iter().any(|&v| v > 0.0));
+        }
+    }
 }

@@ -439,6 +439,27 @@ impl<'a> RegionRun<'a> {
         self.tallies.iter().map(|tally| tally.cumulative).collect()
     }
 
+    /// Refined trials integrate both directions separately on the fine clock.
+    /// Only the final, accepted trial reaches these live block totals.
+    pub(super) fn step_or_refined(
+        &mut self,
+        runs: &[AreaRun<'_>],
+        hours: f64,
+        volumes: Option<Vec<[f64; 3]>>,
+    ) {
+        let Some(volumes) = volumes else {
+            self.step(runs, hours);
+            return;
+        };
+        debug_assert_eq!(volumes.len(), self.tallies.len());
+        for (tally, volume) in self.tallies.iter_mut().zip(volumes) {
+            for (total, v) in tally.cumulative.iter_mut().zip(volume) {
+                *total += v;
+            }
+            tally.rates = [volume[0], volume[1]].map(|v| (v / (hours * 3600.0)) as f32);
+        }
+    }
+
     /// Book the perimeter flow of an accepted step of `hours` (the step's clock increment).
     pub(super) fn step(&mut self, runs: &[AreaRun<'_>], hours: f64) {
         for (area, run) in runs.iter().enumerate() {
@@ -800,11 +821,87 @@ fn wet_area(curve: &[[f32; 2]], surface_area: f64, z: f64) -> f64 {
     if top < value { top } else { value }
 }
 
+#[cfg(all(test, feature = "faer"))]
+pub(super) fn add_valley_region(model: &mut super::Model) {
+    let mesh = &model.geometry.areas[0].mesh;
+    let n = mesh.physical_cell_count;
+    let face = model.boundaries[0][0].faces[0].index;
+    let sign = if mesh.faces[face].cells[0] < n {
+        1.0
+    } else {
+        -1.0
+    };
+    // One region covers the whole valley. Only the release crosses its perimeter.
+    model.calibration = Some(CalibrationRegions {
+        regions: vec![Region {
+            area: 0,
+            cells: (0..n).collect(),
+            member: (0..mesh.cells.len()).map(|i| i < n).collect(),
+            faces: vec![(face, sign)],
+            reference: mesh.cells[..n]
+                .iter()
+                .map(|c| f64::from(c.minimum_elevation))
+                .fold(f64::INFINITY, f64::min),
+        }],
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fast_unsteady_h5::build::{compound_strings_dataset, compound_type, contiguous};
     use fast_unsteady_h5::{File, H5Type, write_new};
+
+    #[cfg(feature = "faer")]
+    #[test]
+    fn substep_calibration_integrates_the_release_on_both_clocks() {
+        use crate::model::{dw_substep::Config, redo_tests::adaptive_valley};
+        let mut model = adaptive_valley(true);
+        add_valley_region(&mut model);
+        for adaptive in [true, false] {
+            if !adaptive {
+                model.native_courant = None;
+            }
+            let mut run = |config| {
+                model.substep = config;
+                let (output, volume) = if adaptive {
+                    let out = model
+                        .run_native_courant(crate::dw::faer_solver, 30, 30, false)
+                        .unwrap();
+                    (
+                        out.calibration_regions.unwrap(),
+                        out.areas[0].volume_accounting.volume_end,
+                    )
+                } else {
+                    let out = model
+                        .run_fixed_step_outputs(crate::dw::faer_solver, 30)
+                        .unwrap();
+                    (
+                        out.calibration_regions.unwrap(),
+                        out.areas[0].volume_accounting.volume_end,
+                    )
+                };
+                assert_eq!(output.rows(0), 9);
+                (output, volume)
+            };
+            let (coarse, _) = run(None);
+            let (quiet, _) = run(Some(Config {
+                tol_ft: 1e6,
+                ..Default::default()
+            }));
+            let (refined, volume) = run(Some(Config::default()));
+            for slot in 0..2 {
+                assert_eq!(quiet.blocks[slot].series, coarse.blocks[slot].series);
+                let series = &refined.blocks[slot].series;
+                assert_eq!(series[5].last(), Some(&volume));
+                // The falling limb ends 3.75 s after 90 s. Only the adaptive
+                // 1.875 s pieces sample a nonzero (60 cfs) point on it.
+                assert_eq!(series[1][4], if adaptive { 3.75 } else { 0.0 });
+                assert_eq!(series[1][2], 120.0);
+                assert_ne!(series[8], coarse.blocks[slot].series[8]);
+            }
+        }
+    }
 
     /// The regions read from a two-cell mesh. `names` are the 2D area names, and the tables hold
     /// (region, index) rows: internal cells, external faces and internal faces.

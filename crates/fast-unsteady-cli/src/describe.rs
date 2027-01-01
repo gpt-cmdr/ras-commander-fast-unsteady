@@ -147,6 +147,8 @@ pub fn report() -> Value {
             "key": fast_unsteady_2d::dw_substep::KEY,
             "default": false,
             "description": fast_unsteady_2d::dw_substep::DIFFERENCE,
+            "clocks": ["fixed", "courant"],
+            "scope": "One CPU direct DW area, theta 1. Supports SCS curve numbers and calibration regions.",
             "settings": [
                 fast_unsteady_2d::dw_substep::TOL_ENV,
                 fast_unsteady_2d::dw_substep::COUNT_ENV,

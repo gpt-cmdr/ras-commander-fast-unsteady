@@ -323,7 +323,7 @@ USAGE:
       docs/known-gaps.md.
       solver.dw_local_substep is experimental, NOT HEC-RAS parity. With the explicit key,
       FAST_UNSTEADY_DW_LOCAL_TOL_FT (0.003), FAST_UNSTEADY_DW_LOCAL_M (8) and
-      FAST_UNSTEADY_DW_LOCAL_RINGS (2) tune fixed-step standalone DW refinement.
+      FAST_UNSTEADY_DW_LOCAL_RINGS (2) tune fixed-step or Courant-adaptive standalone DW refinement.
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
       native-layout Results tree. --solver picks the sparse linear solver for FV 1D, 2D, and
@@ -3823,6 +3823,13 @@ fn run_command(
                     }
                     if let Some((config, stats)) = solved.substep {
                         engine_report["substep_steps"] = json!(stats.steps);
+                        engine_report["marked_cell_fraction_mean"] =
+                            json!(stats.marked_cell_fraction_mean);
+                        engine_report["marked_cell_fraction_max"] =
+                            json!(stats.marked_cell_fraction_max);
+                        engine_report["widened_steps"] = json!(stats.widened_steps);
+                        engine_report["full_mesh_fallbacks"] = json!(stats.full_fallbacks);
+                        engine_report["substep_seconds"] = json!(stats.substep_seconds);
                         engine_report["substep_largest_count"] = json!(stats.largest_count);
                         engine_report["substep_full_fallbacks"] = json!(stats.full_fallbacks);
                         engine_report["substep_marked_cell_fraction_mean"] =

@@ -2831,7 +2831,7 @@ impl Model {
                                 area,
                                 &mut state,
                                 span,
-                                rain_hours,
+                                [rain_hours, rain_hours + span.seconds / 3600.0],
                                 start.as_ref().and_then(|s| s[i].rain.as_ref()),
                             )?;
                         }
@@ -2929,7 +2929,11 @@ impl Model {
                     }
                     rain_hours += span.seconds / 3600.0;
                     if let Some(regions) = &mut region_run {
-                        regions.step(&runs, span.seconds / 3600.0);
+                        regions.step_or_refined(
+                            &runs,
+                            span.seconds / 3600.0,
+                            refinement.as_mut().and_then(|r| r.perimeter.take()),
+                        );
                     }
                     if !pieces.accept(settled) {
                         continue;

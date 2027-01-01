@@ -571,6 +571,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let on = solve(&input, &quiet, &grant, &env);
     assert!(on.written(), "{}", on.stderr);
     assert_eq!(on.report["engine_report"]["substep_steps"], 0);
+    assert_eq!(on.report["engine_report"]["substep_seconds"], 0.0);
     assert_eq!(final_stages(&plain), final_stages(&quiet));
     let result = solve(
         &input,
@@ -596,6 +597,24 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     ] {
         assert!(engine[field].is_number(), "{field}");
     }
+    let mut adaptive = plan(&wave(500.0));
+    courant(&mut adaptive);
+    let adaptive = write_plan(&scratch.path("adaptive"), &adaptive);
+    let result = solve(&adaptive, &scratch.path("adaptive.hdf"), &grant, &[]);
+    assert!(result.written(), "{} {}", result.stderr, result.report);
+    let engine = &result.report["engine_report"];
+    assert_eq!(engine["dw_local_substep"]["tol_ft"], 0.003);
+    assert!(engine["substep_steps"].as_u64().unwrap() > 0);
+    assert!(engine["substep_seconds"].as_f64().unwrap() > 0.0);
+    assert!(engine["widened_steps"].is_u64());
+    assert!(engine["full_mesh_fallbacks"].is_u64());
+    assert_eq!(
+        engine["full_mesh_fallbacks"],
+        engine["substep_full_fallbacks"]
+    );
+    let mean = engine["marked_cell_fraction_mean"].as_f64().unwrap();
+    let max = engine["marked_cell_fraction_max"].as_f64().unwrap();
+    assert!(mean > 0.0 && mean <= max && max <= 1.0);
     let out = scratch.path("refused.hdf");
     let bad = solve(
         &input,

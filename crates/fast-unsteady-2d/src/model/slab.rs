@@ -130,7 +130,6 @@ impl Checkpoints {
     }
 
     /// Whether a hook changes the trajectory or replaces the run. A state dump does neither.
-    #[cfg(any(feature = "faer", feature = "mkl-link"))]
     pub(crate) fn alters_results(&self) -> bool {
         !self.inject.is_empty() || self.slab.is_some()
     }
@@ -344,6 +343,7 @@ impl March<'_, '_, '_> {
                 self.courant_scale,
                 &mut face_courant,
                 &mut area_courant,
+                None,
                 None,
             )?;
             ticks = step.end;

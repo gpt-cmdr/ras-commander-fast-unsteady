@@ -530,6 +530,15 @@ impl<'a> FaceForcing<'a> {
         }
     }
 
+    /// Fresh forcing scratch for one independent local refinement attempt.
+    pub(crate) fn refinement_trial(&self) -> Result<Self, String> {
+        let mut trial = Self::new(self.area, self.boundaries)?;
+        trial.sync_stages_of(self);
+        trial.set_theta(1.0);
+        trial.set_workers(self.workers.clone());
+        Ok(trial)
+    }
+
     /// Take the flow-line stage memory of `other`.
     pub(crate) fn sync_stages_of(&mut self, other: &Self) {
         self.flow_stages.copy_from_slice(&other.flow_stages);
