@@ -484,6 +484,65 @@ Time Step` to the computation interval on every plan compared (Chippewa_2D on bo
 0.01 h stored at a 20 s interval, BaldEagle p18, and a 138k-cell plan that stores 30 s and steps at
 2 s). The engine always takes the cut; `FAST_UNSTEADY_CAP_WARMUP_STEP` changes nothing any more.
 
+### 2D startup records and signed zero
+
+On the Chippewa_2D p02 derivatives below, HEC-RAS 6.6 and 7.0.2 agree on the following
+output rules. Both ran through RAS Commander on one core in US customary units.
+
+- Before the first sweep, diffusion wave and SWE-ELM report 100% active cells and
+  cell `-1` for both iteration maxima. A warm-up can leave actual iteration results
+  on row 0. For example, the 7.0.2 BaldEagle p18 reference has 4.584698% active
+  cells and cell 3189 for both maxima in BaldEagleCr.
+- At a fresh start without a ramp, the stage of an imposed-flow face is the physical
+  cell bed raised to the initial pool, if present. Flooding from a stage boundary
+  comes later for this report. On the second upstream face the bed was 672.79095 ft,
+  the invert 675.12665 ft and the stage-seeded water surface 679.743 ft. Row 0
+  reported 672.79095 ft. With a 680 ft pool that face reported 680 ft and the
+  higher, dry first face stayed at 683.6363 ft.
+- In diffusion wave a skipped dry step reports positive zero on the inflow faces.
+  On a solved step, a zero hydrograph has positive zero for line flow and velocity,
+  but negative zero for the individual face flows. A dry share on a line carrying
+  water can have negative zero velocity. A skipped dry step following an IC ramp
+  retains the velocity signs from the ramp.
+
+For the zero-flow test, turn off sediment in Chippewa_2D p02 and use the 10 minutes
+starting 02 Apr 2019 00:00. Set the computation, output and mapping intervals to
+2 minutes, the ramp and warm-up count to zero, and the upstream hydrograph to
+0, 0, 0, 500, 500, 0, 0 cfs at 2-minute intervals. Use only the two Perimeter 1
+boundaries. Compare a dry start with downstream normal depth (slope 0.0003),
+the same start with the example's downstream stage, and a 680 ft initial pool
+with normal depth. For the pool test with an initial discharge, change the first
+ordinate to 500 cfs. The pool starts with zero outlet flow, then the first step
+applies normal depth.
+
+Before the first step a pool also sets a lower bound on the ghost-cell water
+surface. On the 680 ft pool run five ghost cells on the downstream stage line
+started at 680 ft, above the prescribed 679.743 ft. With two combined warm-up
+steps and no area ramp, the standalone pool's starting differences compare
+the still pool with the first warm-up step. The saved row 0 comes later.
+
+The following diffusion-wave runs used the release build with sequential oneMKL
+2026.1 and Intel math on Windows. Times in seconds are the RAS Commander compute
+call and the solver's total time, respectively, including startup and I/O. Each
+comparison used `harness/compare.py` on all six saved rows.
+
+| Start and downstream boundary | Initial inflow (cfs) | HEC-RAS (1 core) | Native (s) | Engine (s) | Level | Bitwise datasets |
+|---|---:|---|---:|---:|---|---:|
+| Dry, normal depth | 0 | 6.6 | 71.900 | 0.34841 | L2 | 76/84 |
+| Dry, normal depth | 0 | 7.0.2 | 46.697 | 0.31176 | L1 | 84/84 |
+| Dry, prescribed stage | 0 | 6.6 | 12.977 | 0.29807 | L2 | 61/84 |
+| Dry, prescribed stage | 0 | 7.0.2 | 27.655 | 0.21401 | L1 | 84/84 |
+| 680 ft pool, normal depth | 500 | 6.6 | 12.748 | 0.28069 | L2 | 53/84 |
+| 680 ft pool, normal depth | 500 | 7.0.2 | 13.712 | 0.32546 | L1 | 84/84 |
+| 680 ft pool, prescribed stage | 500 | 6.6 | 39.473 | 0.40448 | L2 | 55/84 |
+| 680 ft pool, prescribed stage | 500 | 7.0.2 | 27.995 | 0.35921 | L1 | 84/84 |
+
+On both versions all 354 physical cells were within 0.01 ft (100%, 0 over).
+For 7.0.2 the maximum and 99.99th-percentile water-surface differences, maximum
+flow difference and volume gap were all zero. On 6.6 small numerical differences
+remain. The [evidence table](../equivalence/evidence.json) gives the errors for
+each run.
+
 ### Warm-up steps, short steps and windows of part intervals
 
 Rules measured on one-core HEC-RAS 7.0.2 runs of derived plans, and followed by the engine on diffusion wave

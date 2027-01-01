@@ -2517,6 +2517,21 @@ impl Model {
         Ok(stage)
     }
 
+    /// Before any step the outlet has no discharge, even where a pool or a stage
+    /// line has already flooded the area (Chippewa_2D p02, 6.6 and 7.0.2).
+    fn still_dw_start(&self, i: usize) -> bool {
+        use crate::forcing::InitialFaces;
+        if self.unramped_area_flow {
+            return true;
+        }
+        self.plan_warmup_count == 0
+            && self.areas[i].warm_seconds == 0
+            && matches!(self.initial_faces(i), InitialFaces::Pool(_) | InitialFaces::Dry)
+            && self.boundaries[i].iter().any(|line| {
+                matches!(&line.kind, BoundaryKind::Flow { series, .. } if series.at(0.0) >= 0.0)
+            })
+    }
+
     /// A stage boundary can wet cells even in the absence of an initial pool.
     pub(crate) fn unramped_area_pool(&self) -> bool {
         self.unramped_area_flow
@@ -3358,6 +3373,20 @@ impl Model {
             .filter(|_| self.ruleset == RuleSet::Hecras66 && connection_steps > 0)
             .map(RegionRun::start);
         let first_warmup = crate::step_stats::first_warmup_step(area_steps, run.state.stage.len());
+        // Without an area ramp, a standalone pool's Starting Differences span
+        // the first combined warm-up step, before the first saved profile.
+        // Chippewa_2D p02, 6.6 and 7.0.2: every prior velocity is +0.
+        let pool_warmup = area_steps == 0
+            && connection_steps > 0
+            && !combined
+            && self.mesh_links.is_empty()
+            && matches!(run.initial_faces, crate::forcing::InitialFaces::Pool(_));
+        if pool_warmup {
+            run.record_starting_state(0, true);
+            if let Some(summary) = &mut run.output.summary {
+                summary.starting_velocity[0].fill(0.0);
+            }
+        }
         let warmup_guard = (first_warmup <= steps).then(crate::bench_window::enter_warmup);
         for step in first_warmup..=steps {
             run.last_step_seconds = warm_step_seconds;
@@ -3432,6 +3461,9 @@ impl Model {
                     regions.step_area(i, &run, warm_step_seconds / 3600.0);
                 }
             }
+            if pool_warmup && step == 1 {
+                run.record_starting_state(1, false);
+            }
             if area_steps > 0
                 && connection_steps > 0
                 && (area_steps..=area_steps + 1).contains(&step)
@@ -3452,7 +3484,7 @@ impl Model {
         run.area_ramp = false;
         run.warm_steps = steps;
         run.area_warm_steps = area_steps;
-        if self.unramped_area_flow {
+        if !run.stepped && self.still_dw_start(i) {
             run.forcing.prepare_unramped_area_flow();
         }
         run.region_warmup = warm_regions.map_or_else(Vec::new, |regions| regions.totals());
@@ -4305,6 +4337,9 @@ impl AreaRun<'_> {
                 link.check_outlet_source(&self.gate_applied, group, &beds, &step.stage, hour)?;
             }
             self.lower_cut_beds(&step.stage);
+            if self.area_warm_steps > 0 && step.iterations == 0 {
+                self.forcing.retain_ramp_velocity_signs();
+            }
         }
         result
     }
@@ -4431,10 +4466,10 @@ impl AreaRun<'_> {
             if let Some((cell, _)) = mesh.boundary_cell(face) {
                 let [a, b] = geometry.cells;
                 let ghost = if a == cell { b } else { a };
-                stages[ghost] = self
+                let stage = self
                     .forcing
-                    .ghost_stage_at_face(face, self.state.stage[cell])
-                    as f32;
+                    .ghost_stage_at_face(face, self.state.stage[cell]);
+                stages[ghost] = self.initial_faces.ghost(stage as f32, !self.stepped);
             }
         }
     }
@@ -4656,7 +4691,7 @@ impl AreaRun<'_> {
         let flow_row = if initial {
             self.start_row.first_row()
         } else {
-            FlowRow::Later
+            FlowRow::after_step(self.output.iterations.last())
         };
         // Without a joint warmup that leaves the full hydrograph value on the faces, the first
         // row splits the unramped start value itself.
@@ -4900,10 +4935,12 @@ impl AreaRun<'_> {
                     _ if unapplied.binary_search(&face).is_ok() => {
                         (self.state.stage[cell] as f32).max(f.minimum_elevation)
                     }
-                    _ => self
-                        .forcing
-                        .ghost_stage_at_face(face, self.state.stage[cell])
-                        as f32,
+                    _ => self.initial_faces.ghost(
+                        self.forcing
+                            .ghost_stage_at_face(face, self.state.stage[cell])
+                            as f32,
+                        initial && !self.stepped,
+                    ),
                 };
             }
             let exact = saved.map_or_else(

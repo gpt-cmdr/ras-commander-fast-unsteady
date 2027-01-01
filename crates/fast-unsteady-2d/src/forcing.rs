@@ -19,6 +19,17 @@ pub(crate) enum InitialFaces {
     Dry,
 }
 
+impl InitialFaces {
+    /// An initial pool also floors the mesh ghost stage, even when a stage
+    /// hydrograph starts lower (Chippewa_2D p02, 6.6 and 7.0.2).
+    pub(crate) fn ghost(self, stage: f32, unstepped: bool) -> f32 {
+        match self {
+            Self::Pool(level) if unstepped => stage.max(level),
+            _ => stage,
+        }
+    }
+}
+
 use crate::structure_velocity::connection_velocity;
 use blocks::FaceBlocks;
 use rayon::ThreadPool;
@@ -75,6 +86,8 @@ pub struct FaceForcing<'a> {
     next_flow_stages: Vec<Option<f32>>,
     flow_face_stages: Vec<f32>,
     next_flow_face_stages: Vec<f32>,
+    /// Distinguishes a zero hydrograph from a dry face on a flowing line.
+    still_inflow_faces: Vec<bool>,
     connection_velocities: Vec<(usize, f32)>,
     normal_depth_flows: Vec<(usize, f64)>,
     /// Only until the first hydraulic update, for the initial boundary and mesh reports.
@@ -291,6 +304,7 @@ impl<'a> FaceForcing<'a> {
             flow_stages: vec![None; boundaries.len()],
             next_flow_stages: vec![None; boundaries.len()],
             next_flow_face_stages: flow_face_stages.clone(),
+            still_inflow_faces: vec![false; n],
             flow_face_stages,
             connection_velocities: Vec::new(),
             normal_depth_flows: Vec::new(),
@@ -790,6 +804,7 @@ impl<'a> FaceForcing<'a> {
                          }| {
                             self.terms[face] = FaceTerm::Flux { discharge };
                             self.flow_area[face] = area;
+                            self.still_inflow_faces[face] = scaled == 0.0;
                             if withdrawing {
                                 let (cell, sign) = mesh.boundary_cell(face).unwrap();
                                 self.withdrawals.push(Withdrawal {
@@ -1289,6 +1304,9 @@ impl<'a> FaceForcing<'a> {
             }
             FaceTerm::Flux { .. } => match self.normal_depth_flow(face) {
                 Some(flow) => f64::from(flow as f32 / area.max(1e-10) as f32),
+                // A zero hydrograph has no velocity direction. Retain the sign of a dry
+                // share on a flowing line (BaldEagle p18), and the signed solver flux.
+                None if !initial && discharge == 0.0 && self.still_inflow_faces[face] => 0.0,
                 None if discharge == 0.0 => f64::from(discharge as f32),
                 None => self.velocity(face, discharge),
             },
@@ -1624,6 +1642,12 @@ impl<'a> FaceForcing<'a> {
         }
     }
 
+    /// On a skipped dry step after an IC ramp, the faces keep the ramp's velocity
+    /// signs (Chippewa_2D p02, 6.6 and 7.0.2). The next update sets them afresh.
+    pub(crate) fn retain_ramp_velocity_signs(&mut self) {
+        self.still_inflow_faces.fill(false);
+    }
+
     /// Whether boundary line `line_index` is a normal-depth line.
     pub(crate) fn is_normal_depth_line(&self, line_index: usize) -> bool {
         matches!(
@@ -1800,6 +1824,7 @@ impl<'a> FaceForcing<'a> {
         let zero_flow = matches!(
             flow_row,
             FlowRow::Later
+                | FlowRow::DryStep
                 | FlowRow::Start {
                     dry_face_positive: false
                 }
@@ -1829,6 +1854,9 @@ impl<'a> FaceForcing<'a> {
                     }
                     FaceTerm::Flux { .. } if matches!(&line.kind, BoundaryKind::Flow { .. }) => {
                         let flow = match requested(face) {
+                            None if zero_flow && flow_row == FlowRow::DryStep && outward == 0.0 => {
+                                0.0
+                            }
                             Some(requested) if !limited && !self.moved_volumes => {
                                 flow_report(requested)
                             }
@@ -3748,6 +3776,40 @@ pub(crate) mod tests {
             forcing.boundary_output(0, &[104.0, 101.75], &[0.0; 3], false, false, FlowRow::Later);
         assert_eq!([samples[0][0], samples[1][0]], [103.25, 100.5]);
         assert_eq!(forcing.flow_face_stages, saved);
+    }
+
+    #[test]
+    fn zero_line_velocity_is_still_even_when_the_signed_flux_is_negative_zero() {
+        let area = two_cell_area();
+        let lines = [flow_line(0.0, 50.0)];
+        let mut forcing = FaceForcing::new(&area, &lines).unwrap();
+        let stage = [100.0, 100.5];
+        forcing.update(&stage, 0.0, 1.0).unwrap();
+        let discharge = [face_flux(&forcing, 0), face_flux(&forcing, 1), 0.0];
+        for (face, &q) in discharge[..2].iter().enumerate() {
+            assert_eq!(q.to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(forcing.output_velocity(face, q, &stage, false).to_bits(), 0);
+        }
+        for (row, bits) in [
+            (FlowRow::DryStep, 0),
+            (FlowRow::Later, (-0.0_f32).to_bits()),
+        ] {
+            let (_, samples) = forcing.boundary_output(0, &stage, &discharge, false, false, row);
+            assert!(samples.iter().all(|s| s[1].to_bits() == bits));
+            assert_eq!(line_total(samples.iter().map(|s| s[1])).to_bits(), 0);
+        }
+        forcing.retain_ramp_velocity_signs();
+        assert_eq!(
+            forcing
+                .output_velocity(0, discharge[0], &stage, false)
+                .to_bits(),
+            (-0.0_f32).to_bits()
+        );
+        forcing.update(&stage, 3600.0, 1.0).unwrap();
+        assert_eq!(
+            forcing.output_velocity(1, -0.0, &stage, false).to_bits(),
+            (-0.0_f32).to_bits()
+        );
     }
 
     #[test]

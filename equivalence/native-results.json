@@ -5919,6 +5919,86 @@
    "state": "not_credited",
    "native": [],
    "note": "One-core HEC-RAS 7.0.2 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 354,
+   "project": "Chippewa_2D (dry, normal depth, 0 cfs start)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 355,
+   "project": "Chippewa_2D (dry, normal depth, 0 cfs start)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 7.0.2 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 356,
+   "project": "Chippewa_2D (dry, prescribed stage, 0 cfs start)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 357,
+   "project": "Chippewa_2D (dry, prescribed stage, 0 cfs start)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 7.0.2 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 358,
+   "project": "Chippewa_2D (680 ft pool, normal depth, 500 cfs start)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 359,
+   "project": "Chippewa_2D (680 ft pool, normal depth, 500 cfs start)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 7.0.2 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 360,
+   "project": "Chippewa_2D (680 ft pool, prescribed stage, 500 cfs start)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "6.6",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 6.6 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
+  },
+  {
+   "row": 361,
+   "project": "Chippewa_2D (680 ft pool, prescribed stage, 500 cfs start)",
+   "plan": "p02",
+   "geom": "g01",
+   "hec_version": "7.0.2",
+   "state": "not_credited",
+   "native": [],
+   "note": "One-core HEC-RAS 7.0.2 via RAS Commander. The public derivative and native result files were removed after comparison. No baseline file is held."
   }
  ]
 }
