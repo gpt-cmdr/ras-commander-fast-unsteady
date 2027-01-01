@@ -224,6 +224,9 @@ fn feature_stance(key: &str, plan: &Plan) -> Stance {
     use Stance::{Choice, Run};
     match key {
         fast_unsteady_2d::dw_substep::KEY => stop(fast_unsteady_2d::dw_substep::DIFFERENCE),
+        dispatch::RAS2025_INFILTRATION => {
+            stop("in-solver infiltration is an extension beyond HEC-RAS 2025 0.1.0.5048-dev")
+        }
         route::UNQUALIFIED_RAIN if plan.swe_elm => Run(FEW_MODELS),
         route::UNQUALIFIED_RAIN
         | route::UNQUALIFIED_ADAPTIVE
@@ -271,6 +274,9 @@ fn feature_stance(key: &str, plan: &Plan) -> Stance {
         route::UNQUALIFIED_AMG_SWE => {
             stop("CPU AMG on SWE-ELM had a 0.371 ft stage error in a prior comparison")
         }
+        dispatch::FIRST_STEP_DRY_RAIN => stop(
+            "HEC-RAS 2025 0.1.0.5048-dev skips the first rain on dry cells with no marked face",
+        ),
         // Rules, solvers, partial runs, other physics, and the name of a restart file, without
         // which the plan runs and the file is not written.
         route::UNQUALIFIED_ITERATION_CAP
@@ -425,6 +431,13 @@ mod tests {
     ];
 
     #[test]
+    fn in_solver_infiltration_is_never_automatic() {
+        let key = dispatch::RAS2025_INFILTRATION;
+        assert!(matches!(stance(key, &dw()), Stance::Stop(_)));
+        assert!(!candidates(&dw()).contains(&key));
+    }
+
+    #[test]
     fn every_key_has_an_entry() {
         for bits in 0..4096_u32 {
             let bit = |n: u32| bits >> n & 1 == 1;
@@ -452,6 +465,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn first_step_dry_rain_is_never_automatic() {
+        let key = dispatch::FIRST_STEP_DRY_RAIN;
+        assert!(matches!(stance(key, &dw()), Stance::Stop(_)));
+        assert!(!candidates(&dw()).contains(&key));
     }
 
     /// What a comparison contradicts stops only in the plans it was seen in.

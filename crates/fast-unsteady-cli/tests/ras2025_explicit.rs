@@ -57,6 +57,59 @@ fn it_runs_only_when_named_and_opted_in() {
 }
 
 #[test]
+fn first_step_dry_rain_needs_both_keys_and_records_the_departure() {
+    use case::DRY_RAIN_KEY;
+    use fast_unsteady_swe_mode2::output::read_provenance;
+
+    let input = Scratch::new("cli-first-step");
+    let native = Scratch::new("cli-native-rain");
+    let out = Scratch::new("cli-opted-rain");
+    write(&input.0, &case::dry_rain());
+    let refused = solve(&input.0, &out.0, DRY_RAIN_KEY);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(!out.0.exists());
+
+    let wrong_route = common::cli()
+        .arg("solve")
+        .arg(&input.0)
+        .args(["--allow-unqualified-feature", DRY_RAIN_KEY, "--out"])
+        .arg(&out.0)
+        .output()
+        .unwrap();
+    assert_eq!(wrong_route.status.code(), Some(3), "{wrong_route:?}");
+    assert!(String::from_utf8_lossy(&wrong_route.stdout).contains(DRY_RAIN_KEY));
+    assert!(!out.0.exists());
+
+    let ran = solve(&input.0, &native.0, KEY);
+    assert!(ran.status.success(), "{ran:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&ran.stdout).unwrap();
+    assert!(receipt["run"]["rain_not_taken_ft3"].as_f64().unwrap() > 0.0);
+    assert!(!receipt.to_string().contains(DRY_RAIN_KEY));
+    assert!(
+        !read_provenance(&native.0)
+            .unwrap()
+            .contains_key("UnqualifiedFeaturesUsed")
+    );
+
+    let allow = "--allow-unqualified-feature";
+    let ran = solve_with(&input.0, &out.0, &[allow, DRY_RAIN_KEY, allow, KEY]);
+    assert!(ran.status.success(), "{ran:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&ran.stdout).unwrap();
+    assert_eq!(
+        receipt["unqualified_features_used"],
+        serde_json::json!([DRY_RAIN_KEY])
+    );
+    assert_eq!(receipt["regulatory_parity_qualified"], false);
+    assert_eq!(receipt["run"]["rain_not_taken_ft3"], 0.0);
+    assert_eq!(receipt["run"]["rain_ft3"], 1200.0);
+    assert_eq!(receipt["run"]["volume_error"], 0.0);
+    assert_eq!(
+        read_provenance(&out.0).unwrap()["UnqualifiedFeaturesUsed"],
+        DRY_RAIN_KEY
+    );
+}
+
+#[test]
 fn a_setting_it_does_not_model_stops_it_before_any_output() {
     let (input, out) = (Scratch::new("cli-diff"), Scratch::new("cli-diff-out"));
     let case = Case::new(true, true, 3, 0.0).with("Plan Data", attr_i32("Use Diffusion", 1));

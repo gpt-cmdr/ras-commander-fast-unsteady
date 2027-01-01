@@ -508,6 +508,78 @@ fn rain_matches_the_official_program() {
 }
 
 #[test]
+fn first_step_dry_rain_reaches_the_interior_only_with_the_extra_key() {
+    let p = load("first-step-dry", &case::dry_rain()).unwrap();
+    let native = ras2025::run(&token(), &p).unwrap();
+    assert_eq!(native.steps, 1);
+    assert_eq!(native.rows.depth[1][7].to_bits(), 0);
+    // The unmodified engine wets only the inflow cell and its three neighbours.
+    assert_eq!(native.ledger.rain.to_bits(), 320.0_f64.to_bits());
+    assert_eq!(native.ledger.rain_missed.to_bits(), 880.0_f64.to_bits());
+
+    let mode = PhysicsMode::Ras2025Explicit;
+    let opted = UnqualifiedMode2Token::from_allowed_features(
+        mode,
+        [mode.feature_key(), case::DRY_RAIN_KEY],
+    )
+    .unwrap();
+    let r = ras2025::run_on(&opted, &p, 4).unwrap();
+    assert_eq!(r.steps, 1);
+    assert_eq!(r.ledger.rain_missed.to_bits(), 0);
+    assert_eq!(r.ledger.rain, 80.0 * NC as f64);
+    assert_eq!(r.end_volume, r.ledger.rain);
+    assert_eq!(r.volume_error(), 0.0);
+    assert!(r.rows.depth[1].iter().all(|&d| d > 0.0));
+    // On this slope a newly marked interior face also moves in the first velocity step.
+    let moves = |r: &Report| {
+        p.mesh
+            .faces_of(7)
+            .any(|k| r.rows.velocity[1][p.mesh.cf[k] as usize] != 0.0)
+    };
+    assert!(!moves(&native));
+    assert!(moves(&r));
+}
+
+#[test]
+fn first_step_dry_rain_follows_local_onset_in_each_area() {
+    // One interior cell gets an eight-second pulse after a dry step. The other area stays dry.
+    let mut wet = load("delayed-rain", &case::dry_rain()).unwrap();
+    wet.plan.duration = 2 * wet.plan.base_step;
+    let mut dry = wet.clone();
+    dry.area = "Dry".into();
+    dry.rain = None;
+    let mut column = vec![0; NC];
+    column[7] = 1;
+    wet.rain = Some(ras2025::weather::Rain {
+        column,
+        columns: 2,
+        ticks: vec![wet.plan.base_step],
+        rate: vec![0.0, 54.0],
+        ratio: 1.0,
+    });
+    let p = ras2025::MultiProblem {
+        areas: vec![wet, dry],
+    };
+    let run = |grant: &UnqualifiedMode2Token| ras2025::multi_area::run_on(grant, &p, 2).unwrap();
+    assert_eq!(run(&token()).total_ledger().rain_missed, 80.0);
+    let mode = PhysicsMode::Ras2025Explicit;
+    let opted = UnqualifiedMode2Token::from_allowed_features(
+        mode,
+        [mode.feature_key(), case::DRY_RAIN_KEY],
+    )
+    .unwrap();
+    let r = run(&opted);
+    assert_eq!(r.total_ledger().rain_missed, 0.0);
+    assert_eq!(r.total_end_volume(), 80.0);
+    assert_eq!(r.total_volume_error(), 0.0);
+    assert_eq!(r.areas[1].end_volume, 0.0);
+    assert_eq!(r.areas[0].rows.depth[1], [0.0; NC]);
+    for (c, &depth) in r.areas[0].rows.depth[2].iter().enumerate() {
+        assert_eq!(depth > 0.0, c == 7);
+    }
+}
+
+#[test]
 fn rain_that_does_not_fall_changes_no_bit() {
     let case = || Case::new(true, true, 3, 0.0);
     let without = solve("no-rain", &case());

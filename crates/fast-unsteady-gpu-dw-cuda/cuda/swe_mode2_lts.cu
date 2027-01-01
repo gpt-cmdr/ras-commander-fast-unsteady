@@ -744,7 +744,9 @@ struct BodyLimit {
         if (!imposed) {
             const D slope = d.slope[g];
             D rate = dsqrt(D(d.gravity) * sum / (slope + slope));
-            if (vol > 0.0) {
+            // Match DRY_FILM_FRACTION in Rust: residual volume after drainage must not
+            // let outflow or viscosity on a still-open face collapse the base step.
+            if (D(vol) > D(1.0e-6) * slope * D(d.film)) {
                 rate = rate + out / (D(vol) + slope * D(d.film));
                 if (visc) rate = rate + (mix + mix) / (D(vol) + slope * D(d.film));
             }

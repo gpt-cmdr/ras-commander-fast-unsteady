@@ -63,6 +63,8 @@ pub struct Report {
     pub start_volume: f64,
     pub end_volume: f64,
     pub ledger: Ledger,
+    /// Cumulative rain volumes in physical cell order for the infiltration extension.
+    pub rain_by_cell: Option<Vec<super::infiltration::Volumes>>,
     pub wall_s: f64,
 }
 
@@ -84,6 +86,23 @@ impl Report {
                 "the result is not sound: {what}"
             )))
         };
+        if self.rain_by_cell.as_ref().map(Vec::len) != p.infiltration.as_ref().map(|_| p.mesh.nc) {
+            return bad("rain ledger does not fit the loss layer".into());
+        }
+        if let Some(cells) = &self.rain_by_cell {
+            for cell in cells {
+                cell.check()?;
+            }
+            let total: super::infiltration::Volumes = cells.iter().copied().sum();
+            total.check()?;
+            // The hydraulic ledger reduces by blocks per step, then adds over time.
+            let tol = (self.steps as f64 + 1024.0) * f64::EPSILON * total.gross;
+            if (total.excess - self.ledger.rain - self.ledger.rain_missed).abs() > tol
+                || (total.missed - self.ledger.rain_missed).abs() > tol
+            {
+                return bad("rain ledger disagrees with the hydraulic step totals".into());
+            }
+        }
         let time = &self.rows.time;
         let ends = [time.first(), time.last()].map(|t| t.copied());
         if ends != [Some(0.0), Some(seconds(p.plan.duration))]
@@ -173,7 +192,7 @@ impl Steps for Engine<'_> {
         Ok(Engine::limits(self, t, ramp))
     }
     fn step(&mut self, g: i64, again: bool) -> Result<bool, Mode2Error> {
-        Ok(Engine::step(self, g, again))
+        Engine::step(self, g, again)
     }
 }
 
@@ -278,7 +297,7 @@ pub(super) fn run_in_tasks_of(
         });
     }
     p.check()?;
-    let solve = || solve(p, grain);
+    let solve = || solve(token, p, grain);
     if threads <= 1 {
         return solve();
     }
@@ -291,7 +310,11 @@ pub(super) fn run_in_tasks_of(
         .install(solve)
 }
 
-pub(super) fn solve(p: &Problem, grain: usize) -> Result<Report, Mode2Error> {
+pub(super) fn solve(
+    token: &UnqualifiedMode2Token,
+    p: &Problem,
+    grain: usize,
+) -> Result<Report, Mode2Error> {
     let started = std::time::Instant::now();
     let mut e = Engine::new(p, grain);
     let mut clock = Clock::default();
@@ -314,7 +337,7 @@ pub(super) fn solve(p: &Problem, grain: usize) -> Result<Report, Mode2Error> {
     } else {
         e.set(&p.depth, &p.velocity);
     }
-    e.open_weather();
+    e.open_weather(token.first_step_dry_rain());
     report.start_volume = e.volume();
     // A value may be finite and still too large for the `f32` it is saved as, so the rows are
     // looked at as they are saved: the run stops there and not at its end.
@@ -349,6 +372,7 @@ pub(super) fn solve(p: &Problem, grain: usize) -> Result<Report, Mode2Error> {
     report.retries = clock.retries;
     report.refined = e.refined;
     report.end_volume = e.volume();
+    report.rain_by_cell = e.storm.map(super::infiltration::Storm::finish);
     report.ledger = e.ledger;
     report.check(p)?;
     report.wall_s = started.elapsed().as_secs_f64();

@@ -470,6 +470,8 @@ pub struct Problem {
     pub culverts: Vec<Barrel>,
     /// Rain on the cells after the warm-up.
     pub rain: Option<Rain>,
+    /// Present only for the separately granted in-solver extension.
+    pub infiltration: Option<super::infiltration::Layer>,
     /// Depth over each cell's lowest point and velocity on each face at the start.
     pub depth: Vec<f64>,
     pub velocity: Vec<f64>,
@@ -490,6 +492,13 @@ impl Problem {
         }
         one_owner_each(&self.mesh, &self.boundaries)?;
         culverts::check(&self.culverts, self.mesh.nc)?;
+        if self
+            .infiltration
+            .as_ref()
+            .is_some_and(|layer| layer.cells != self.mesh.nc)
+        {
+            return refuse("the infiltration layer does not fit the mesh".into());
+        }
         if let Some(rain) = &self.rain {
             rain.check(self.mesh.nc)?;
         }

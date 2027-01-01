@@ -17,6 +17,8 @@ use fast_unsteady_h5::{Attr, H5Type, Values};
 pub const REFUSAL_EXIT_CODE: i32 = 3;
 /// The opt-in key that admits `swe-hll-tsg` and `swe-sx`. `ras2025-explicit` needs its own.
 pub const FEATURE_KEY: &str = "physics.mode2";
+/// Additional Mode 2b rule. It never grants access to the physics on its own.
+pub const FIRST_STEP_DRY_RAIN: &str = "physics.ras2025_explicit.first_step_dry_rain";
 /// The parity tier written with every Mode 2 result.
 pub const NATIVE_702_PARITY_TIER: &str = "NON_PARITY_CONSERVATIVE_SWE";
 /// The formal packs behind `swe-hll-tsg`: the exact-arithmetic results on its scheme (FloodProofs)
@@ -164,6 +166,7 @@ impl std::error::Error for Mode2Error {}
 #[derive(Debug)]
 pub struct UnqualifiedMode2Token {
     mode: PhysicsMode,
+    first_step_dry_rain: bool,
 }
 
 impl UnqualifiedMode2Token {
@@ -173,11 +176,18 @@ impl UnqualifiedMode2Token {
         mode: PhysicsMode,
         allowed: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, Mode2Error> {
-        let named = allowed
-            .into_iter()
-            .any(|key| Some(key) == mode.shared_key() || key == mode.feature_key());
+        let mut named = false;
+        let mut first_step_dry_rain = false;
+        for key in allowed {
+            named |= Some(key) == mode.shared_key() || key == mode.feature_key();
+            first_step_dry_rain |=
+                mode == PhysicsMode::Ras2025Explicit && key == FIRST_STEP_DRY_RAIN;
+        }
         if named {
-            Ok(Self { mode })
+            Ok(Self {
+                mode,
+                first_step_dry_rain,
+            })
         } else {
             Err(Mode2Error::NotOptedIn { mode })
         }
@@ -185,7 +195,15 @@ impl UnqualifiedMode2Token {
 
     /// For a caller that is not the CLI: the name is the acknowledgement.
     pub fn i_accept_results_that_are_not_regulatory(mode: PhysicsMode) -> Self {
-        Self { mode }
+        Self {
+            mode,
+            first_step_dry_rain: false,
+        }
+    }
+
+    /// Whether the caller explicitly requested rain on dry cells from the first rainy step.
+    pub fn first_step_dry_rain(&self) -> bool {
+        self.first_step_dry_rain
     }
 
     pub fn mode(&self) -> PhysicsMode {
@@ -236,6 +254,7 @@ impl PercolationGuard {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mode2Provenance {
     physics_mode: PhysicsMode,
+    first_step_dry_rain: bool,
     /// `cpu` or `cuda`.
     pub engine: String,
     /// The source revision, when the caller knows it.
@@ -246,6 +265,7 @@ impl Mode2Provenance {
     pub fn new(token: &UnqualifiedMode2Token, engine: &str) -> Self {
         Self {
             physics_mode: token.mode(),
+            first_step_dry_rain: token.first_step_dry_rain(),
             engine: engine.to_string(),
             source_revision: None,
         }
@@ -332,6 +352,9 @@ impl Mode2Provenance {
             Attr::text("FormalProofPacks", self.formal_proof_packs()),
             Attr::text("Engine", &self.engine),
         ];
+        if self.first_step_dry_rain {
+            attrs.push(Attr::text("UnqualifiedFeaturesUsed", FIRST_STEP_DRY_RAIN));
+        }
         if let Some(rev) = &self.source_revision {
             attrs.push(Attr::text("SourceRevision", rev));
         }

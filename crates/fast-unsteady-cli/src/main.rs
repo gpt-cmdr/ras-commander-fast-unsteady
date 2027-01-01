@@ -318,9 +318,10 @@ USAGE:
       plan.weir_submergence_decay_exponent, geometry.same_mesh_crest_above_last_knot,
       solver.gpu_dw_vram, solver.gpu_swe, solver.amg_swe_elm, solver.faer_fv_stage,
       solver.fenchel_gate, solver.strict_volume, solver.dw_local_substep,
-      run.slab_checkpoint, plan.2d_advanced_convergence, event.wind, physics.swe_hll_tsg,
-      physics.swe_sx, physics.ras2025_explicit; what a plan does without its key is in
-      docs/known-gaps.md.
+      run.slab_checkpoint, plan.2d_advanced_convergence, event.wind,
+      physics.ras2025_explicit.infiltration, physics.swe_hll_tsg, physics.swe_sx,
+      physics.ras2025_explicit,
+      physics.ras2025_explicit.first_step_dry_rain; see docs/known-gaps.md for defaults.
       solver.dw_local_substep is experimental, NOT HEC-RAS parity. With the explicit key,
       FAST_UNSTEADY_DW_LOCAL_TOL_FT (0.003), FAST_UNSTEADY_DW_LOCAL_M (8),
       FAST_UNSTEADY_DW_LOCAL_RINGS (2), FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION (0.05) and
@@ -475,8 +476,12 @@ USAGE:
       Writes only a new, non-regulatory Mode 2 final state. swe-hll-tsg is unavailable here.
       --physics ras2025-explicit --allow-unqualified-feature physics.ras2025_explicit runs a
       prepared HEC-RAS 2025 file (.r2r.h5) with the explicit scheme of that release, on the CPU.
+      Add --allow-unqualified-feature physics.ras2025_explicit.infiltration to route gross
+      rain through per-cell loss layers during the solve, beyond the reference scheme.
       --solver gpu runs it on a CUDA device instead, through the fast_unsteady_gpu_ras2025
       library (FAST_UNSTEADY_GPU_RAS2025_LIB names it), with the same bits or a refusal.
+      Add --allow-unqualified-feature physics.ras2025_explicit.first_step_dry_rain to take
+      rain on dry ground immediately, beyond the reference scheme.
 
   fast-unsteady solve-ensemble <PLAN_HDF> --rain-scales X1,X2,... --out-dir <DIR> [--no-warmup-fork] [--no-cluster-storms] [--events ndjson]
         [--ensemble-mode concurrent|sequential] [--gpu-devices auto|N1,N2,...]
@@ -2716,8 +2721,30 @@ fn run_command(
         Ok(a) => a,
         Err(e) => return fail(2, format!("{e}\n\n{USAGE}")),
     };
+    if args.allows(dispatch::RAS2025_INFILTRATION)
+        && (cmd != "solve" || args.physics != PhysicsMode::Ras2025Explicit)
+    {
+        return setting_refused(
+            cmd,
+            &solver_env::SettingRefusal {
+                key: dispatch::RAS2025_INFILTRATION,
+                detail: "in-solver infiltration requires solve --physics ras2025-explicit".into(),
+            },
+        );
+    }
     if args.all_solvers && cmd != "capabilities" {
         return fail(2, "--all-solvers is for capabilities");
+    }
+    if args.allows(dispatch::FIRST_STEP_DRY_RAIN)
+        && (cmd != "solve" || args.physics != PhysicsMode::Ras2025Explicit)
+    {
+        return setting_refused(
+            cmd,
+            &solver_env::SettingRefusal {
+                key: dispatch::FIRST_STEP_DRY_RAIN,
+                detail: "first-step dry rain requires solve --physics ras2025-explicit".into(),
+            },
+        );
     }
     // Keep every research result in the Mode 2 namespace. The Mode 1 admission
     // guard still refuses batch calls and any request missing the physics grant.

@@ -197,8 +197,22 @@ fn projected_in_feet(wkt: &str) -> Result<(), String> {
 }
 
 /// Refuse unknown geometry and losses before constructing any area.
-pub(super) fn validate_geometry(h: &H5) -> Result<(), Mode2Error> {
-    infiltration::refuse(h, &["Geometry", "Boundary Conditions", "Plan Data"])?;
+pub(super) fn validate_geometry(
+    h: &H5,
+    areas: &[String],
+    extension: Option<&infiltration::Extension>,
+) -> Result<(), Mode2Error> {
+    let groups = ["Geometry", "Boundary Conditions", "Plan Data"];
+    if extension.is_some() {
+        infiltration::scan(h, &groups, areas)?;
+        if h.exists("Event Conditions").map_err(bad)? {
+            return Err(bad(
+                "Event Conditions (including evapotranspiration) are not supported in a prepared 2025 file",
+            ));
+        }
+    } else {
+        infiltration::refuse(h, &groups)?;
+    }
     let (_, structures) = h.members("Geometry").map_err(bad)?;
     let known = [
         "2D Flow Areas",
@@ -246,6 +260,13 @@ pub(super) fn read_initial(
 
 /// Reads and checks a run file.
 pub fn load(path: &Path) -> Result<Problem, Mode2Error> {
+    load_with(path, None)
+}
+
+pub(super) fn load_with(
+    path: &Path,
+    extension: Option<&infiltration::Extension>,
+) -> Result<Problem, Mode2Error> {
     let h = H5::open(path).map_err(bad)?;
     let r = Reader { h: &h };
     units(&r)?;
@@ -264,13 +285,16 @@ pub fn load(path: &Path) -> Result<Problem, Mode2Error> {
         return Err(bad(format!("{} 2D flow areas: one is run", names.len())));
     };
     let area = area[0].trim().to_string();
-    validate_geometry(&h)?;
+    validate_geometry(&h, std::slice::from_ref(&area), extension)?;
     let mesh = mesh(&r, &format!("{AREAS}/{area}"))?;
     let boundaries = boundaries(&r, &mesh, &plan)?;
     let mut by_area = culverts::read(&r, &[(format!("{AREAS}/{area}"), mesh.nc)])?;
     let culverts = by_area.pop().unwrap();
     let rain = weather::load(&h, &mesh, plan.start)?;
     let (depth, velocity) = read_initial(&h, &area, &mesh, &boundaries)?;
+    let infiltration = extension
+        .map(|ext| ext.read(&h, &area, mesh.nc))
+        .transpose()?;
     h.verify_source().map_err(bad)?;
     let problem = Problem {
         mesh,
@@ -278,6 +302,7 @@ pub fn load(path: &Path) -> Result<Problem, Mode2Error> {
         boundaries,
         culverts,
         rain,
+        infiltration,
         depth,
         velocity,
         constants: Constants::US,

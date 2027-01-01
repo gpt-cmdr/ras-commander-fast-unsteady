@@ -147,6 +147,10 @@ FU_R25_API int fu_gpu_r25_read_state(void* engine, double* vol, double* eta, dou
 // Zeroes the ledger and forgets what global steps hand on to the next (the end of a warm-up).
 FU_R25_API int fu_gpu_r25_clear_ledger(void* engine);
 
+// Optional ABI 3 extension. Call before any steps (including warm-up) to wake cells on
+// current positive rain. Without this call the reference rule applies for the whole run.
+FU_R25_API int fu_gpu_r25_enable_first_step_dry_rain(void* engine);
+
 // Once, right after `create` and before `set_state`, for a plan with either: `global_step` 1 for one
 // global step without levels (problem::Plan::global; needs levels == 1), and the coefficients of
 // turbulent mixing [base, longitudinal, transverse, smagorinsky] (diffusion::Mixing), or NULL.
@@ -173,6 +177,9 @@ FU_R25_API int fu_gpu_r25_limits(void* engine, const double* source, const doubl
 // state as it was. `rain_mean` holds the mean rate of each column over the step, ft/s
 // (rain_columns). When raining, NULL reuses the last upload. Pass raining=0 during warm-up.
 FU_R25_API int fu_gpu_r25_step(void* engine, double g, int again, int raining, const double* rain_mean, int* accepted);
+
+// Optional ABI 3 extension: the rain taken (ft3/s) on the last attempt, nc doubles.
+FU_R25_API int fu_gpu_r25_read_rain_flow(void* engine, double* flow);
 // The limits of the last `limits` call (nc), the cell levels (nc) and the face levels (nf) of the
 // last step, for tests. Any output may be NULL.
 FU_R25_API int fu_gpu_r25_read_diag(void* engine, double* limit, uint8_t* level, uint8_t* face_level);

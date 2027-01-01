@@ -172,6 +172,7 @@ struct Dev {
     int32_t *culvert_level, *culvert_idle, *culvert_still;
     // weather.rs, only in a plan with rain
     int32_t rain;         // 0 or 1
+    int32_t first_step_dry_rain;  // explicit opt-in, zero at engine creation
     int32_t hold;         // Shower::keep: flags stay up, once an attempt at the step has failed
     uint32_t* rain_column;
     double *rain_mean, *falls, *rain_flow;
@@ -863,7 +864,7 @@ M2_HD void mix_one(const Dev& d, uint32_t c, uint32_t due_mask) {
 // ---------------------------------------------------------------------------------------------
 // Shower::awake.
 M2_HD bool wakes(const Dev& d, uint32_t c) {
-    if (d.fixed[c]) return true;
+    if (d.fixed[c] || (d.first_step_dry_rain && d.falls[c] > 0.0)) return true;
     for (uint32_t k = d.cf_ptr[c]; k < d.cf_ptr[c + 1]; ++k)
         if (d.farea[d.cf[k]] > 0.0) return true;
     return false;
@@ -882,7 +883,8 @@ M2_HD void raise_faces(const Dev& d, uint32_t c) {
 // Shower::set for one cell.
 M2_HD void pour_one(const Dev& d, uint32_t c) {
     const D falls = D(d.rain_mean[d.rain_column[c]]) * D(d.cell_plan[c]);
-    bool takes = false;
+    // Read the current attempt here, without changing the previous step's fixed flags.
+    bool takes = d.first_step_dry_rain && falls.v > 0.0;
     for (uint32_t k = d.cf_ptr[c]; k < d.cf_ptr[c + 1] && !takes; ++k) takes = d.stirs[d.cf[k]] != 0;
     d.falls[c] = falls.v;
     d.rain_flow[c] = takes ? falls.v : 0.0;
@@ -2537,6 +2539,13 @@ FU_R25_API int fu_gpu_r25_clear_ledger(void* engine) {
     return fu_r25::forget(e) && fu_r25::zero(e, e->d.ledger, 6) && fu_r25::sync(e) ? 0 : 1;
 }
 
+FU_R25_API int fu_gpu_r25_enable_first_step_dry_rain(void* engine) {
+    fu_r25::Engine* e = fu_r25::as_engine(engine);
+    if (!fu_r25::on(e)) return 1;
+    e->d.first_step_dry_rain = 1;
+    return 0;
+}
+
 FU_R25_API int fu_gpu_r25_set_scheme(void* engine, int global_step, const double* mixing) {
     fu_r25::Engine* e = fu_r25::as_engine(engine);
     if (!fu_r25::on(e)) return 1;
@@ -2568,6 +2577,14 @@ FU_R25_API int fu_gpu_r25_step(void* engine, double g, int again, int raining, c
     if (!fu_r25::step(e, g, again != 0, raining != 0, rain_mean, &ok_step)) return 1;
     *accepted = ok_step ? 1 : 0;
     return 0;
+}
+
+FU_R25_API int fu_gpu_r25_read_rain_flow(void* engine, double* flow) {
+    fu_r25::Engine* e = fu_r25::as_engine(engine);
+    if (!fu_r25::on(e) || !e->d.rain || !flow) return 1;
+    if (fu_r25::get(e, flow, e->d.rain_flow, e->d.nc)) return 0;
+    fu_r25::fail(e, "reading rain flows failed");
+    return 1;
 }
 
 FU_R25_API int fu_gpu_r25_read_diag(void* engine, double* limit, uint8_t* level, uint8_t* face_level) {
