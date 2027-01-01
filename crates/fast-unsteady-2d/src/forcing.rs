@@ -69,6 +69,8 @@ pub(crate) struct MappedFlow<'a> {
 pub struct FaceForcing<'a> {
     area: &'a FlowArea,
     boundaries: &'a [BoundaryLine],
+    /// Empty for native steps. A compact refinement samples only whole selected lines.
+    refinement_lines: Vec<bool>,
     mapped_stage: Option<MappedStage<'a>>,
     mapped_flow: Option<MappedFlow<'a>>,
     /// Shared by every model over the same area ([`FlowArea::gradients`]).
@@ -289,6 +291,7 @@ impl<'a> FaceForcing<'a> {
         let mut forcing = Self {
             area,
             boundaries,
+            refinement_lines: Vec::new(),
             mapped_stage: None,
             mapped_flow: None,
             gradients,
@@ -531,12 +534,58 @@ impl<'a> FaceForcing<'a> {
     }
 
     /// Fresh forcing scratch for one independent local refinement attempt.
-    pub(crate) fn refinement_trial(&self) -> Result<Self, String> {
+    pub(crate) fn refinement_trial(&self, inside: &[bool]) -> Result<Self, String> {
         let mut trial = Self::new(self.area, self.boundaries)?;
+        trial.refinement_lines = self
+            .boundaries
+            .iter()
+            .map(|line| {
+                line.faces.first().is_some_and(|face| {
+                    let (i, _) = self.area.mesh.boundary_cell(face.index).unwrap();
+                    inside[i]
+                })
+            })
+            .collect();
         trial.sync_stages_of(self);
         trial.set_theta(1.0);
         trial.set_workers(self.workers.clone());
         Ok(trial)
+    }
+
+    /// Merge only solved faces. Keep the coarse terms and pending line
+    /// memory outside the patch, including the two sides of each cut.
+    pub(crate) fn commit_refinement(&mut self, fine: &Self, cells: &[usize], inside: &[bool]) {
+        let mesh = &self.area.mesh;
+        for &cell in cells {
+            self.previous_stage[cell] = fine.previous_stage[cell];
+            for entry in mesh.cell_faces(cell) {
+                let f = entry.face;
+                let [a, b] = mesh.faces[f].cells;
+                if mesh.boundary_cell(f).is_none() && (a != cell || !inside[b]) {
+                    continue;
+                }
+                self.terms[f] = fine.terms[f];
+                self.flow_area[f] = fine.flow_area[f];
+                self.normal_gradient[f] = fine.normal_gradient[f];
+                self.implicit_face_weights[f] = fine.implicit_face_weights[f];
+                self.corrected_stage_weights[f] = fine.corrected_stage_weights[f];
+                self.pressure[f] = fine.pressure[f];
+                self.still_inflow_faces[f] = fine.still_inflow_faces[f];
+                self.next_flow_face_stages[f] = fine.next_flow_face_stages[f];
+                if let Some(flow) = fine.normal_depth_flow(f) {
+                    self.normal_depth_flows[self.normal_depth_slot[f] as usize].1 = flow;
+                }
+            }
+        }
+        self.withdrawals.retain(|w| !inside[w.cell]);
+        self.withdrawals.extend_from_slice(&fine.withdrawals);
+        for (i, &selected) in fine.refinement_lines.iter().enumerate() {
+            if selected {
+                self.next_flow_stages[i] = fine.next_flow_stages[i];
+                self.withdrawing[i] = fine.withdrawing[i];
+            }
+        }
+        self.blocks.reset();
     }
 
     /// Take the flow-line stage memory of `other`.
@@ -788,6 +837,9 @@ impl<'a> FaceForcing<'a> {
             self.next_flow_face_stages[face as usize] = self.flow_face_stages[face as usize];
         }
         for (line_index, bc) in self.boundaries.iter().enumerate() {
+            if self.refinement_lines.get(line_index) == Some(&false) {
+                continue;
+            }
             match &bc.kind {
                 BoundaryKind::Flow {
                     series,

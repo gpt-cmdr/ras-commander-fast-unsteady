@@ -392,13 +392,19 @@ fn substep_no_marks_preserves_rain_bits() {
     let (baseline, off) = bits(&model);
     assert!(off.is_none());
     assert!(!baseline.is_empty());
-    model.substep = Some(dw_substep::Config {
-        tol_ft: 1e6,
-        ..Default::default()
-    });
-    let (repeat, quiet) = bits(&model);
-    assert_eq!(quiet.unwrap().steps, 0);
-    assert_eq!(baseline, repeat);
+    for estimator in [
+        dw_substep::Estimator::Stage,
+        dw_substep::Estimator::Hydraulic,
+    ] {
+        model.substep = Some(dw_substep::Config {
+            tol_ft: 1e6,
+            estimator,
+            ..Default::default()
+        });
+        let (repeat, quiet) = bits(&model);
+        assert_eq!(quiet.unwrap().steps, 0);
+        assert_eq!(baseline, repeat);
+    }
 }
 
 #[cfg(feature = "faer")]
@@ -476,7 +482,10 @@ pub(super) fn valley(interval: &str, refine: bool) -> Model {
         }],
     }];
     model.redo_halvings = REDO_HALVINGS;
-    model.substep = refine.then(dw_substep::Config::default);
+    model.substep = refine.then_some(dw_substep::Config {
+        max_fraction: 0.5,
+        ..Default::default()
+    });
     model
 }
 
@@ -514,6 +523,33 @@ fn substep_valley_crest_and_mass() {
     );
     assert!((end - start - input).abs() / input < 1e-10);
     assert!(stats.mass_closure_ft3 / input < 1e-10);
+
+    // At the default 5% cap the developing wave eventually exceeds
+    // the budget. Keep the coarse solution there, without a global redo.
+    for estimator in [
+        dw_substep::Estimator::Stage,
+        dw_substep::Estimator::Hydraulic,
+    ] {
+        let mut model = valley("30SEC", false);
+        model.substep = Some(dw_substep::Config {
+            estimator,
+            ..Default::default()
+        });
+        let limited = fixed(&model).remove(0);
+        let stats = limited.substep.unwrap();
+        let [start, end, inflow, outflow] = limited.external_volume;
+        let input = inflow - outflow + 720.0 * 80.0 * 80.0 * rate * 240.0;
+        let relative = (end - start - input).abs() / input;
+        println!(
+            "{estimator:?} 5% budget, crest {}, relative mass error {relative}, {stats:?}",
+            crest(&limited)
+        );
+        assert!(stats.dropped_clusters > 0 && stats.steps > 0);
+        assert_eq!(stats.full_fallbacks, 0);
+        assert!(stats.fraction_max <= 0.05);
+        assert!(error(&limited) < 0.5 * error(&coarse));
+        assert!(relative < 1e-12);
+    }
 }
 
 #[test]
@@ -636,30 +672,36 @@ fn substep_adaptive_no_marks() {
         assert_eq!(off.computation_seconds[8], 150.0);
         assert_eq!(off.computation_seconds[9].round(), 180.0);
         assert!(off.areas[0].substep.is_none());
-        model.substep = Some(dw_substep::Config {
-            tol_ft: 1e6,
-            ..Default::default()
-        });
-        let (quiet, repeat) = adaptive_bits(&model);
-        assert_eq!(off.computation_seconds, quiet.computation_seconds);
-        assert_eq!(off.courant, quiet.courant);
-        assert_eq!(bits.len(), repeat.len());
-        for (index, (baseline, actual)) in bits.iter().zip(&repeat).enumerate() {
-            assert_eq!(baseline, actual, "loss={loss}, adaptive trace word {index}");
+        for estimator in [
+            dw_substep::Estimator::Stage,
+            dw_substep::Estimator::Hydraulic,
+        ] {
+            model.substep = Some(dw_substep::Config {
+                tol_ft: 1e6,
+                estimator,
+                ..Default::default()
+            });
+            let (quiet, repeat) = adaptive_bits(&model);
+            assert_eq!(off.computation_seconds, quiet.computation_seconds);
+            assert_eq!(off.courant, quiet.courant);
+            assert_eq!(bits.len(), repeat.len());
+            for (index, (baseline, actual)) in bits.iter().zip(&repeat).enumerate() {
+                assert_eq!(baseline, actual, "loss={loss}, adaptive trace word {index}");
+            }
+            let stats = quiet.areas[0].substep.unwrap();
+            assert_eq!(
+                (stats.steps, stats.widened_steps, stats.full_fallbacks),
+                (0, 0, 0)
+            );
+            assert_eq!(
+                (
+                    stats.substep_seconds,
+                    stats.marked_cell_fraction_mean,
+                    stats.marked_cell_fraction_max
+                ),
+                (0.0, 0.0, 0.0)
+            );
         }
-        let stats = quiet.areas[0].substep.unwrap();
-        assert_eq!(
-            (stats.steps, stats.widened_steps, stats.full_fallbacks),
-            (0, 0, 0)
-        );
-        assert_eq!(
-            (
-                stats.substep_seconds,
-                stats.marked_cell_fraction_mean,
-                stats.marked_cell_fraction_max
-            ),
-            (0.0, 0.0, 0.0)
-        );
     }
 }
 
@@ -669,7 +711,10 @@ fn substep_adaptive_refines_on_the_accepted_clock() {
     for loss in [false, true] {
         let mut model = adaptive_valley(loss);
         let coarse = model.run_native_courant(solver, 30, 30, false).unwrap();
-        model.substep = Some(dw_substep::Config::default());
+        model.substep = Some(dw_substep::Config {
+            max_fraction: 0.5,
+            ..Default::default()
+        });
         let out = model.run_native_courant(solver, 30, 30, false).unwrap();
         let area = &out.areas[0];
         let stats = area.substep.unwrap();

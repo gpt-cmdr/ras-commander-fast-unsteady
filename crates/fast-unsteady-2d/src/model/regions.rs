@@ -889,7 +889,10 @@ mod tests {
                 tol_ft: 1e6,
                 ..Default::default()
             }));
-            let (refined, volume) = run(Some(Config::default()));
+            let (refined, volume) = run(Some(Config {
+                max_fraction: 0.5,
+                ..Default::default()
+            }));
             for slot in 0..2 {
                 assert_eq!(quiet.blocks[slot].series, coarse.blocks[slot].series);
                 let series = &refined.blocks[slot].series;

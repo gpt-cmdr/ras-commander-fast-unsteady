@@ -23,9 +23,12 @@ leaves the normal solver unchanged.
 | `FAST_UNSTEADY_DW_LOCAL_TOL_FT` | 0.003 | Positive finite temporal error threshold in feet |
 | `FAST_UNSTEADY_DW_LOCAL_M` | 8 | Equal pieces per refined interval, a power of two from 2 through 64 |
 | `FAST_UNSTEADY_DW_LOCAL_RINGS` | 2 | Minimum number of neighboring cell rings, from 2 through 64 |
+| `FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION` | 0.05 | Fraction of active cells available for local refinement, greater than 0 and at most 1 |
+| `FAST_UNSTEADY_DW_LOCAL_ESTIMATOR` | `stage` | Use `stage` or `hydraulic` for the temporal error test |
 
 For example, in PowerShell, `$env:FAST_UNSTEADY_DW_LOCAL_M = '4'` selects four pieces.
-The recorded settings are in `engine_report.dw_local_substep`.
+The receipt records `tol_ft`, `m` (also `M`), `rings`, `max_fraction` and `estimator`
+in `engine_report.dw_local_substep`.
 
 ## Scope
 
@@ -35,13 +38,12 @@ The ordinary plan eligibility checks still apply, including any separate opt-ins
 and losses. The plan can have rain on the mesh, SCS curve-number infiltration with or without
 percent impervious, land-cover calibration regions, and external inflow, stage and
 normal-depth lines. The computation uses the engine's internal feet, seconds and cubic feet.
-Each external line joins a refinement in full so its distribution and hydraulic memory
-stay on one clock.
+An external line touched by a refinement joins in full. Other lines retain their
+coarse discharges, volume transfers and pending stage memory.
 
 The precheck refuses connections, storage coupling, bridges, gates, culverts, internal lines,
-other infiltration methods, evapotranspiration, restart input, slab runs, state injection and
-flow hydrographs with negative ordinates. A linked inflow that first becomes negative during
-a trial also stops the solve. The option is incompatible with `--follow-ras-exactly`, the
+other infiltration methods, evapotranspiration, restart input, slab runs and state injection.
+The option is incompatible with `--follow-ras-exactly`, the
 drying-cell mass correction, AMG and GPU backends. Initial-condition warm-up stays on the
 normal solver.
 
@@ -50,8 +52,8 @@ normal solver.
 The existing controller chooses each coarse interval on the plan's tick clock. It reads
 the whole-mesh Courant number **before** any local replacement and advances once per
 accepted interval. A piece never advances the ladder. The estimator uses the actual
-interval length in seconds, including a shortened last step. It stores the accepted stage
-change divided by that interval's length for the next comparison.
+interval length in seconds, including a shortened last step. For the next comparison it
+stores the rate from each cell's accepted change, using the accepted rainfall excess.
 
 After refinement, the next whole-mesh solve starts at the combined accepted state. Its
 Courant number and subsequent step times can therefore differ from a coarse-only run.
@@ -64,17 +66,30 @@ the full-mesh safety path, even at a large marking tolerance.
 1. Solve the usual implicit step from the accepted stage `z_n` to `z_star` over `dt`.
    Keep its signed face discharges. A failed coarse convergence check immediately selects a
    full-mesh retry. No failed iterate supplies a frozen border.
-2. Compute `old = (z_n - z_previous) / dt_previous` from the last accepted interval and
-   `new = (z_star - z_n) / dt`. Mark a cell when `abs(new - old) * dt / 2 > tol_ft`.
-   The first converged interval establishes the slope. With no marks the solver accepts the
-   original coarse result directly, including its usual bookkeeping.
-3. Include the external lines and grow the buffer. Widen it again at a wet/dry transition,
-   when the sum of outward border volumes for one piece could exhaust the starting storage,
-   or when rapid exchange or flux divergence reaches the cut. The exchange and divergence
-   thresholds are respectively one half and one quarter of starting storage over the interval.
-   If the region exceeds half the number of cells wet at either endpoint, solve the full mesh.
+2. Mark a cell when `abs(new - old) * dt / 2 > tol_ft`. The first accepted interval
+   establishes the old rate. Each rate uses its own interval length. With `stage`, the
+   rate is `(z_end - z_start) / dt`. With `hydraulic`, it is
+   `(V(z_end) - V(z_start) - excess_rain_ft3) / (plan_area_ft2 * dt)`.
+   A change in rain alone can raise stage quickly in narrow, shallow cells. Subtracting
+   the water added after infiltration isolates the net hydraulic transfer. With no
+   marks the original converged step and its bookkeeping pass through unchanged.
+3. Group face-connected marks and try clusters in decreasing order of peak error,
+   breaking ties by lowest cell index. The cell budget is
+   `ceil(max_fraction * active_cells)`, counting cells wet at either coarse endpoint.
+   It covers the union of all selected cells, including dry buffer cells. A fully dry
+   interval has zero budget. A positive budget can still be too small for one cluster.
+
+   Grow the configured rings around the marks. A line at a mark or its direct neighbor
+   joins in full, as does any line reached later by the buffer. Buffer the whole line.
+   Include shared cells only once. If a cut crosses a wet/dry transition, or a cell's
+   combined outward cut volume for one piece could exhaust starting storage, include
+   only the outside neighbors of the offending cell. Do the same if the absolute
+   exchange across its cut exceeds half its storage or its absolute flux divergence
+   exceeds a quarter of storage over the interval. Repeat until safe. If the union
+   would exceed the budget, discard that candidate and try the next cluster. Dropped
+   cells keep their converged coarse result.
 4. Start a trial at `z_n` with its own rain cursor and boundary stage memory. Re-evaluate
-   rain over each piece and hydrographs at its end. Forcing still uses the mesh-wide gradient
+   rain over each piece and selected hydrographs at its end. Forcing uses the mesh-wide gradient
    stencils with exterior stages at `z_n`. Only selected cells enter the sparse implicit
    solve. Each interior face contributes one transfer with opposite signs. A cut face has
    no pressure coupling. Its prescribed contribution to the inside cell is
@@ -82,16 +97,28 @@ the full-mesh safety path, even at a large marking tolerance.
    to floating-point precision. The exterior already includes the opposite transfer.
 5. Keep the coarse stage outside and the coarse discharge on cut and exterior faces. Use
    the final fine stage and discharge inside, including the refined external lines. Book
-   the actual volumes over all fine pieces alongside coarse exterior rainfall excess.
+   the actual volumes over all fine pieces alongside coarse exterior fluxes and rainfall excess.
    Output times and summary sampling remain on the plan clock. Peaks between saved steps can be missed.
 
 Every piece checks the nonlinear storage residual again after solving, including dry cells.
 A below-bed iterate, a front reaching the cut, a failed solve or a failed interval balance
-discards the entire trial. The full mesh retries from the original state in `M` pieces,
-then doubles that count up to four times if needed. A failure at that limit stops the run.
+discards the entire trial. When the coarse step converged, retain it unchanged and count
+all clusters in the failed trial as dropped. **Only coarse non-convergence triggers a
+whole-mesh retry.** This safety solve is exempt from the local budget. It restarts from
+the original state in `M` pieces and doubles that count up to four times if needed.
+A failure at that limit stops the run.
 No negative-volume clamp or unconverged refined interval is accepted. The interval closure
 limit is `1e-11 * max(1 ft³, initial storage + absolute external transfers + rainfall excess)`.
 Coarse steps retained without marks keep their original convergence and volume rules.
+
+## External withdrawals
+
+A negative ordinate on an external flow line uses the DW withdrawal limiter. Each
+piece starts with the water stored in the cell plus that piece's rainfall excess.
+The limit includes incoming flux through other faces, recalculated on each iteration
+and using prescribed discharges on cuts. A dry cell receiving no rain gives nothing.
+Physical closure uses the actual volume taken. The existing ND-2 correction setting
+determines whether the volume appears as outflow or only in the balance.
 
 ## Rain, infiltration and calibration regions
 
@@ -124,8 +151,9 @@ the departure in `known_differences`. `describe` lists the option without openin
 | `substep_steps` | Number of refined computation intervals, including full retries |
 | `marked_cell_fraction_mean` | Mean fraction of physical cells marked by the error test before adding lines or rings, over all accepted intervals |
 | `marked_cell_fraction_max` | Largest such fraction. Intervals without an error estimate contribute zero to these two fields |
-| `widened_steps` | Intervals that added one or more safety rings beyond the configured minimum |
-| `full_mesh_fallbacks` | Intervals refined on the whole mesh due to convergence, the size cap or a rejected local trial. Each interval counts once |
+| `dropped_clusters` | Count of raw clusters excluded by the budget or discarded after a failed local solve |
+| `widened_steps` | Intervals where an admitted cluster needed targeted safety widening |
+| `full_mesh_fallbacks` | Whole-mesh retries caused by coarse non-convergence. Each interval counts once |
 | `substep_seconds` | Wall-clock seconds spent on trials and their commit, including rejected attempts and full retries. Excludes the coarse solve and mark selection |
 | `substep_full_fallbacks` | Same count as `full_mesh_fallbacks` |
 | `substep_largest_count` | Largest number of pieces in an accepted interval, zero without refinement |
@@ -133,7 +161,9 @@ the departure in `known_differences`. `describe` lists the option without openin
 | `substep_marked_cell_fraction_max` | Largest such fraction |
 | `substep_mass_closure_ft3` | Sum of absolute storage-change minus net-input errors over refined intervals, in cubic feet |
 
-All these fields are zero on an opted-in run without refinement.
+`fraction_mean` and `fraction_max` are aliases of the buffered
+`substep_marked_cell_fraction_mean` and `substep_marked_cell_fraction_max`.
+A run can have marks and dropped clusters with zero refined intervals.
 
 ## Reproducing the synthetic check
 
@@ -142,14 +172,22 @@ cargo test --locked -p ras-commander-fast-unsteady-2d --lib substep_ -- --nocapt
 ```
 
 The test builds a 30 by 24 cell sloping valley with 80 ft cells, a lower central channel,
-piecewise-linear storage, uniform rain at 2 in/h and a sudden 120 ft³/s release. At the
+piecewise-linear storage, uniform rain at 2 in/h and a sudden 120 ft³/s release.
+The first accuracy test explicitly allows a 50% budget for this small domain. At the
 first downstream cell, the maximum on common 30 s output rows was 104.71549 ft for 30 s
 steps, 104.19032 ft with local refinement and 104.19000 ft for a uniform 3.75 s reference.
 All seven refined intervals stayed local. On the single-thread faer run, the mean refined
-fraction was 13.45% and the whole-window relative mass error was 6.32 × 10⁻¹⁴. These are
+fraction was 13.29% and the whole-window relative mass error was 6.54 × 10⁻¹⁴. These are
 results for this synthetic case. The short-step run is a numerical reference only.
 
-The fixed and adaptive tests run the disabled solver and the opted-in solver with a
+With the default 5% budget and the same 30 s coarse clock, the stage estimator
+refined one interval, dropped six clusters and produced a 104.27115 ft crest.
+The hydraulic estimator refined two intervals, dropped 14 clusters and produced
+a 104.27890 ft crest. Neither run retried the whole mesh. Relative whole-run mass
+errors were 5.68 × 10⁻¹⁴ and 4.25 × 10⁻¹⁴ respectively. The smaller budget
+trades some crest accuracy for fewer local solves in this example.
+
+The fixed and adaptive tests run the disabled solver and both estimators with a
 tolerance high enough to leave every cell unmarked. They compare the output bits directly
 within the same build. The adaptive test also compares stages and discharges after each
 of 11 steps, including halving and doubling, along with every computation timestamp.
@@ -157,8 +195,24 @@ It repeats with per-cell curve numbers, abstraction, minimum infiltration rate a
 of fully pervious and partly impervious cells. Numerical results can differ in the last
 bits across platforms.
 
-At the default tolerance both adaptive variants refined 9 of 10 intervals locally.
-Relative whole-run mass error was 4.81 × 10⁻¹⁴ without infiltration and 2.83 × 10⁻¹⁴ with
-infiltration. A forced balance failure checks that the retry matches a fresh full-mesh
-solve, including the loss history. A calibration-region test checks both output blocks
+At the default tolerance with the 50% test budget, both adaptive variants refined 9 of 10 intervals locally.
+Relative whole-run mass error was 4.76 × 10⁻¹⁴ without infiltration and 2.92 × 10⁻¹⁴ with
+infiltration. A forced balance failure checks that the coarse result and loss history
+survive unchanged. A calibration-region test checks both output blocks
 and the falling limb of the pulse on the two clocks.
+
+A separate one-second interval starts from a wet, gently sloping water surface.
+Two raw clusters compete for 29 cells. The higher-error cluster takes 27 cells,
+including the complete nearby line. The other line stays on the coarse clock.
+With a 120 ft³/s inflow, the volume error relative to initial storage was
+3.57 × 10⁻¹⁵. With a 0.76 ft³/s withdrawal it was 1.15 × 10⁻¹⁵. These values
+include residuals inherited from the coarse exterior. A separate dry-cell check
+requests 100 ft³/s and verifies that the line can take only the available rainfall
+excess.
+
+The cut transfers cancel independently of the coarse exterior residual. For
+example, extending that wet interval to 30 s while keeping its end time fixed
+gave whole-mesh relative errors of 1.74 × 10⁻¹³ and 3.63 × 10⁻¹³. Summing storage
+change plus signed face volumes on the unchanged exterior accounted for those
+errors to within 2 × 10⁻¹⁷ of initial storage. A local solve cannot remove an
+existing exterior residual while preserving exterior stages and cut flows.

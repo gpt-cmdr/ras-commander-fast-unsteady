@@ -322,8 +322,9 @@ USAGE:
       physics.swe_sx, physics.ras2025_explicit; what a plan does without its key is in
       docs/known-gaps.md.
       solver.dw_local_substep is experimental, NOT HEC-RAS parity. With the explicit key,
-      FAST_UNSTEADY_DW_LOCAL_TOL_FT (0.003), FAST_UNSTEADY_DW_LOCAL_M (8) and
-      FAST_UNSTEADY_DW_LOCAL_RINGS (2) tune fixed-step or Courant-adaptive standalone DW refinement.
+      FAST_UNSTEADY_DW_LOCAL_TOL_FT (0.003), FAST_UNSTEADY_DW_LOCAL_M (8),
+      FAST_UNSTEADY_DW_LOCAL_RINGS (2), FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION (0.05) and
+      FAST_UNSTEADY_DW_LOCAL_ESTIMATOR (stage or hydraulic, default stage) tune standalone DW refinement.
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
       native-layout Results tree. --solver picks the sparse linear solver for FV 1D, 2D, and
@@ -3827,6 +3828,9 @@ fn run_command(
                             json!(stats.marked_cell_fraction_mean);
                         engine_report["marked_cell_fraction_max"] =
                             json!(stats.marked_cell_fraction_max);
+                        engine_report["dropped_clusters"] = json!(stats.dropped_clusters);
+                        engine_report["fraction_mean"] = json!(stats.fraction_mean);
+                        engine_report["fraction_max"] = json!(stats.fraction_max);
                         engine_report["widened_steps"] = json!(stats.widened_steps);
                         engine_report["full_mesh_fallbacks"] = json!(stats.full_fallbacks);
                         engine_report["substep_seconds"] = json!(stats.substep_seconds);
@@ -3838,7 +3842,8 @@ fn run_command(
                             json!(stats.fraction_max);
                         engine_report["substep_mass_closure_ft3"] = json!(stats.mass_closure_ft3);
                         engine_report["dw_local_substep"] = json!({
-                            "tol_ft": config.tol_ft, "M": config.count, "rings": config.rings,
+                            "tol_ft": config.tol_ft, "M": config.count, "m": config.count, "rings": config.rings,
+                            "max_fraction": config.max_fraction, "estimator": config.estimator.name(),
                             "description": fast_unsteady_2d::dw_substep::DIFFERENCE,
                         });
                     }

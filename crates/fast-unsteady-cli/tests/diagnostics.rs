@@ -565,19 +565,43 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let quiet = scratch.path("quiet.hdf");
     let refined = scratch.path("refined.hdf");
     let env = [("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "1000000")];
-    let off = solve(&input, &plain, &[], &env);
+    let fraction = "FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION";
+    let estimator = "FAST_UNSTEADY_DW_LOCAL_ESTIMATOR";
+    let off = solve(
+        &input,
+        &plain,
+        &[],
+        &[(fraction, "NaN"), (estimator, "unknown")],
+    );
     assert!(off.written(), "{}", off.stderr);
     assert!(off.report["engine_report"]["substep_steps"].is_null());
     let on = solve(&input, &quiet, &grant, &env);
     assert!(on.written(), "{}", on.stderr);
+    let settings = &on.report["engine_report"]["dw_local_substep"];
+    assert_eq!(settings["max_fraction"], 0.05);
+    assert_eq!(settings["estimator"], "stage");
     assert_eq!(on.report["engine_report"]["substep_steps"], 0);
     assert_eq!(on.report["engine_report"]["substep_seconds"], 0.0);
     assert_eq!(final_stages(&plain), final_stages(&quiet));
+    let dropped = scratch.path("dropped.hdf");
+    // A one-cell budget cannot fit a buffered cluster. Keep every
+    // converged coarse step, even though the hydrograph has error marks.
+    let limited = solve(&input, &dropped, &grant, &[(fraction, "0.00001")]);
+    assert!(limited.written(), "{}", limited.stderr);
+    let stats = &limited.report["engine_report"];
+    assert!(stats["dropped_clusters"].as_u64().unwrap() > 0);
+    assert_eq!(stats["substep_steps"], 0);
+    assert_eq!(stats["full_mesh_fallbacks"], 0);
+    assert_eq!(final_stages(&plain), final_stages(&dropped));
     let result = solve(
         &input,
         &refined,
         &grant,
-        &[("FAST_UNSTEADY_DW_LOCAL_M", "4")],
+        &[
+            ("FAST_UNSTEADY_DW_LOCAL_M", "4"),
+            (fraction, "1"),
+            (estimator, "hydraulic"),
+        ],
     );
     assert!(result.written(), "{} {}", result.stderr, result.report);
     assert_eq!(result.report["unqualified_features_used"], json!([key]));
@@ -588,19 +612,31 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let engine = &result.report["engine_report"];
     assert_eq!(engine["accuracy_tier"], "unqualified");
     assert_eq!(engine["dw_local_substep"]["M"], 4);
+    assert_eq!(engine["dw_local_substep"]["m"], 4);
+    assert_eq!(engine["dw_local_substep"]["rings"], 2);
+    assert_eq!(engine["dw_local_substep"]["estimator"], "hydraulic");
+    assert_eq!(engine["dw_local_substep"]["max_fraction"], 1.0);
     assert!(engine["substep_steps"].as_u64().unwrap() > 0);
     for field in [
         "substep_full_fallbacks",
         "substep_marked_cell_fraction_mean",
         "substep_marked_cell_fraction_max",
         "substep_mass_closure_ft3",
+        "dropped_clusters",
+        "fraction_mean",
+        "fraction_max",
     ] {
         assert!(engine[field].is_number(), "{field}");
     }
     let mut adaptive = plan(&wave(500.0));
     courant(&mut adaptive);
     let adaptive = write_plan(&scratch.path("adaptive"), &adaptive);
-    let result = solve(&adaptive, &scratch.path("adaptive.hdf"), &grant, &[]);
+    let result = solve(
+        &adaptive,
+        &scratch.path("adaptive.hdf"),
+        &grant,
+        &[(fraction, "1")],
+    );
     assert!(result.written(), "{} {}", result.stderr, result.report);
     let engine = &result.report["engine_report"];
     assert_eq!(engine["dw_local_substep"]["tol_ft"], 0.003);
@@ -623,6 +659,15 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
         &[("FAST_UNSTEADY_DW_LOCAL_RINGS", "1")],
     );
     assert!(!bad.written() && !out.exists());
+    for setting in [
+        (fraction, "0"),
+        (fraction, "1.1"),
+        (fraction, "NaN"),
+        (estimator, "unknown"),
+    ] {
+        let bad = solve(&input, &out, &grant, &[setting]);
+        assert!(!bad.written() && !out.exists());
+    }
     let mut internal = file;
     channel::internal_line(&mut internal);
     let input = write_plan(&scratch.path("internal"), &internal);

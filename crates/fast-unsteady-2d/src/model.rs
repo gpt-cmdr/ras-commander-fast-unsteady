@@ -5206,7 +5206,6 @@ impl VolumeTally {
     }
 
     /// Book `taken` ft³ of a withdrawing flow line as outflow, or only for the balance.
-    #[cfg(feature = "gpu-amg")]
     fn book_withdrawal(&mut self, taken: f64) {
         if self.book_withdrawals {
             self.flux_out += taken;

@@ -148,11 +148,13 @@ pub fn report() -> Value {
             "default": false,
             "description": fast_unsteady_2d::dw_substep::DIFFERENCE,
             "clocks": ["fixed", "courant"],
-            "scope": "One CPU direct DW area, theta 1. Supports SCS curve numbers and calibration regions.",
+            "scope": "One CPU direct DW area, theta 1. Supports SCS curve numbers, calibration regions and volume-limited external withdrawals.",
             "settings": [
                 fast_unsteady_2d::dw_substep::TOL_ENV,
                 fast_unsteady_2d::dw_substep::COUNT_ENV,
                 fast_unsteady_2d::dw_substep::RINGS_ENV,
+                fast_unsteady_2d::dw_substep::FRACTION_ENV,
+                fast_unsteady_2d::dw_substep::ESTIMATOR_ENV,
             ]
         },
         // Without it, a plan takes the keys it needs whose feature no comparison contradicts.
