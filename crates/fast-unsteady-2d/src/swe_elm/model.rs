@@ -195,12 +195,18 @@ pub(crate) fn results_with_pool(
     if let Some(refusal) = refused {
         return Err(format!("{}: {}", refusal.key, refusal.detail));
     }
-    // Opted-in mode-32 bridges: a single-mesh SWE-ELM plan whose structures are all bridges.
+    let inputs = fast_unsteady_bundle::capability::Admissions {
+        precipitation_hydrograph: switches.allow_swe_area_rain,
+        same_mesh_above_last_knot: switches.allow_swe_crest_extension,
+        internal_lines: switches.swe_gates.contains(Gate::InternalLine2d) && !local_inertia,
+        ..Default::default()
+    };
+    // Read the same inputs as the route so preconditions can reject unsupported combinations.
     let bridges = !local_inertia
         && switches.swe_gates.contains(Gate::Bridges2d)
         && !crate::bridge::refusal_details(bundle)?.is_empty();
     let mut model = if bridges {
-        Model::read_bridges(bundle, super::SWE_ELM, true)?
+        Model::read_bridges_admitting(bundle, super::SWE_ELM, true, inputs)?
     } else {
         Model::read_admitting(
             bundle,
@@ -210,12 +216,7 @@ pub(crate) fn results_with_pool(
                 super::SWE_ELM
             },
             switches.allow_swe_breach && !local_inertia,
-            fast_unsteady_bundle::capability::Admissions {
-                precipitation_hydrograph: switches.allow_swe_area_rain,
-                same_mesh_above_last_knot: switches.allow_swe_crest_extension,
-                internal_lines: switches.swe_gates.contains(Gate::InternalLine2d) && !local_inertia,
-                ..Default::default()
-            },
+            inputs,
             false,
         )?
     };

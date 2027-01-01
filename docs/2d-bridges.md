@@ -6,7 +6,8 @@ bridge inside one 2D flow area, modeled with the preprocessor's 1D rating-curve 
 Under the 6.6 rules, fixed-step diffusion wave needs the explicit opt-in
 `--allow-unqualified-feature geometry.2d_bridges`. This applies even when the plan selects
 6.6 by file version and every bridge is aligned. Under the 7.0 rules diffusion wave runs with
-a warning and SWE-ELM needs the opt-in. The engine reports these runs as unqualified.
+a warning unless the plan also has an [internal inflow](#bridges-with-an-internal-inflow).
+That combination and SWE-ELM require the bridge opt-in. The engine reports these runs as unqualified.
 Under 7.0, **no opt-in allows a cell on both sides**. A refusal names all failing bridges
 and gives the reason for each.
 
@@ -23,6 +24,12 @@ and gives the reason for each.
   overflow). Several areas, Courant stepping and SWE-LIA are refused. The GPU solvers run the
   bridges-only form ([GPU feature parity](gpu-feature-parity.md)); `gpu-amg-vram` refuses a bridge
   beside a same-mesh connection.
+- Under both rule sets, fixed-step diffusion wave can also take internal flow hydrographs.
+  Grant the bridge opt-in. The line (`bc.2d_internal_line`) runs with a warning. With
+  `--qualified-only`, give both `--allow-unqualified-feature geometry.2d_bridges` and
+  `--allow-unqualified-feature bc.2d_internal_line`. A failed read lists each invalid line
+  and its reason. SWE-ELM still refuses internal lines beside structures. An area precipitation
+  hydrograph can accompany admitted same-mesh connections only when there are no bridges.
 - Each bridge reads its footprint faces (`2DBR Faces`), approach samples (`2DBR US Cells`,
   `2DBR DS Cells`), deck cells (`2DBR Cells`), the ordered centerline from the `Conn  32`
   execution record, and the rating family at `Geometry/Structures/Property Tables/<area>,
@@ -55,6 +62,42 @@ Two qualification knobs, unset by default, replace the controller rules for a co
 `FAST_UNSTEADY_BRIDGE_LOOKUP=max|direct|max-direct` (the 7.0 default is `direct`, 6.6 has its own lookup, and `max` takes the
 largest of the free-flow headwater, the tailwater and the in-range submerged headwater) and
 `FAST_UNSTEADY_BRIDGE_PID=kp:ki:kd:smoothing:blend`.
+
+## Bridges with an internal inflow
+
+Both rule sets require `--allow-unqualified-feature geometry.2d_bridges` for this combination.
+The line runs with a warning unless `--qualified-only` is set. To grant both keys explicitly,
+use `--solver faer --threads 1 --follow-ras-exactly --allow-unqualified-feature geometry.2d_bridges
+--allow-unqualified-feature bc.2d_internal_line` with `--ruleset 6.6` or `--ruleset 7.0`.
+
+For this comparison we kept the seven aligned bridges and calibration region of public
+BaldEagleCrkMulti2D p05 (g03, u02), removed the four other connections, gate input and
+breaches, and added an internal line from (2036430, 344565) to (2036540, 344740) in
+NAD83 Pennsylvania North, US survey feet. Its flow rises linearly from 300 cfs at noon
+to 800 cfs at 13:00. The run covers 12:00–12:30 on 1 January 1999 with no area ramp,
+20 warm-up steps and a five-second diffusion-wave step. We ran HEC-RAS through RAS
+Commander on one core and release faer with Rust math on one thread on Windows.
+Each output interval had its own native run and matching engine run.
+
+All four comparisons had **242 datasets on each side** with matching names, shapes and
+types. The four cells received exactly the native inflow at every saved time. The flow
+column below gives the largest absolute flow difference graded by `harness/compare.py`,
+in a calibration-region perimeter series. Bridge Q is checked separately across the flow
+column of all seven Base Output `Structure Variables` tables.
+
+| HEC-RAS | Output | Native / faer (s) | Bitwise | Max ΔWSE (ft) | Max Δflow (cfs) | Max Δbridge Q (cfs) | WSE p99.99 (ft) | Volume gap (% inflow) |
+|---|---|---|---|---|---|---|---|---|
+| 6.6 | 60 s | 9 / 6.380 | 192/242 | 1.128723 | 0.111511 | 0.461914 | 0.00006104 | 3.177e-7 |
+| 7.0.2 | 60 s | 15 / 5.049 | 190/242 | 1.195435 | 0.088654 | 4.415664 | 0.00030518 | 3.152e-6 |
+| 6.6 | 5 s | 10 / 5.505 | 186/242 | 1.269104 | 2.329559 | 0.636230 | 0.00006104 | 3.177e-7 |
+| 7.0.2 | 5 s | 9 / 4.552 | 188/242 | 1.241943 | 2.503540 | 4.444875 | 0.00036621 | 3.152e-6 |
+
+**None meets strict L2.** In each comparison 99.98382% of physical cells stayed within
+0.01 ft (4 of 24,718 exceeded it). The worst cell oscillates in both native runs at
+five-second output. The 31 one-minute rows meet [L2-settled](settled-parity.md).
+The 361 five-second rows also show three wet/dry disagreements beyond tolerance per
+run and maximum relative flow errors of 0.4622% and 2.4085%, above the 0.1% limit.
+The five-second runs therefore fail even the settled comparison.
 
 ## The HEC-RAS 6.6 rules
 

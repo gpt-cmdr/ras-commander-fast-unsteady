@@ -1415,7 +1415,9 @@ impl Model {
         Self::read_bridges_admitting(bundle, equation, with_drag, Admissions::default())
     }
 
-    /// [`Self::read_bridges`] with the caller's admissions for the same-mesh connections.
+    /// [`Self::read_bridges`] with the same input admissions as a standalone computed start.
+    /// Bridge mode skips pool and two-mesh readers. Same-mesh links still use their own
+    /// precheck and crest policy. The same-mesh precipitation exception excludes bridges.
     pub(crate) fn read_bridges_admitting(
         bundle: &Bundle,
         equation: &str,

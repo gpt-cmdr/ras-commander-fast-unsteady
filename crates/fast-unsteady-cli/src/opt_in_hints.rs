@@ -30,6 +30,8 @@ pub struct Probe {
     pub refused: Vec<(String, String)>,
     /// Keys of supported features.
     pub supported: BTreeSet<String>,
+    /// A route build failed after its prechecks passed.
+    pub model_rejected: bool,
 }
 
 impl Probe {
@@ -141,7 +143,7 @@ pub fn find(
     // absence must not credit the opt-in that let the probe reach the reader.
     let unresolved = |probe: &Probe| {
         let mut keys = probe.refused_keys();
-        if keys.contains(fast_unsteady_2d::route::MODEL_REJECTED) {
+        if probe.model_rejected {
             keys.extend(
                 refused_now
                     .iter()
@@ -156,7 +158,12 @@ pub fn find(
     if admitted.is_empty() {
         return Ok(None);
     }
-    let admits_all = |p: &Probe| unresolved(p).is_disjoint(&admitted);
+    // Dropping a key can bring back a precheck with the very same name as
+    // the model rejection. Do not stop short of the reader in that case.
+    let admits_all = |p: &Probe| {
+        (!all.model_rejected || p.model_rejected || p.refused.is_empty())
+            && unresolved(p).is_disjoint(&admitted)
+    };
     // The keys the opted-in report shows as used, and keys named like a refusal.
     let mut set: BTreeSet<OptIn<'_>> = every
         .iter()
@@ -308,6 +315,7 @@ mod tests {
         fn probe(&self, keys: &[&str], ruleset: bool) -> Probe {
             let on = |k: &str| keys.contains(&k);
             Probe {
+                model_rejected: false,
                 refused: self
                     .refusals
                     .iter()
@@ -441,6 +449,35 @@ mod tests {
                 .unwrap()
                 .ends_with("still refused: plan.theta_warmup")
         );
+    }
+
+    #[test]
+    fn a_gate_and_its_reader_can_refuse_with_the_same_key() {
+        let bridge = "geometry.2d_bridges";
+        let line = "bc.2d_internal_line";
+        let marker = "geometry.structures";
+        let trial = |keys: &[&str]| {
+            let mut p = Probe::default();
+            if keys.contains(&bridge) && keys.contains(&line) {
+                p.model_rejected = true;
+                p.refused.push((line.into(), "withdrawal".into()));
+            } else {
+                for key in [marker, bridge, line] {
+                    if !keys.contains(&key) {
+                        p.refused.push((key.into(), "precheck".into()));
+                    }
+                }
+            }
+            p
+        };
+        let hints = find(&trial(&[]), &[bridge, line, "unused"], false, |keys, _| {
+            Ok(trial(keys))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(hints.keys, [bridge, line]);
+        assert!(!hints.admits.contains_key(marker));
+        assert_eq!(hints.remaining, [(line.into(), "withdrawal".into())]);
     }
 
     /// The rule-set flag is offered when it admits a refusal, and only then.

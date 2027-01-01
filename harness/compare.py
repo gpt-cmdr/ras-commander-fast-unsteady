@@ -89,7 +89,8 @@ def _volatile(name: str) -> bool:
 
 BOUNDARY_GROUP = "/Boundary Conditions/"
 # The datasets HEC-RAS writes for a boundary line are its name plus one of these.
-BOUNDARY_SUFFIXES = {" - Stage per Face": "wse", " - Flow per Face": "face flow"}
+BOUNDARY_SUFFIXES = {" - Stage per Face": "wse", " - Flow per Face": "face flow",
+                     " - Flow per Cell": "flow"}
 BOUNDARY_TABLE = "boundary table"  # the line's own table, graded column by column
 BOUNDARY_COLUMNS = {"Stage": "wse", "Flow": "flow"}
 # The other groups whose datasets carry a name the user chose. They hold tables of mixed quantities.
