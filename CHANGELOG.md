@@ -7,6 +7,248 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 Entries for the next release are one file per pull request in [changelog.d](changelog.d/README.md).
 
+## [0.7.2] - 2027-01-01
+
+This is the first release with Windows executables signed by **CLB Engineering Corporation** (#81).
+You can now compare all five solvers before a run, follow each phase of a solve and stream selected
+2D time series to disk. The release also expands support for 2D bridges and reports conflicting
+connections before solving.
+
+### Report all 2D bridge deck conflicts before solving
+
+Both rule sets now refuse a bridge deck cell shared with an internal flow
+hydrograph, a weir-equation connection, or a gated or culverted connection,
+including remote opening cells. `capabilities --all-solvers` and `solve`
+list the area, zero-based cells, bridges and sources together. Approach-only
+inflows, shared decks with distinct faces and pure 2D overflow remain allowed.
+
+### Internal inflows beside 2D bridges
+
+- Fixed-step diffusion wave now applies internal flow hydrographs alongside mode-32 bridges
+  under the 6.6 and 7.0 rules. Both require the bridge opt-in for this combination. The
+  public comparison matched cell inflows but exceeded water level and flow tolerances.
+- An internal inflow line may leave a cell and cross it again. Diffusion wave and SWE-ELM
+  add each crossing's share of the flow to the cell and keep a column per crossing in the
+  Base Output and DSS hydrograph blocks. Both rule sets report individual shares as
+  HEC-RAS 7.0.2 does. Native 6.6 repeats the cell total in each column.
+- If the 2D model cannot be built, the CLI reports the stopping feature and keeps independent
+  refusals. A single boundary-condition refusal lists all invalid internal lines, including
+  withdrawals and incomplete cell coverage.
+
+### 2D initial conditions and zero inflow
+
+- On a fresh diffusion-wave start with an inflow hydrograph, an initial pool or stage boundary
+  no longer produces normal-depth outflow before the first step. The initial pool sets the
+  minimum ghost-cell water surface. For standalone pools without a ramp, the starting
+  differences include the first warm-up step.
+- Diffusion-wave output records positive zero for a still inflow line's velocity and its face
+  flows on skipped dry steps. Dry faces on a flowing line keep their signed zeros. The solver's
+  discharge is unchanged.
+- Before the first sweep, fresh SWE-ELM runs report 100% active cells and mark both iteration
+  maxima as unset (`-1`), as diffusion wave already does.
+
+### Same-cell culverts and connection diagnostics
+
+- The experimental same-mesh route accepts barrel ends on either side of the connection
+  under the 6.6 and 7.0 rules. A barrel with both ends in one cell carries no water.
+  The solve names it in stderr and the JSON warnings. Crossing barrels and weir flow continue.
+- `capabilities` and `solve` report failing same-mesh connections and culvert groups together.
+  Cells beyond both sides and inverts below the bed still stop the run before output.
+  See [culvert groups](docs/same-mesh-connections.md#culvert-groups).
+
+### Hybrid GPU CPU-delegation telemetry and pre-run route thread limits
+
+- Added backwards-compatible `execution_backend` (`"cpu"`, `"cpu_delegated"`, `"hybrid"`, `"gpu"`,
+  or `null` for `--placeholder`), `device_note`, and `gpu_delegation` (`reason`, `gpu_solves`,
+  `cpu_delegated_solves`, `min_n`, `max_delegated_n`) top-level fields to `fast-unsteady-solve/v1`
+  JSON receipts (and mirrored `execution_backend`, `delegated_to_cpu_reason`, `max_delegated_n`,
+  and `device_note` inside `engine_report.gpu_amg`), while keeping `"device": null` when no GPU
+  solve ran. Callers can now distinguish hybrid `gpu-amg` runs whose active systems all fell below
+  `min_n` (4,096 by default) from CPU-only solvers and GPU-executed runs.
+- Tracked `max_delegated_n` in `fast-unsteady-gpu-dw-cuda` `GpuAmgStats` for delegated CPU AMG
+  solves.
+- Added additive `route`, `threading` (`"single"`, `"multi"`, `"device"`, or `null` when refused),
+  and `max_threads` (`1`, `4` for standalone 2D diffusion wave below 10,000 physical cells, or
+  `null`) fields to every solver row in `fast-unsteady capabilities --all-solvers`
+  (`fast-unsteady-solver-matrix/v1`) and to supported single-solver `capabilities` reports, so UIs
+  know beforehand when a plan's route (1D FD, 1D FV, or coupled 1D+2D diffusion wave) ignores
+  `--threads N > 1`.
+- Aligned `solve` receipt `threads` reporting for 1D FD, 1D FV, and coupled/small-mesh `faer` runs
+  with the actual thread count executed and advertised by `capabilities`.
+- Advertised `route_threading`, `hybrid_gpu_min_n_default`, and the new `benchmark_primitives`
+  capability flags (`solve_execution_backend`, `solve_device_note`, `solve_gpu_delegation`,
+  `solver_matrix_threading`) in `fast-unsteady describe`.
+
+### Fixed-step area rainfall
+
+- Preserve five-minute rainfall rates and timing when a long dry tail makes
+  evenly spaced elapsed-day timestamps look irregular after rounding.
+
+### Stream FIM time series during the solve
+
+Both `fim-slim-full-geom` and `fim-slim` now write selected 2D series directly to disk in
+16-row bands on every mesh. The recorder skips dropped arrays and keeps face velocity as
+a fallback when face flow is absent. The receipt adds `fim_slim.streaming`. Compression
+level 0 keeps the tiles without filters.
+
+`fim-slim-full-geom` preserves the complete plan geometry and event conditions and now
+supports `--in-place` on a working copy. No intermediate full result is needed.
+
+### 1D warm-up and bridge rating warnings
+
+- Improve HEC-RAS 6.6 calculated starts by matching the rounding of integer powers in the
+  lateral warm-up weight and approximating the native width calculation for circular lateral
+  culverts.
+- Use the same initial lateral exchange for calculated and oracle profiles during HEC-RAS 6.6
+  warm-up. Changes in the entered flow along a reach no longer act as spill in oracle runs.
+- Report bridge and culvert rating extrapolations by structure, with separate counts for trial
+  lookups and accepted states. In-range runs omit the warning.
+
+### Phased, never-silent progress reporting (`--progress`)
+
+- Added a backwards-compatible `"phase"` field (`"read"`, `"setup"`, `"solve"`, `"write"`) to every
+  `fast-unsteady-progress/v1` JSON line emitted by `fast-unsteady solve --progress` across all
+  routes (1D FD, 1D FV, 2D DW, 2D SWE-ELM / SWE-LIA, and coupled 1D/2D) and all five solvers
+  (`mkl`, `faer`, `amg`, `gpu-amg`, `gpu-amg-vram`), emitting immediately at every phase
+  transition and guaranteeing a 1 Hz stderr heartbeat in every phase (including large bundle/mesh
+  reads, solver and CUDA/VRAM initialization, warm-up, long individual time steps, and HDF5 writes)
+  with zero thread spawn or overhead when `--progress` is off and bit-for-bit identical output HDF5
+  files.
+- Marked warm-up under `"phase": "setup"` with additive `"warmup": true` while holding plan
+  stepping fields (`steps`, `sim_hours`, `step_seconds`) at `0` so progress bars never jump
+  backward when `"solve"` starts.
+- Added lock-free chunk/dataset write tracking in `fast-unsteady-h5` to emit exact additive
+  `"write_fraction"` (`0.0..=1.0`) during `"phase": "write"` once work units are known (omitted
+  outside `"write"` or when unavailable), finishing the stream with `"done": true` once output
+  writing completes and tearing down cleanly without `"done": true` on refused or failed runs.
+- Advertised `"progress_phases": ["read", "setup", "solve", "write"]` and
+  `"progress_heartbeat": true` in `fast-unsteady describe` (both top-level and under
+  `benchmark_primitives`) for GUI feature detection without version checks.
+
+### The Windows program is signed
+
+- `fast-unsteady.exe` in both Windows archives is signed by CLB Engineering Corporation. Windows can still warn about a new
+  version until enough people have used it. The oneMKL DLLs keep Intel's signature.
+
+### 2D bridges under the HEC-RAS 6.6 rules
+
+- Fixed-step diffusion wave now runs mode-32 bridges under `--ruleset 6.6` with
+  `--allow-unqualified-feature geometry.2d_bridges`. It uses the 6.6 drag controller, footprint
+  and output timing. A shared cell keeps its weight in each approach section and triggers a
+  warning. Under 7.0 every overlap still stops the run with the bridge name and all shared IDs.
+  The route remains experimental. Against native 6.6, the 72-hour single-face and shared-cell
+  trials passed L2. The aligned trial exceeded 0.01 ft at 13 of 24,718 cells.
+- An authored centerline can span more than its snapped faces, including a single face.
+  The reader uses the stored 6.6 tables or derives the layout from a 6.4.1 file for the
+  requested rules. The original 6.4.1 bridge method differs from both supported rule sets.
+- The 6.6 rules preserve missing or crossed low chords and accept a verified end turn
+  outside the drag footprint. Discharge and face reporting keep the full chain. The 7.0
+  rules refuse these cases. Chord errors list all affected cells.
+- A 6.6 execution sidecar can list bridges and same-mesh connections in either order,
+  including connections with culverts. Unknown connection types stop the run by name.
+  The 6.6 output includes each barrel in its segment and writes three culvert columns.
+  Rust callers constructing `MeshLinkGeometry` now supply `culvert_velocities`.
+  A shorter bridge chain must match the authored line and mesh, preserving wide decks.
+- A single diagnostic lists all bridges that fail validation and the reason for each.
+  See the [public native comparisons](docs/2d-bridges.md#native-bridge-comparisons).
+
+### Clearer solver and execution sidecar diagnostics
+
+When a plan needs several opt-ins, `capabilities` and `capabilities --all-solvers`
+show the model reader's rejection if the grants still leave the model unreadable.
+The matrix lists only the grants needed to run a supported plan. Full GPU now
+shows the diffusion-wave opt-in separately from host availability and explains
+why 1D and coupled plans require another solver.
+
+A short ID mismatch names the execution sidecar to replace by re-preparing
+the plan in HEC-RAS. It also explains when a sibling plan's file can be reused.
+
+### 2D bridges in HEC-RAS 6.6 and 6.4.1 files
+
+- Under `--ruleset 7.0`, a plan with bridges inside a 2D area can now run from a file prepared
+  by HEC-RAS 6.6 or 6.4.1. When `2DBR *` tables are missing, the reader derives them from the
+  mesh and the `.x##` execution file. In a [public comparison](docs/2d-bridges.md#files-of-hec-ras-66-and-641),
+  the derived tables matched HEC-RAS 7.0.2 and removing all six tables left a 72-hour solve
+  bitwise unchanged.
+- The reader explains why it refuses unsupported geometry. The 7.0 rules reject a cell on
+  both sides of a bridge. The 6.6 rules handle this case as described above. A 6.4.1 file
+  with a land-cover calibration region still fails the land-cover table check.
+
+### Solver coverage and two experimental CPU options
+
+[Solver coverage](docs/solver-coverage.md) lists the five Desktop solvers by plan type,
+rule set and accuracy evidence. Standalone 1D finite volume can use faer with a downstream
+stage hydrograph under `--allow-unqualified-feature solver.faer_fv_stage`. Standalone 2D
+SWE-ELM can use CPU multigrid under `--allow-unqualified-feature solver.amg_swe_elm`.
+Both remain unqualified. Earlier SWE-ELM comparisons with multigrid missed L2.
+
+`capabilities` now reports the resident GPU refusal for 6.6 SWE-ELM even when the rule set
+waiver is given. The 7.0 SWE-ELM same-mesh breach documentation identifies the CUDA plugin
+extension needed to run with changing crests.
+
+### Percent impervious alone on dry HEC-RAS 6.6 plans
+
+Under the HEC-RAS 6.6 rules, a 2D diffusion-wave plan with a percent-impervious layer,
+no infiltration layer and no precipitation now runs by default with fixed or Courant steps.
+The layer has no effect without rain. In a
+[public comparison](docs/2d-infiltration.md#percent-impervious-without-a-loss-layer),
+HEC-RAS 6.6 wrote bitwise identical results with and without the layer, and the engine reached
+L2 in both cases. SWE-ELM under the 6.6 rules still refuses this form.
+
+### Uniform benchmark primitives across all solver routes
+
+- Added uniform additive benchmark fields to every `fast-unsteady solve` JSON report across all
+  routes (1D FD, 1D FV, 2D DW, 2D SWE-ELM / SWE-LIA, coupled 1D/2D, placeholder, and Mode 2)
+  without changing existing `0.7.0`/`0.7.1` report fields: `timings` (`read_s`, `setup_s`,
+  `solve_s`, `write_s`, independently measured end-to-end `total_s`; unmeasured phases are `null`,
+  never `0.0`), `memory` (`peak_rss_bytes` via cross-platform OS/procfs APIs, `peak_device_bytes`
+  for CUDA runs or `null` on CPU), `threads`, `device`, and `truncated_hours`.
+- Extended stderr-only progress reporting (`--progress` emitting `fast-unsteady-progress/v1` JSON
+  lines and `FAST_UNSTEADY_PROGRESS=1` emitting `[progress]` heartbeats) to all routes, and
+  advertised `progress_routes` and `benchmark_primitives` in `fast-unsteady describe` for GUI
+  feature detection.
+- Added the supported `--stop-after-hours <HOURS>` CLI flag across all routes with strict
+  validation (exit 2 on `<= 0`, `NaN`, or `Inf`), fail-closed refusal when the requested duration
+  exceeds the plan simulation window (exit 3, `run.stop_after_hours_exceeds_window`), clean early
+  termination writing a valid HDF marked `unqualified` (`run.truncated_window`), and backwards-compatible
+  `FAST_UNSTEADY_STOP_AFTER_HOURS` fallback (CLI flag takes precedence).
+
+### Compare all five solvers in one capability check
+
+`fast-unsteady capabilities PLAN_HDF --all-solvers` opens the bundle once and reports
+each solver's support, qualification, availability, opt-in keys, warnings, refusals
+and individual exit code. The [solver matrix](docs/all-solvers.md) recommends an
+available solver with a short hint based on the plan and host, or returns `null`.
+Exit 0 means at least one solver can run here, including with the listed opt-ins.
+Exit 3 still returns the matrix when no solver can run here.
+
+### Clearer diagnostics for rejected 2D models and shared execution files
+
+- When a 2D model build returns the generic `route.model_rejected` key, `capabilities` and `solve`
+  show the reader's reason and omit provisional refusals for features such as structures and
+  calibration regions. Independent refusals still appear. Build errors with specific keys such as
+  `geometry.sa_2d_crest_below_cells` keep their existing diagnostics. Both commands still exit
+  with code 3 and `solve` writes no output.
+- A mismatched plan short ID in the execution sidecar (`.x##`) now names both plans. If `--x` selects
+  a different geometry suffix, the message suggests correcting or removing the override. For a shared
+  file, it explains how preparing another plan can overwrite it. Reuse with `--x-from-sibling-plan`
+  requires the geometry and schematic checks to pass and marks the run unqualified.
+  The default validation failure still exits with code 2.
+
+### Diffusion wave: `strict_volume` post-solve check and Fenchel gate conservation fixes
+
+- `FAST_UNSTEADY_STRICT_VOLUME=1` no longer retains HEC-RAS's pre-solve pass-0 acceptance in the
+  full-mesh (`dw.rs`) or local partial-grid (`dw_partial.rs`) diffusion-wave loops, so pass-0
+  overshoots across dry-bed subgrid troughs that exceed `volume_tolerance` are re-tested and
+  iterated post-solve across all cells. It also keeps the experimental Fenchel outer gate closed so
+  outer polish passes are not skipped under strict volume checking. Default HEC-RAS parity is
+  unchanged.
+- `FAST_UNSTEADY_2D_FENCHEL_GATE=1` no longer applies the G1 first-solve skip on steps with a
+  nonzero residual (which discarded gentle inflows across steps), and G2 now requires
+  `limits.is_empty()` so volume-limited withdrawals are always re-evaluated on outer iteration 2.
+  Zero-residual steps still exit without a solve, and G2 outer-iteration skipping on plain steps
+  remains intact.
+
 ## [0.7.1] - 2026-12-31
 
 ### Units in the comparison report

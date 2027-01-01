@@ -4,7 +4,7 @@
 
 ![status: experimental](https://img.shields.io/badge/status-experimental-orange)
 ![mode: opt-in only](https://img.shields.io/badge/mode-opt--in%20only-blue)
-![version: 0.7.1](https://img.shields.io/badge/version-0.7.1-blue)
+![version: 0.7.2](https://img.shields.io/badge/version-0.7.2-blue)
 ![license: MIT](https://img.shields.io/badge/license-MIT-green)
 
 An **experimental, opt-in** Rust unsteady-flow engine for RAS Commander. Native HEC-RAS remains the
@@ -30,7 +30,7 @@ Commander's `Hdf*` readers open its output like a native run.
 The L1 levels in this README were measured with Windows builds against HEC-RAS 7.0.2 at one core.
 They do not carry over to a Linux build; see [Linear solvers](#linear-solvers).
 
-| Engine | Status in 0.7.1 |
+| Engine | Status in 0.7.2 |
 |---|---|
 | 1D finite difference | Qualified plan classes, whole-file bitwise (L1) on the published examples |
 | 1D finite volume | Qualified plan classes, L1 or L2 (see [equivalence](equivalence/README.md)) |
@@ -92,7 +92,7 @@ Download the archive for your platform from the GitHub Release. Each archive hol
 `fast-unsteady` executable, the oneMKL runtime it needs, `LICENSE`, `THIRD_PARTY_NOTICES.md` and
 the Intel license texts. Keep the files together in one folder.
 
-From the release after 0.7.1, `fast-unsteady.exe` is signed. Windows names the publisher **CLB Engineering Corporation**, and
+Starting with 0.7.2, `fast-unsteady.exe` is signed. Windows names the publisher **CLB Engineering Corporation**, and
 can still warn about a new version until enough people have used it.
 
 Release archives are large (several hundred MB unpacked) because they include the oneMKL runtime.
