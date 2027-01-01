@@ -5,18 +5,60 @@ with a short output interval these series are far larger than the model. A 7-day
 output has 10,081 rows. On a mesh of about 290,000 cells and 590,000 faces, `Water Surface`,
 `Face Velocity`, `Face Flow` and cumulative precipitation are about 50 GiB of `f32` values.
 
-Before this change, the engine kept every row in memory until the end of the solve. It then copied
-the rows again into the HDF5 image it encodes, so the peak was about twice the series. Memory grew
-as `O(T * N)`: `T` output rows by `N` cells or faces.
+The solver can stage these rows while it runs. The `full` profile uses native row chunks on
+large meshes. The two FIM profiles use time bands on every mesh. Both paths publish a finished
+HDF5 file atomically and discard an incomplete stage if the solve fails.
 
-With streaming, each finished row of a large series is compressed and written to the output file
-while the solve runs, and then dropped from memory. Output memory is `O(K * N)`, where `K` is the
-few rows in flight. It no longer depends on `T`. The file holds the same objects, values and
-attributes as a file written at the end.
+## FIM profiles
 
-## When series are streamed
+```text
+fast-unsteady solve Channel.p01.tmp.hdf --out map.hdf --output-profile fim-slim-full-geom
+```
 
-Streaming is on with no option to set. It applies when all of the following hold:
+Use `fim-slim-full-geom` for a self-contained file. The stage copies the plan's stored geometry
+and event chunks verbatim. The writer records linked inflows, preserves the plan's root
+attributes (including `Projection`, `File Type`, `File Version` and `Units System`), and writes
+the selected results directly into the same file. There is no intermediate full result,
+external link, virtual dataset or external storage. The smaller `fim-slim` uses the same result
+writer with minimal embedded geometry or the validated `--shared-geometry` link.
+
+The recorder selects series before collecting values. It keeps `Water Surface`, `Face Flow`
+(or `Face Velocity` on a mesh without flow), cumulative precipitation and excess depths, and
+`Depth` wherever available. Repeat `--extra-series NAME` to keep additional datasets the plan
+produces. An omitted output array takes no row buffer. Calculations used by the solver, face
+flow, diagnostics and summaries still run.
+
+1. Each kept series has one reusable band of 16 rows on the staging thread. The solver sends
+   completed rows through a bounded queue. When a GPU output ring moves recording to another
+   thread, the sink and the series cursors travel with it. Written warm-up rows precede the
+   main rows in the same bands.
+2. On a full band or the final partial band, the writer replaces dry water surfaces at or below
+   the cell minimum with the exact minimum elevation and nonpositive depths with positive zero.
+   Optional `--slim-quantize FT` runs before compression. It leaves dry values exact.
+3. The writer splits each band into tiles up to 16,384 columns wide and uses the same shuffle
+   and deflate encoder as in-memory slimming. Defaults are 16 × 16,384 and level 4. A dimension
+   shorter than a tile reduces the chunk size. Otherwise edge tiles are padded to the same
+   shape. Level 0 writes tiles without either filter.
+4. The stage appends each small batch of encoded tiles immediately and retains only their
+   offsets and sizes. It validates the final shape, filters, generation and complete row
+   sequence before publication. Summaries use the same in-memory rules as before, with up to
+   two rows per chunk and deflate capped at 4. The time-of-extremum row stays exact.
+
+For a series of width `N`, the band holds at most `16 × N` binary32 values, or `64 × N` bytes.
+The solver and queue hold a bounded number of individual rows. The codec uses bounded tile
+scratch. Chunk indexes grow with the tile count, and time axes, boundary records and step
+diagnostics still grow with the run length. The bound applies to mesh time-series values.
+It does not describe total process memory.
+
+The JSON receipt reports `fim_slim.streaming` when the writer actually streamed series.
+`fim_slim` also lists kept and dropped paths, fallback meshes, geometry mode, chunk and filter
+settings, dry and quantized value counts, maximum quantization error and rechunked dataset
+counts. `hdf_staging.streamed_rows` counts rows across series and `row_chunks` counts tiles.
+See [output profiles](output-and-ensembles.md) for staging and in-place publication.
+
+## When native full series are streamed
+
+The following conditions apply to the `full` profile.
 
 - The run writes full output (not a compact profile such as `--envelope-only`) of a 2D plan with
   at least 50,000 physical cells. This is the condition under which the writer opens its staging
@@ -37,10 +79,10 @@ narrower than 50,000 values, cell velocity, eddy viscosity, boundary-line series
 computation-block and DSS-block series, and all summaries. Each output decides once per series, at
 its first base row. A file can therefore hold both streamed and in-memory series.
 
-**SWE-ELM, SWE-LIA and the coupled SWE engine do not stream yet.** They have their own row
-recorders and keep the whole series in memory. The 1D engines write no 2D series.
+For native full output, SWE-ELM, SWE-LIA and coupled SWE keep their own rows in memory.
+The 1D engines write no 2D series.
 
-## How it works
+## How native full streaming works
 
 1. **Reserving.** An area output built inside a staged solve (`fast_unsteady_h5::stage::is_active`)
    reserves one row, not every row of the run, for each series at least 50,000 values wide.
@@ -89,7 +131,7 @@ The output file appears under its name only when it is complete:
 - A streamed series whose row changes width stops the solve with an error.
 - An I/O error on the staging thread is returned when the file is finished.
 
-## Memory
+## Native full memory
 
 On the solve thread, a streamed series holds no values between rows, in a field of about one row.
 The staging thread holds the chunk index: one entry per row and series, under 100 bytes each. At
@@ -127,7 +169,7 @@ copy in the results tree. The saving grows with the number of output rows. At 10
 two series would take about 10 GiB, or 16 GiB counting the copy. A 1-hour window gave
 byte-identical files as well.
 
-## What stays the same
+## Native full layout
 
 - **Values and layout.** Dataset paths, `f32` type, shapes, unlimited time axis, native one-row
   chunks, deflate level 1 and attributes are those of the in-memory path. The stored chunk bytes
@@ -142,6 +184,13 @@ byte-identical files as well.
 
 ## Tests
 
+- `fast-unsteady-h5` `stage::tests::slim` compares stored chunks, decoded bits, filters and
+  counters with the in-memory writer for 1, 17, 32 and 35 rows spanning multiple spatial
+  chunks. The band allocation remains 262,256 floats for a 16,391-column series at both
+  16 and 160 rows. A gap prevents publication.
+- The CLI's `streaming_slim` tests compare a synthetic US Customary channel with full output
+  and in-memory slimming, including the plan objects, extras, truncated output, warm-up rows,
+  progress reporting, local staging and in-place replacement.
 - `fast-unsteady-2d` `model::stream_tests` records synthetic outputs with no stage and inside a
   stage. It checks the two files bitwise: every object, every attribute, every value and every
   stored chunk. It covers 1, 2, 3 and 7 rows; the 50,000-value boundary; narrow cell series beside

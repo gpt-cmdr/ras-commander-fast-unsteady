@@ -802,47 +802,74 @@ pub fn add_eddy_viscosity_zeros(
     cells: usize,
     faces: usize,
 ) -> Result<(), String> {
-    let root = format!("{BASE_TS}/2D Flow Areas/{area}");
-    let size = |columns: usize| {
-        rows.checked_mul(columns)
+    let zeros = |width| {
+        rows.checked_mul(width)
+            .map(|n| vec![0.0; n])
             .ok_or_else(|| format!("{area}: eddy viscosity size overflows"))
     };
+    let face = zeros(faces)?;
+    let cell = zeros(cells)?;
+    add_eddy_viscosity_series(
+        tree,
+        area,
+        rows,
+        cells,
+        faces,
+        [(&face).into(), (&cell).into(), (&cell).into()],
+    )
+}
+
+/// The three zero fields may also be staged or dropped by a slim recorder.
+pub fn add_eddy_viscosity_series(
+    tree: &mut ResultsTree,
+    area: &str,
+    rows: usize,
+    cells: usize,
+    faces: usize,
+    [face, x, y]: [SeriesValues<'_>; 3],
+) -> Result<(), String> {
+    if !face.has_shape(rows, faces) || !x.has_shape(rows, cells) || !y.has_shape(rows, cells) {
+        return Err(format!("{area}: incorrect eddy viscosity size"));
+    }
+    let root = format!("{BASE_TS}/2D Flow Areas/{area}");
     let mut face_attrs = spatial_attrs("Eddy Viscosity", "Faces", "Scalar", "ft^2/s");
     face_attrs.push(attr_f32("Maximum Value of Data Set", f32::NAN));
-    tree.datasets.push(f32_dataset(
-        &format!("{root}/Face Eddy Viscosity"),
-        &[rows as u64, faces as u64],
-        &vec![0.0; size(faces)?],
+    face.push(
+        tree,
+        format!("{root}/Face Eddy Viscosity"),
+        rows,
+        faces,
         face_attrs,
-    ));
-    for (axis, index) in [("X", 1), ("Y", 2)] {
+    );
+    for (axis, index, values) in [("X", 1, x), ("Y", 2, y)] {
         let name = format!("Eddy Viscosity {axis}");
         let mut attrs = spatial_attrs(&name, "Cells", "Scalar", "ft^2/s");
         attrs.push(attr_str("Group", "Cell Eddy Viscosity"));
         attrs.push(attr_i32("Index", index));
         attrs.push(attr_f32("Maximum Value of Data Set", f32::NAN));
-        tree.datasets.push(f32_dataset(
-            &format!("{root}/Cell Eddy Viscosity - Eddy Viscosity {axis}"),
-            &[rows as u64, cells as u64],
-            &vec![0.0; size(cells)?],
+        values.push(
+            tree,
+            format!("{root}/Cell Eddy Viscosity - Eddy Viscosity {axis}"),
+            rows,
+            cells,
             attrs,
-        ));
+        );
     }
     Ok(())
 }
 
 /// Append `Cell Velocity - Velocity X` and `- Velocity Y` (ft/s, base-output rows by all cells)
 /// in the native 7.0.2 attribute set.
-pub fn add_cell_velocity(
+pub fn add_cell_velocity<'a>(
     tree: &mut ResultsTree,
     area: &str,
     rows: usize,
     cells: usize,
-    x: &[f32],
-    y: &[f32],
+    x: impl Into<SeriesValues<'a>>,
+    y: impl Into<SeriesValues<'a>>,
 ) -> Result<(), String> {
-    for (axis, index, values) in [("X", 1, x), ("Y", 2, y)] {
-        if rows.checked_mul(cells) != Some(values.len()) {
+    for (axis, index, values) in [("X", 1, x.into()), ("Y", 2, y.into())] {
+        if !values.has_shape(rows, cells) {
             return Err(format!("{area}: incorrect Cell Velocity {axis} size"));
         }
         let name = format!("Velocity {axis}");
@@ -850,12 +877,13 @@ pub fn add_cell_velocity(
         attrs.push(attr_str("Group", "Cell Velocity"));
         attrs.push(attr_i32("Index", index));
         attrs.push(attr_f32("Maximum Value of Data Set", f32::NAN));
-        tree.datasets.push(f32_dataset(
-            &format!("{BASE_TS}/2D Flow Areas/{area}/Cell Velocity - {name}"),
-            &[rows as u64, cells as u64],
-            values,
+        values.push(
+            tree,
+            format!("{BASE_TS}/2D Flow Areas/{area}/Cell Velocity - {name}"),
+            rows,
+            cells,
             attrs,
-        ));
+        );
     }
     Ok(())
 }

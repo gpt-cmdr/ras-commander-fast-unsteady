@@ -667,7 +667,6 @@ fn preflight(req: &Request, pool: &Arc<Pool>) -> Result<(), String> {
         .is_none_or(|p| p == "full");
     let in_place = req.rest.iter().any(|flag| flag == "--in-place");
     let pack = req.campaign_pack.is_some();
-    crate::check_output_policy(full, in_place, pack, false)?;
     if in_place {
         return Err("solve-ensemble assigns its own outputs and cannot use --in-place".into());
     }
@@ -692,7 +691,7 @@ fn preflight(req: &Request, pool: &Arc<Pool>) -> Result<(), String> {
             Err(e) => return Err(format!("{plan}: {e}")),
         };
         let si = UnitSystem::of(&bundle.summary.units_system) == Some(UnitSystem::Si);
-        crate::check_output_policy(full, in_place, pack, si)?;
+        crate::check_output_policy(full, pack, si)?;
         opened.push((plan, bundle));
     }
     let Some((first, mesh)) = opened.first() else {
