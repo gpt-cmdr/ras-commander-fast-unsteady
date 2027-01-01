@@ -333,12 +333,21 @@ impl Tally {
 }
 
 pub(crate) struct RegionRun<'a> {
+    refined: bool,
     geometry: &'a CalibrationRegions,
     tallies: Vec<Tally>,
     output: RegionOutput,
 }
 
 impl<'a> RegionRun<'a> {
+    pub(super) fn seed_refinement(&self, coarse: &[f64], scratch: &mut [f64]) {
+        for region in &self.geometry.regions {
+            for &(face, _) in &region.faces {
+                scratch[face] = coarse[face];
+            }
+        }
+    }
+
     /// Start the tally, and the engines' tracking of the stage of their last cell-volume
     /// evaluation, at the initial state of the runs.
     ///
@@ -389,6 +398,7 @@ impl<'a> RegionRun<'a> {
     pub(crate) fn start(geometry: &'a CalibrationRegions) -> Self {
         Self {
             geometry,
+            refined: false,
             tallies: geometry.regions.iter().map(|_| Tally::default()).collect(),
             output: RegionOutput {
                 count: geometry.regions.len(),
@@ -447,6 +457,7 @@ impl<'a> RegionRun<'a> {
         hours: f64,
         volumes: Option<Vec<[f64; 3]>>,
     ) {
+        self.refined = volumes.is_some();
         let Some(volumes) = volumes else {
             self.step(runs, hours);
             return;
@@ -539,10 +550,16 @@ impl<'a> RegionRun<'a> {
     /// Write one row of block `slot` (0 Base Output, 1 DSS Hydrograph Output) at the clock
     /// `hours`.
     pub(super) fn write(&mut self, slot: usize, hours: f64, runs: &[AreaRun<'_>]) {
+        let refined = self.refined;
         self.write_rows(slot, hours, |region, tally| {
             let run = &runs[region.area];
             let stage = &run.state.stage;
-            let volume_stage = run.engine.volume_stage().unwrap_or(stage);
+            // The refined balance is evaluated at the accepted stage itself.
+            let volume_stage = if refined {
+                stage
+            } else {
+                run.engine.volume_stage().unwrap_or(stage)
+            };
             let beds = run.engine.beds();
             let table_stage = |cell, z| beds.stored_stage(cell, z);
             statistics(

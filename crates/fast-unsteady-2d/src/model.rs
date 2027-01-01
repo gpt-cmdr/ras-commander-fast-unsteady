@@ -2790,8 +2790,12 @@ impl Model {
                 loop {
                     let next = time + step;
                     let span = pieces.span(clock.at(time), clock.at(next), clock.at(step));
-                    let start = (pieces.may_split() || refinement.is_some())
+                    let start = (pieces.may_split() && refinement.is_none())
                         .then(|| runs.iter().map(AreaRun::before_step).collect::<Vec<_>>());
+                    let rain_cursor = refinement
+                        .as_ref()
+                        .and_then(|_| runs[0].rain.as_ref())
+                        .map(|rain| rain.state.cursor());
                     let mut refined = false;
                     let mut maximum_courant: f64 = 0.0;
                     let connection_flows = connections.trial(&runs, span.end, span.seconds)?;
@@ -2832,7 +2836,7 @@ impl Model {
                                 &mut state,
                                 span,
                                 [rain_hours, rain_hours + span.seconds / 3600.0],
-                                start.as_ref().and_then(|s| s[i].rain.as_ref()),
+                                rain_cursor.as_ref(),
                             )?;
                         }
                         if options.courant.is_some() {

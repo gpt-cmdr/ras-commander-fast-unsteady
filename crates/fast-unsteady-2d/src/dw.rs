@@ -845,15 +845,16 @@ impl<'a> DiffusionWave<'a> {
     pub(crate) fn record_refinement(
         &mut self,
         state: &Step,
-        reference: Vec<f64>,
+        reference: &[f64],
+        cells: &[usize],
         fraction: f64,
         residual: (f64, i32),
     ) {
         let mut correction = (0.0, -1);
-        for (i, (z, before)) in state.stage.iter().zip(&reference).enumerate() {
-            update_maximum(&mut correction, (z - before).abs(), i);
+        for &i in cells {
+            update_maximum(&mut correction, (state.stage[i] - reference[i]).abs(), i);
+            self.outer_reference[i] = reference[i];
         }
-        self.outer_reference = reference;
         self.diagnostics = dw_iteration_record(
             state.iterations,
             0,

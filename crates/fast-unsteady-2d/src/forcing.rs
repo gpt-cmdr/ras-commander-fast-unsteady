@@ -67,11 +67,22 @@ pub(crate) struct MappedFlow<'a> {
     pub slices: Option<&'a crate::xs_slices::XsSlices>,
 }
 
+/// Mesh-indexed scratch is allocated once. Only these entries are valid
+/// during a refinement trial. A cut contributes a normal to the stencil,
+/// but its conductance is never used in the compact solve.
+#[derive(Default)]
+struct PatchFaces {
+    cells: Vec<usize>,
+    faces: Vec<usize>,
+    boundary: Vec<u32>,
+    lines: Vec<usize>,
+}
+
 pub struct FaceForcing<'a> {
     area: &'a FlowArea,
     boundaries: &'a [BoundaryLine],
     /// Empty for native steps. A compact refinement samples only whole selected lines.
-    refinement_lines: Vec<bool>,
+    patch: Option<PatchFaces>,
     /// A retained cut has a coarse section even when one endpoint now
     /// carries the fine history needed by the other faces of that cell.
     refinement_cut_stages: BTreeMap<usize, f64>,
@@ -295,7 +306,7 @@ impl<'a> FaceForcing<'a> {
         let mut forcing = Self {
             area,
             boundaries,
-            refinement_lines: Vec::new(),
+            patch: None,
             refinement_cut_stages: BTreeMap::new(),
             mapped_stage: None,
             mapped_flow: None,
@@ -531,6 +542,15 @@ impl<'a> FaceForcing<'a> {
     }
 
     pub(crate) fn accept_flow_stages(&mut self) {
+        if let Some(patch) = &self.patch {
+            for &i in &patch.lines {
+                self.flow_stages[i] = self.next_flow_stages[i];
+            }
+            for &f in &patch.boundary {
+                self.flow_face_stages[f as usize] = self.next_flow_face_stages[f as usize];
+            }
+            return;
+        }
         self.flow_stages.copy_from_slice(&self.next_flow_stages);
         // Only a flow line stores a face stage.
         for &face in &self.blocks.boundary {
@@ -538,23 +558,54 @@ impl<'a> FaceForcing<'a> {
         }
     }
 
-    /// Fresh forcing scratch for one independent local refinement attempt.
-    pub(crate) fn refinement_trial(&self, inside: &[bool]) -> Result<Self, String> {
+    pub(crate) fn refinement_trial(&self) -> Result<Self, String> {
         let mut trial = Self::new(self.area, self.boundaries)?;
-        trial.refinement_lines = self
-            .boundaries
-            .iter()
-            .map(|line| {
-                line.faces.first().is_some_and(|face| {
-                    let (i, _) = self.area.mesh.boundary_cell(face.index).unwrap();
-                    inside[i]
-                })
-            })
-            .collect();
-        trial.sync_stages_of(self);
+        trial.patch = Some(PatchFaces::default());
         trial.set_theta(1.0);
         trial.set_workers(self.workers.clone());
         Ok(trial)
+    }
+
+    pub(crate) fn prepare_refinement(&mut self, coarse: &Self, cells: &[usize], inside: &[bool]) {
+        let patch = self.patch.as_mut().unwrap();
+        patch.cells.clear();
+        patch.cells.extend_from_slice(cells);
+        patch.faces.clear();
+        patch.boundary.clear();
+        patch.lines.clear();
+        let mesh = &self.area.mesh;
+        for &i in cells {
+            for entry in mesh.cell_faces(i) {
+                let f = entry.face;
+                let [a, _] = mesh.faces[f].cells;
+                if mesh.boundary_cell(f).is_some() {
+                    patch.boundary.push(f as u32);
+                    self.flow_face_stages[f] = coarse.flow_face_stages[f];
+                    self.still_inflow_faces[f] = false;
+                } else if i != a && inside[a] {
+                    continue;
+                }
+                patch.faces.push(f);
+            }
+        }
+        for (i, line) in self.boundaries.iter().enumerate() {
+            if line
+                .faces
+                .first()
+                .is_some_and(|f| inside[mesh.boundary_cell(f.index).unwrap().0])
+            {
+                patch.lines.push(i);
+                self.flow_stages[i] = coarse.flow_stages[i];
+            }
+        }
+    }
+
+    pub(crate) fn refinement_lines(&self) -> &[usize] {
+        &self.patch.as_ref().unwrap().lines
+    }
+
+    pub(crate) fn refinement_faces(&self) -> &[usize] {
+        &self.patch.as_ref().unwrap().faces
     }
 
     /// Merge only solved faces. Keep the coarse terms and pending line
@@ -593,16 +644,17 @@ impl<'a> FaceForcing<'a> {
         }
         self.withdrawals.retain(|w| !inside[w.cell]);
         self.withdrawals.extend_from_slice(&fine.withdrawals);
-        for (i, &selected) in fine.refinement_lines.iter().enumerate() {
-            if selected {
-                self.next_flow_stages[i] = fine.next_flow_stages[i];
-                self.withdrawing[i] = fine.withdrawing[i];
-            }
+        for &i in fine.refinement_lines() {
+            self.next_flow_stages[i] = fine.next_flow_stages[i];
+            self.withdrawing[i] = fine.withdrawing[i];
         }
-        self.blocks.reset();
+        for &face in fine.refinement_faces() {
+            self.blocks.touch(face);
+        }
     }
 
     /// Take the flow-line stage memory of `other`.
+    #[cfg(test)]
     pub(crate) fn sync_stages_of(&mut self, other: &Self) {
         self.flow_stages.copy_from_slice(&other.flow_stages);
         self.flow_face_stages
@@ -737,7 +789,13 @@ impl<'a> FaceForcing<'a> {
             self.blocks.reset();
         }
         self.refinement_cut_stages.clear();
-        self.blocks.begin(stage, &mut self.previous_stage);
+        if let Some(patch) = &self.patch {
+            for &i in &patch.cells {
+                self.previous_stage[i] = stage[i];
+            }
+        } else {
+            self.blocks.begin(stage, &mut self.previous_stage);
+        }
         for &(face, _) in &self.connection_velocities {
             self.connection_slot[face] = NO_SLOT;
         }
@@ -749,7 +807,13 @@ impl<'a> FaceForcing<'a> {
         self.unramped_area_flow = false;
         self.withdrawals.clear();
         self.connection_requests.clear();
-        self.withdrawing.fill(false);
+        if let Some(patch) = &self.patch {
+            for &i in &patch.lines {
+                self.withdrawing[i] = false;
+            }
+        } else {
+            self.withdrawing.fill(false);
+        }
         let area = self.area;
         let gradients = &self.gradients;
         let prescribed_faces = &self.prescribed_structure_faces;
@@ -788,35 +852,47 @@ impl<'a> FaceForcing<'a> {
                     }
                 }
             };
-        // Closed boundary faces in the skipped blocks, then every face of the others.
-        for &face in &self.blocks.boundary {
-            let face = face as usize;
-            if self.blocks.skipped(face) {
-                self.terms[face] = FaceTerm::Closed;
-                (self.flow_area[face], self.normal_gradient[face]) = (0.0, 0.0);
-                self.corrected_stage_weights[face] = 0.0;
+        if let Some(patch) = &self.patch {
+            for &f in &patch.faces {
+                self.corrected_stage_weights[f] = 0.0;
+                initialize_face(
+                    f,
+                    &mut self.terms[f],
+                    &mut self.flow_area[f],
+                    &mut self.normal_gradient[f],
+                );
             }
-        }
-        self.blocks.for_each_updated(
-            self.workers.as_deref(),
-            (
-                &mut self.terms,
-                &mut self.flow_area,
-                &mut self.normal_gradient,
-                &mut self.corrected_stage_weights,
-            ),
-            |block, (terms, wetted, normals, corrected), _| {
-                corrected.fill(0.0);
-                for (offset, ((term, area), normal)) in terms
-                    .iter_mut()
-                    .zip(wetted.iter_mut())
-                    .zip(normals.iter_mut())
-                    .enumerate()
-                {
-                    initialize_face(block * blocks::FACES + offset, term, area, normal);
+        } else {
+            // Closed boundary faces in the skipped blocks, then every face of the others.
+            for &face in &self.blocks.boundary {
+                let face = face as usize;
+                if self.blocks.skipped(face) {
+                    self.terms[face] = FaceTerm::Closed;
+                    (self.flow_area[face], self.normal_gradient[face]) = (0.0, 0.0);
+                    self.corrected_stage_weights[face] = 0.0;
                 }
-            },
-        );
+            }
+            self.blocks.for_each_updated(
+                self.workers.as_deref(),
+                (
+                    &mut self.terms,
+                    &mut self.flow_area,
+                    &mut self.normal_gradient,
+                    &mut self.corrected_stage_weights,
+                ),
+                |block, (terms, wetted, normals, corrected), _| {
+                    corrected.fill(0.0);
+                    for (offset, ((term, area), normal)) in terms
+                        .iter_mut()
+                        .zip(wetted.iter_mut())
+                        .zip(normals.iter_mut())
+                        .enumerate()
+                    {
+                        initialize_face(block * blocks::FACES + offset, term, area, normal);
+                    }
+                },
+            );
+        }
         // The faces an open breach changes, again: those of a lowered cell at the stage its bed
         // gives, and then those the breach has cut, from the cut crest's table.
         let cut_faces = self.cut_faces.iter().map(|cut| (cut.face, Some(cut)));
@@ -847,14 +923,21 @@ impl<'a> FaceForcing<'a> {
                 (0.0, FaceTerm::Closed)
             };
         }
-        self.next_flow_stages.copy_from_slice(&self.flow_stages);
-        for &face in &self.blocks.boundary {
+        let boundary = self
+            .patch
+            .as_ref()
+            .map_or(&self.blocks.boundary, |p| &p.boundary);
+        for &face in boundary {
             self.next_flow_face_stages[face as usize] = self.flow_face_stages[face as usize];
         }
-        for (line_index, bc) in self.boundaries.iter().enumerate() {
-            if self.refinement_lines.get(line_index) == Some(&false) {
-                continue;
-            }
+        let line_count = self
+            .patch
+            .as_ref()
+            .map_or(self.boundaries.len(), |p| p.lines.len());
+        for position in 0..line_count {
+            let line_index = self.patch.as_ref().map_or(position, |p| p.lines[position]);
+            self.next_flow_stages[line_index] = self.flow_stages[line_index];
+            let bc = &self.boundaries[line_index];
             match &bc.kind {
                 BoundaryKind::Flow {
                     series,
@@ -1014,7 +1097,11 @@ impl<'a> FaceForcing<'a> {
             }
         }
         // Only a boundary face takes a prescribed stage.
-        for &face in &self.blocks.boundary {
+        for &face in self
+            .patch
+            .as_ref()
+            .map_or(&self.blocks.boundary, |p| &p.boundary)
+        {
             let face = face as usize;
             if let FaceTerm::Stage {
                 conductance,
@@ -1062,6 +1149,18 @@ impl<'a> FaceForcing<'a> {
                 _ => {}
             }
         };
+        if let Some(patch) = &self.patch {
+            for &f in &patch.faces {
+                finish_face(
+                    f,
+                    &mut self.terms[f],
+                    &mut self.pressure[f],
+                    &mut self.implicit_face_weights[f],
+                    &mut self.corrected_stage_weights[f],
+                );
+            }
+            return Ok(&self.terms);
+        }
         for &face in &self.blocks.boundary {
             let face = face as usize;
             if self.blocks.skipped(face) {
@@ -2732,7 +2831,8 @@ pub(crate) mod tests {
         let last = [101.0, 102.75, 102.5, 100.75];
         let inside = [false, true, true, false];
         coarse.update(&start, 30.0, 1.0).unwrap();
-        let mut fine = coarse.refinement_trial(&inside).unwrap();
+        let mut fine = coarse.refinement_trial().unwrap();
+        fine.prepare_refinement(&coarse, &[1, 2], &inside);
         fine.update(&last, 30.0, 1.0).unwrap();
         let velocity = [1.0; 5];
         let shear = coarse.shear_stresses(&velocity, 32.2, None);

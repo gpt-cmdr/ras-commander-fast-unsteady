@@ -1172,32 +1172,7 @@ impl InfiltrationLoss {
         let route = |first: usize, rates: &mut [f64], trial: &mut [S]| {
             for (offset, (rain, trial)) in rates.iter_mut().zip(trial).enumerate() {
                 let index = first + offset;
-                let mut state = accepted[index].state();
-                let pervious = self.pervious[index];
-                let infiltration = match &self.method {
-                    _ if pervious <= 0.0 => state.impervious_step(pervious, *rain, seconds),
-                    Method::CurveNumber {
-                        cells,
-                        reset_seconds,
-                    } => state.step(&cells[index], *reset_seconds, pervious, *rain, seconds),
-                    Method::DeficitConstant { cells } => {
-                        let p = &cells[index];
-                        let infiltration = state.deficit_step(p, pervious, *rain, seconds);
-                        if let Some(soil) = soil {
-                            state.deficit = (state.deficit + soil[index] * seconds)
-                                .min(p.maximum.max(state.deficit));
-                        }
-                        infiltration
-                    }
-                    Method::GreenAmpt { cells } => {
-                        state.green_ampt_step(&cells[index], pervious, *rain, seconds)
-                    }
-                };
-                let excess = excess_rate(*rain, pervious, infiltration);
-                state.rate = infiltration;
-                state.excess_rate = excess;
-                *trial = S::of(state);
-                *rain = excess;
+                *trial = self.route_cell(index, seconds, soil, rain, accepted[index]);
             }
         };
         match crate::par::pool_for(workers, rates.len(), crate::par::Cost::Light) {
@@ -1213,29 +1188,87 @@ impl InfiltrationLoss {
     }
 }
 
-impl LossState<'_> {
-    /// Independent storm history for a refinement attempt. The coarse trial
-    /// remains available for every cell outside the final region.
-    pub(crate) fn refinement_trial(&self) -> Self {
-        Self {
+impl InfiltrationLoss {
+    fn route_cell<S: Stored>(
+        &self,
+        index: usize,
+        seconds: f64,
+        soil: Option<&[f64]>,
+        rain: &mut f64,
+        stored: S,
+    ) -> S {
+        let mut state = stored.state();
+        let pervious = self.pervious[index];
+        let infiltration = match &self.method {
+            _ if pervious <= 0.0 => state.impervious_step(pervious, *rain, seconds),
+            Method::CurveNumber {
+                cells,
+                reset_seconds,
+            } => state.step(&cells[index], *reset_seconds, pervious, *rain, seconds),
+            Method::DeficitConstant { cells } => {
+                let p = &cells[index];
+                let infiltration = state.deficit_step(p, pervious, *rain, seconds);
+                if let Some(soil) = soil {
+                    state.deficit =
+                        (state.deficit + soil[index] * seconds).min(p.maximum.max(state.deficit));
+                }
+                infiltration
+            }
+            Method::GreenAmpt { cells } => {
+                state.green_ampt_step(&cells[index], pervious, *rain, seconds)
+            }
+        };
+        let excess = excess_rate(*rain, pervious, infiltration);
+        state.rate = infiltration;
+        state.excess_rate = excess;
+        *rain = excess;
+        S::of(state)
+    }
+}
+
+/// A detached CN storm, in compact row order. The coarse trial remains
+/// available for every exterior cell and for rejection of the entire patch.
+pub(crate) struct PatchLoss<'a> {
+    loss: &'a InfiltrationLoss,
+    history: Vec<CurveNumberState>,
+}
+
+impl PatchLoss<'_> {
+    pub(crate) fn route(&mut self, cells: &[usize], seconds: f64, rates: &mut [f64]) {
+        for ((&i, rate), stored) in cells.iter().zip(rates).zip(&mut self.history) {
+            *stored = self.loss.route_cell(i, seconds, None, rate, *stored);
+        }
+    }
+
+    #[cfg(all(test, feature = "faer"))]
+    pub(crate) fn cumulative_excess_ft(&self) -> impl Iterator<Item = f64> + '_ {
+        self.history.iter().map(|state| state.excess_total)
+    }
+}
+
+impl<'a> LossState<'a> {
+    pub(crate) fn refinement_trial(&self, cells: &[usize]) -> PatchLoss<'a> {
+        let Cells::CurveNumber(accepted) = &self.accepted else {
+            unreachable!("local refinement requires curve-number losses");
+        };
+        PatchLoss {
             loss: self.loss,
-            accepted: self.accepted.clone(),
-            trial: self.accepted.clone(),
+            history: cells.iter().map(|&i| accepted[i]).collect(),
         }
     }
 
     /// The caller accepts the merged trial exactly once on the outer clock.
-    pub(crate) fn stage_refinement(&mut self, fine: &Self, cells: &[usize]) {
-        let (Cells::CurveNumber(coarse), Cells::CurveNumber(refined)) =
-            (&mut self.trial, &fine.accepted)
-        else {
+    pub(crate) fn stage_refinement(&mut self, fine: &PatchLoss<'_>, cells: &[usize]) {
+        let Cells::CurveNumber(coarse) = &mut self.trial else {
             unreachable!("local refinement requires curve-number losses");
         };
-        for &i in cells {
-            coarse[i] = refined[i];
+        for (&i, &stored) in cells.iter().zip(&fine.history) {
+            coarse[i] = stored;
         }
     }
+}
 
+impl LossState<'_> {
     /// Write the accepted state of every cell (a slab checkpoint).
     pub(crate) fn save(&self, out: &mut crate::checkpoint::Writer) {
         out.u64(self.accepted.len() as u64);

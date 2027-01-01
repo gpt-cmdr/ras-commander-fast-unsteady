@@ -10,11 +10,13 @@ use crate::dw::{FaceTerm, face_discharge};
 use crate::forcing::{FaceForcing, VolumeLimit, limited_withdrawal, other_face_inflow};
 use crate::geometry::FlowArea;
 use crate::htab::cell_storage;
-use crate::infiltration::LossState;
+use crate::infiltration::PatchLoss;
 use crate::mesh::Mesh;
 use crate::pieces::Span;
+use crate::precipitation::PatchRain;
 use fast_unsteady_linalg::{CsrMatrix, CsrPattern, LinearSolver};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 pub const KEY: &str = "solver.dw_local_substep";
 pub const DIFFERENCE: &str = "Experimental local time refinement toward a time-converged diffusion wave. NOT HEC-RAS parity.";
@@ -22,6 +24,7 @@ pub const TOL_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_TOL_FT";
 pub const COUNT_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_M";
 pub const RINGS_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_RINGS";
 pub const FRACTION_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION";
+pub const FULL_CLOSURE_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE";
 pub const ESTIMATOR_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_ESTIMATOR";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,6 +59,7 @@ pub struct Config {
     pub rings: usize,
     pub max_fraction: f64,
     pub estimator: Estimator,
+    pub full_closure: bool,
 }
 
 impl Default for Config {
@@ -66,6 +70,7 @@ impl Default for Config {
             rings: 2,
             max_fraction: 0.05,
             estimator: Estimator::Stage,
+            full_closure: true,
         }
     }
 }
@@ -87,6 +92,11 @@ impl Config {
             count: setting(COUNT_ENV, defaults.count)?,
             rings: setting(RINGS_ENV, defaults.rings)?,
             max_fraction: setting(FRACTION_ENV, defaults.max_fraction)?,
+            full_closure: match setting(FULL_CLOSURE_ENV, u8::from(defaults.full_closure))? {
+                0 => false,
+                1 => true,
+                _ => return Err(format!("{FULL_CLOSURE_ENV} must be 0 or 1")),
+            },
             estimator: match setting(ESTIMATOR_ENV, defaults.estimator.name().to_owned())?.as_str()
             {
                 "stage" => Estimator::Stage,
@@ -167,6 +177,10 @@ pub struct Stats {
     pub dropped_clusters: u64,
     pub widened_steps: u64,
     pub substep_seconds: f64,
+    pub substep_forcing_seconds: f64,
+    pub substep_assembly_seconds: f64,
+    pub substep_solve_seconds: f64,
+    pub substep_closure_copy_seconds: f64,
     /// Error marks before the buffer, over all accepted computation intervals.
     pub marked_cell_fraction_mean: f64,
     pub marked_cell_fraction_max: f64,
@@ -178,8 +192,67 @@ pub struct Stats {
     pub mass_closure_ft3: f64,
 }
 
-pub(super) struct Refiner {
+#[derive(Clone, Copy)]
+enum Phase {
+    Copy,
+    Forcing,
+    Assembly,
+    Solve,
+}
+
+/// A single running clock partitions the time, including discarded attempts.
+struct Timer {
+    started: Instant,
+    last: Instant,
+    phase: Phase,
+    elapsed: [Duration; 4],
+}
+
+impl Timer {
+    fn new() -> Self {
+        let started = Instant::now();
+        Self {
+            started,
+            last: started,
+            phase: Phase::Copy,
+            elapsed: [Duration::ZERO; 4],
+        }
+    }
+
+    fn switch(&mut self, next: Phase) {
+        let now = Instant::now();
+        self.elapsed[self.phase as usize] += now - self.last;
+        self.phase = next;
+        self.last = now;
+    }
+
+    fn finish(mut self, stats: &mut Stats) {
+        self.switch(Phase::Copy);
+        stats.substep_closure_copy_seconds += self.elapsed[Phase::Copy as usize].as_secs_f64();
+        stats.substep_forcing_seconds += self.elapsed[Phase::Forcing as usize].as_secs_f64();
+        stats.substep_assembly_seconds += self.elapsed[Phase::Assembly as usize].as_secs_f64();
+        stats.substep_solve_seconds += self.elapsed[Phase::Solve as usize].as_secs_f64();
+        stats.substep_seconds += self.started.elapsed().as_secs_f64();
+        // Account for rounding when summing independent floating-point counters.
+        stats.substep_seconds = stats.substep_seconds.max(
+            stats.substep_forcing_seconds
+                + stats.substep_assembly_seconds
+                + stats.substep_solve_seconds
+                + stats.substep_closure_copy_seconds,
+        );
+    }
+}
+
+pub(super) struct Refiner<'a> {
     config: Config,
+    scratch: Option<Trial<'a>>,
+    local: Vec<usize>,
+    rates: Vec<f64>,
+    errors: Vec<f64>,
+    seen: Vec<bool>,
+    depth: Vec<usize>,
+    dropped: Vec<bool>,
+    inside: Vec<bool>,
     previous_rate: Vec<f64>,
     pub(super) perimeter: Option<Vec<[f64; 3]>>,
 }
@@ -219,8 +292,8 @@ impl Region {
 
 /// Connected components of the raw marks, before adding any buffers.
 /// The lowest cell index breaks ties between equal peaks.
-fn clusters(mesh: &Mesh, errors: &[f64], tol: f64) -> Vec<(f64, Vec<usize>)> {
-    let mut seen = vec![false; errors.len()];
+fn clusters(mesh: &Mesh, errors: &[f64], tol: f64, seen: &mut [bool]) -> Vec<(f64, Vec<usize>)> {
+    seen.fill(false);
     let mut groups = Vec::new();
     for (seed, &error) in errors.iter().enumerate() {
         if seen[seed] || error <= tol {
@@ -260,8 +333,8 @@ struct Selection<'a> {
     at_cell: HashMap<usize, Vec<usize>>,
     // Largest remaining ring depth already propagated from each cell, plus
     // one (zero means unseen). Shared by overlapping buffers.
-    depth: Vec<usize>,
-    dropped: Vec<bool>,
+    depth: &'a mut [usize],
+    dropped: &'a mut [bool],
 }
 
 impl Selection<'_> {
@@ -378,17 +451,25 @@ impl Selection<'_> {
     }
 }
 
-impl Refiner {
+impl Refiner<'_> {
     pub(super) fn new(config: Config) -> Self {
         Self {
             config,
+            scratch: None,
+            local: Vec::new(),
+            rates: Vec::new(),
+            errors: Vec::new(),
+            seen: Vec::new(),
+            depth: Vec::new(),
+            dropped: Vec::new(),
+            inside: Vec::new(),
             previous_rate: Vec::new(),
             perimeter: None,
         }
     }
 
     fn select(
-        &self,
+        &mut self,
         model: &Model,
         start: &[f64],
         coarse: &Step,
@@ -398,11 +479,14 @@ impl Refiner {
         let area = &model.geometry.areas[0];
         let mesh = &area.mesh;
         // No preceding accepted slope on the first interval.
-        let errors: Vec<_> = rates
-            .iter()
-            .zip(&self.previous_rate)
-            .map(|(rate, old)| (rate - old).abs() * dt * 0.5)
-            .collect();
+        let errors = &mut self.errors;
+        errors.clear();
+        errors.extend(
+            rates
+                .iter()
+                .zip(&self.previous_rate)
+                .map(|(rate, old)| (rate - old).abs() * dt * 0.5),
+        );
         if !errors.iter().any(|&e| e > self.config.tol_ft) {
             return Region::default();
         }
@@ -411,6 +495,14 @@ impl Refiner {
             .enumerate()
             .filter(|&(i, z)| z.max(coarse.stage[i]) > f64::from(mesh.cells[i].minimum_elevation))
             .count();
+        let n = start.len();
+        self.depth.resize(n, 0);
+        self.depth.fill(0);
+        self.seen.resize(n, false);
+        self.dropped.resize(n, false);
+        self.dropped.fill(false);
+        self.inside.resize(n, false);
+        self.inside.fill(false);
         let mut selection = Selection {
             area,
             start,
@@ -418,11 +510,11 @@ impl Refiner {
             dt,
             config: self.config,
             budget: (active as f64 * self.config.max_fraction).ceil() as usize,
-            errors: &errors,
+            errors,
             lines: Vec::new(),
             at_cell: HashMap::new(),
-            depth: vec![0; start.len()],
-            dropped: vec![false; start.len()],
+            depth: &mut self.depth,
+            dropped: &mut self.dropped,
         };
         for (idx, line) in model.boundaries[0].iter().enumerate() {
             let mut cells = Vec::new();
@@ -435,10 +527,10 @@ impl Refiner {
             selection.lines.push(cells);
         }
         let mut region = Region {
-            inside: vec![false; start.len()],
+            inside: std::mem::take(&mut self.inside),
             ..Region::default()
         };
-        for (_, seeds) in clusters(mesh, &errors, self.config.tol_ft) {
+        for (_, seeds) in clusters(mesh, errors, self.config.tol_ft, &mut self.seen) {
             region.marked += seeds.len();
             if region.inside[seeds[0]] || selection.admit(&mut region, &seeds) {
                 region.admitted += 1;
@@ -465,13 +557,16 @@ struct Edge {
 struct Grid<'a> {
     region: &'a Region,
     matrix: CsrMatrix,
-    local: Vec<usize>,
+    local: &'a [usize],
+    timer: &'a mut Timer,
+    rhs: Vec<f64>,
+    delta: Vec<f64>,
+    target: Vec<f64>,
     edges: Vec<Edge>,
     border: Vec<f64>,
     cut_cells: Vec<usize>,
     max_depth_residual: (f64, i32),
     solver: Box<dyn LinearSolver>,
-    full: bool,
 }
 
 impl<'a> Grid<'a> {
@@ -481,11 +576,13 @@ impl<'a> Grid<'a> {
         coarse: &Step,
         dt: f64,
         m: usize,
+        local: &'a mut [usize],
+        timer: &'a mut Timer,
     ) -> Result<Self, String> {
+        timer.switch(Phase::Assembly);
         let mesh = &run.geometry.mesh;
         let n = region.cells.len();
-        let full = n == mesh.physical_cell_count;
-        let mut local = vec![usize::MAX; mesh.physical_cell_count];
+
         for (row, &cell) in region.cells.iter().enumerate() {
             local[cell] = row;
         }
@@ -512,7 +609,7 @@ impl<'a> Grid<'a> {
                         sign,
                         neighbor: None,
                     }),
-                    Some(usize::MAX) => {
+                    Some(_) if !region.inside[j] => {
                         if cut_cells.last() != Some(&cell) {
                             cut_cells.push(cell);
                         }
@@ -537,10 +634,10 @@ impl<'a> Grid<'a> {
             }
             pattern.row_ptr.push(pattern.col_idx.len());
         }
+        timer.switch(Phase::Solve);
         let mut solver = run.engine.refinement_solver()?;
-        if full {
-            solver.analyze(&pattern).map_err(|e| e.to_string())?;
-        }
+        solver.analyze(&pattern).map_err(|e| e.to_string())?;
+        timer.switch(Phase::Assembly);
         let matrix = CsrMatrix {
             values: vec![0.0; pattern.nnz()],
             pattern,
@@ -549,12 +646,15 @@ impl<'a> Grid<'a> {
             region,
             matrix,
             local,
+            timer,
+            rhs: vec![0.0; n],
+            delta: vec![0.0; n],
+            target: vec![0.0; n],
             edges,
             border,
             cut_cells,
             max_depth_residual: (0.0, -1),
             solver,
-            full,
         })
     }
 
@@ -572,14 +672,11 @@ impl<'a> Grid<'a> {
     ) -> Result<(), String> {
         let dt = controls.seconds;
         let cells = &self.region.cells;
-        let n = cells.len();
-        let mut rhs = vec![0.0; n];
-        let mut delta = vec![0.0; n];
-        let target: Vec<_> = cells
-            .iter()
-            .enumerate()
-            .map(|(row, &i)| storage(area, i, state.stage[i]).0 + rates[i] * dt + self.border[row])
-            .collect();
+        self.timer.switch(Phase::Assembly);
+        let (rhs, delta, target) = (&mut self.rhs, &mut self.delta, &mut self.target);
+        for (row, &i) in cells.iter().enumerate() {
+            target[row] = storage(area, i, state.stage[i]).0 + rates[i] * dt + self.border[row];
+        }
         let diag = &self.matrix.pattern.row_ptr;
         let mut correction = 0.0_f64;
         for it in 0..=controls.max_iterations {
@@ -647,16 +744,11 @@ impl<'a> Grid<'a> {
             if it == controls.max_iterations {
                 break;
             }
-            // faer's one-shot path factors disconnected blocks separately,
-            // just as on a partial correction. A full retry reuses its pattern.
-            if self.full {
-                self.solver
-                    .factor_solve_analyzed(&self.matrix, &rhs, &mut delta)
-            } else {
-                self.solver
-                    .analyze_and_factor_solve(&self.matrix, &rhs, &mut delta)
-            }
-            .map_err(|e| e.to_string())?;
+            self.timer.switch(Phase::Solve);
+            self.solver
+                .factor_solve_analyzed(&self.matrix, rhs, delta)
+                .map_err(|e| e.to_string())?;
+            self.timer.switch(Phase::Assembly);
             correction = 0.0;
             for (row, &i) in cells.iter().enumerate() {
                 reference[i] = state.stage[i];
@@ -672,9 +764,10 @@ struct Trial<'a> {
     state: Step,
     reference: Vec<f64>,
     forcing: FaceForcing<'a>,
-    rain: Option<RainState>,
-    loss: Option<LossState<'a>>,
+    rain: Option<PatchRain>,
+    loss: Option<PatchLoss<'a>>,
     depths: Vec<f64>,
+    rates: Vec<f64>,
     inflow: f64,
     outflow: f64,
     rain_volume: f64,
@@ -686,18 +779,58 @@ struct Trial<'a> {
     perimeter: Option<Vec<[f64; 3]>>,
 }
 
-impl Trial<'_> {
-    /// Use actual signed face volumes on each line's own clock. Keep
-    /// withdrawals separate for the run's chosen ND-2 reporting policy.
-    fn book_lines(&mut self, model: &Model, region: &Region, fine: bool, dt: f64) {
+impl<'a> Trial<'a> {
+    fn new(run: &AreaRun<'a>) -> Result<Self, String> {
+        let n = run.geometry.mesh.physical_cell_count;
+        Ok(Self {
+            state: Step {
+                stage: vec![0.0; n],
+                discharge: vec![0.0; run.geometry.mesh.faces.len()],
+                iterations: 0,
+                maximum_volume_residual: 0.0,
+            },
+            reference: vec![0.0; n],
+            forcing: run.forcing.refinement_trial()?,
+            rain: None,
+            loss: None,
+            depths: vec![0.0; n],
+            rates: vec![0.0; n],
+            inflow: 0.0,
+            outflow: 0.0,
+            rain_volume: 0.0,
+            excess: vec![0.0; n],
+            withdrawn: 0.0,
+            max_depth_residual: (0.0, -1),
+            mass_error: 0.0,
+            reference_volumes: vec![0.0; run.reference.map_or(0, |r| r.lines.len())],
+            perimeter: None,
+        })
+    }
+
+    /// Read the fine flows on selected lines or the retained coarse
+    /// flows on the complement. Every line belongs to just one clock.
+    fn book_lines(&mut self, model: &Model, coarse: Option<&Step>, dt: f64) {
         let mesh = &model.geometry.areas[0].mesh;
-        for line in &model.boundaries[0] {
-            for face in &line.faces {
-                let (cell, sign) = mesh.boundary_cell(face.index).unwrap();
-                if region.inside[cell] != fine {
+        let selected = self.forcing.refinement_lines();
+        let lines = &model.boundaries[0];
+        let discharge = &coarse.unwrap_or(&self.state).discharge;
+        let count = if coarse.is_some() {
+            lines.len()
+        } else {
+            selected.len()
+        };
+        for j in 0..count {
+            let line = if coarse.is_some() {
+                if selected.binary_search(&j).is_ok() {
                     continue;
                 }
-                let v = f64::from(sign) * self.state.discharge[face.index] * dt;
+                &lines[j]
+            } else {
+                &lines[selected[j]]
+            };
+            for face in &line.faces {
+                let (_, sign) = mesh.boundary_cell(face.index).unwrap();
+                let v = f64::from(sign) * discharge[face.index] * dt;
                 if v < 0.0 {
                     self.inflow -= v;
                 } else if matches!(line.kind, BoundaryKind::Flow { .. }) {
@@ -709,13 +842,39 @@ impl Trial<'_> {
         }
     }
 
-    fn closure(&self, area: &FlowArea, start: &[f64]) -> f64 {
-        let change: f64 = start
-            .iter()
-            .enumerate()
-            .map(|(i, &z)| storage(area, i, self.state.stage[i]).0 - storage(area, i, z).0)
-            .sum();
-        (change - (self.rain_volume + self.inflow - self.outflow - self.withdrawn)).abs()
+    fn closure(
+        &self,
+        interval: &Interval<'_, '_>,
+        region: &Region,
+        cut: f64,
+        whole: bool,
+    ) -> Result<f64, String> {
+        let area = interval.run.geometry;
+        let mut held = 0.0;
+        let mut change = 0.0;
+        let count = if whole {
+            region.inside.len()
+        } else {
+            region.cells.len()
+        };
+        for row in 0..count {
+            let i = if whole { row } else { region.cells[row] };
+            let start = storage(area, i, interval.run.state.stage[i]).0;
+            let end = if region.inside[i] {
+                self.state.stage[i]
+            } else {
+                interval.coarse.stage[i]
+            };
+            held += start;
+            change += storage(area, i, end).0 - start;
+        }
+        let moved = self.inflow + self.outflow + self.withdrawn + self.rain_volume + cut.abs();
+        let error =
+            (change - (self.rain_volume + self.inflow - self.outflow - self.withdrawn + cut)).abs();
+        if !error.is_finite() || error > 1e-11 * (held + moved).max(1.0) {
+            return Err(format!("volume imbalance of {error} ft³"));
+        }
+        Ok(error)
     }
 }
 
@@ -729,43 +888,91 @@ struct Interval<'a, 'b> {
 }
 
 impl<'a> Interval<'a, '_> {
+    #[cfg(all(test, feature = "faer"))]
     fn trial(&self, region: &Region, m: usize) -> Result<Trial<'a>, String> {
+        let mut trial = Trial::new(self.run)?;
+        let mut local = vec![0; self.run.state.stage.len()];
+        let rain = self.run.sources.iter().map(|q| q * self.span.seconds).sum();
+        self.trial_into(
+            region,
+            m,
+            &mut trial,
+            &mut local,
+            &mut Timer::new(),
+            (rain, true),
+        )?;
+        Ok(trial)
+    }
+
+    fn trial_into(
+        &self,
+        region: &Region,
+        m: usize,
+        trial: &mut Trial<'a>,
+        local: &mut [usize],
+        timer: &mut Timer,
+        (mut exterior_rain, full_closure): (f64, bool),
+    ) -> Result<(), String> {
+        timer.switch(Phase::Copy);
         let run = self.run;
         let area = run.geometry;
-        let n = area.mesh.physical_cell_count;
         let dt = self.span.seconds / m as f64;
         let controls = StepControls {
             seconds: dt,
             ..run.controls
         };
-        let mut grid = Grid::new(run, region, self.coarse, self.span.seconds, m)?;
-        let mut trial = Trial {
-            state: Step {
-                stage: run.state.stage.clone(),
-                discharge: self.coarse.discharge.clone(),
-                iterations: 0,
-                maximum_volume_residual: 0.0,
-            },
-            reference: run.engine.outer_reference().to_vec(),
-            forcing: run.forcing.refinement_trial(&region.inside)?,
-            rain: self.rain.cloned(),
-            loss: run.loss.as_ref().map(LossState::refinement_trial),
-            depths: vec![0.0; n],
-            inflow: 0.0,
-            outflow: 0.0,
-            rain_volume: 0.0,
-            excess: vec![0.0; n],
-            withdrawn: 0.0,
-            max_depth_residual: (0.0, -1),
-            mass_error: 0.0,
-            reference_volumes: vec![
-                0.0;
-                run.reference.map_or(0, |locations| locations.lines.len())
-            ],
-            perimeter: None,
-        };
+        trial.state.iterations = 0;
+        trial.state.maximum_volume_residual = 0.0;
+        trial.inflow = 0.0;
+        trial.outflow = 0.0;
+        trial.withdrawn = 0.0;
+        trial.rain_volume = 0.0;
+        trial.reference_volumes.fill(0.0);
+        trial
+            .forcing
+            .prepare_refinement(&run.forcing, &region.cells, &region.inside);
+        for &i in &region.cells {
+            trial.state.stage[i] = run.state.stage[i];
+            trial.depths[i] = 0.0;
+            trial.excess[i] = 0.0;
+            trial.rates[i] = 0.0;
+            exterior_rain -= run.sources[i] * self.span.seconds;
+        }
+        // The exterior endpoint of a cut is held at z^n. Cuts also supply
+        // previous flow to withdrawal limits. All other incident flows are
+        // overwritten by the compact assembly before they are read.
+        for &f in trial.forcing.refinement_faces() {
+            for i in area.mesh.faces[f].cells {
+                if region.inside.get(i) == Some(&false) {
+                    trial.state.stage[i] = run.state.stage[i];
+                    trial.state.discharge[f] = self.coarse.discharge[f];
+                }
+            }
+        }
         let mut regions = self.model.calibration.as_ref().map(RegionRun::start);
-        let mut rates = vec![0.0; n];
+        if let Some(regions) = &regions {
+            regions.seed_refinement(&self.coarse.discharge, &mut trial.state.discharge);
+        }
+        if let Some(locations) = run.reference {
+            for f in locations.lines.iter().flat_map(|line| line.face_indices()) {
+                trial.state.discharge[f] = self.coarse.discharge[f];
+            }
+        }
+        let precipitation = self.model.rain_for_area(0);
+        trial.rain = precipitation
+            .map(|(rain, stencil)| {
+                rain.refinement_trial(
+                    stencil,
+                    self.rain.ok_or("missing rain snapshot")?,
+                    &region.cells,
+                )
+            })
+            .transpose()?;
+        trial.loss = run
+            .loss
+            .as_ref()
+            .map(|loss| loss.refinement_trial(&region.cells));
+        let mut grid = Grid::new(run, region, self.coarse, self.span.seconds, m, local, timer)?;
         let [start_hours, end_hours] = self.rain_hours;
         let mut begin = start_hours;
         for k in 1..=m {
@@ -779,32 +986,23 @@ impl<'a> Interval<'a, '_> {
             } else {
                 start_hours + dt * k as f64 / 3600.0
             };
-            if let Some((rain, stencil)) = self.model.rain_for_area(0) {
-                rain.step_rates(
-                    stencil,
-                    trial.rain.as_mut().ok_or("missing rain snapshot")?,
-                    begin,
-                    hours,
-                    dt,
-                    &mut rates,
-                )?;
-                for &i in &region.cells {
-                    if !rates[i].is_finite() || rates[i] < 0.0 {
+            grid.timer.switch(Phase::Forcing);
+            if let Some((rain, _)) = precipitation {
+                let patch = trial.rain.as_mut().unwrap();
+                rain.refinement_rates(patch, begin, hours, dt)?;
+                for (&i, &rate) in region.cells.iter().zip(&patch.rates) {
+                    if !rate.is_finite() || rate < 0.0 {
                         return Err("invalid rain rate".into());
                     }
-                    trial.depths[i] += rates[i] * ((hours - begin) * 3600.0);
+                    trial.depths[i] += rate * ((hours - begin) * 3600.0);
                 }
-                // Use the same cumulative storm model as the coarse step.
-                // Gross depths above remain available for the rain series.
-                // Only excess reaches cell storage and the volume tally.
                 if let Some(loss) = &mut trial.loss {
-                    loss.route_trial_in(run.forcing.workers(), dt, &mut rates)?;
-                    loss.accept_trial();
+                    loss.route(&region.cells, dt, &mut patch.rates);
                 }
-                for &i in &region.cells {
-                    rates[i] *= f64::from(area.mesh.cells[i].surface_area);
-                    trial.excess[i] += rates[i] * dt;
-                    trial.rain_volume += rates[i] * dt;
+                for (&i, &rate) in region.cells.iter().zip(&patch.rates) {
+                    trial.rates[i] = rate * f64::from(area.mesh.cells[i].surface_area);
+                    trial.excess[i] += trial.rates[i] * dt;
+                    trial.rain_volume += trial.rates[i] * dt;
                 }
             }
             begin = hours;
@@ -818,7 +1016,7 @@ impl<'a> Interval<'a, '_> {
             } else {
                 &trial.state.discharge
             };
-            let limits = trial.forcing.limit_withdrawals(previous, dt, &rates);
+            let limits = trial.forcing.limit_withdrawals(previous, dt, &trial.rates);
             let (terms, _) = trial.forcing.prepared_terms();
             for &i in &region.cells {
                 trial.reference[i] = trial.state.stage[i];
@@ -827,10 +1025,11 @@ impl<'a> Interval<'a, '_> {
                 area,
                 &mut trial.state,
                 (terms, &limits),
-                &rates,
+                &trial.rates,
                 controls,
                 &mut trial.reference,
             )?;
+            grid.timer.switch(Phase::Copy);
             // A front can cross and recede during the interval, invisible
             // to a test of the coarse endpoints alone.
             for &i in &grid.cut_cells {
@@ -839,7 +1038,7 @@ impl<'a> Interval<'a, '_> {
                     return Err("wetting or drying front reached the cut".into());
                 }
             }
-            trial.book_lines(self.model, region, true, dt);
+            trial.book_lines(self.model, None, dt);
             if let Some(locations) = run.reference {
                 locations.accumulate_volumes(
                     &mut trial.reference_volumes,
@@ -854,41 +1053,28 @@ impl<'a> Interval<'a, '_> {
             }
             trial.forcing.accept_flow_stages();
         }
-        // Exterior and cut discharges already have the coarse values. Keep
-        // exterior rain on the same clock as its accepted storage.
-        for (i, &inside) in region.inside.iter().enumerate() {
-            if !inside {
-                trial.state.stage[i] = self.coarse.stage[i];
-                trial.rain_volume += run.sources[i] * self.span.seconds;
-                if let Some(rain) = &run.rain {
-                    trial.depths[i] = rain.step[i];
-                }
-            }
+        // Check the patch before adding any exterior sources. Each signed
+        // cut contribution is the prescribed per-piece Neumann volume.
+        let cut = grid.border.iter().sum::<f64>() * m as f64;
+        let mut error = trial.closure(self, region, cut, false)?;
+        if region.cells.len() != region.inside.len() {
+            trial.rain_volume += exterior_rain.max(0.0);
         }
-        trial.book_lines(self.model, region, false, self.span.seconds);
-        let moved = trial.inflow + trial.outflow + trial.withdrawn + trial.rain_volume;
-        let held: f64 = run
-            .state
-            .stage
-            .iter()
-            .enumerate()
-            .map(|(i, &z)| storage(run.geometry, i, z).0)
-            .sum();
-        let error = trial.closure(run.geometry, &run.state.stage);
-        if !error.is_finite() || error > 1e-11 * (held + moved).max(1.0) {
-            return Err(format!("volume imbalance of {error} ft³"));
+        trial.book_lines(self.model, Some(self.coarse), self.span.seconds);
+        if full_closure {
+            error = trial.closure(self, region, 0.0, true)?;
         }
         trial.max_depth_residual = grid.max_depth_residual;
         trial.mass_error = error;
         trial.perimeter = regions.map(|r| r.totals());
-        Ok(trial)
+        Ok(())
     }
 }
 
-impl Refiner {
+impl<'a> Refiner<'a> {
     /// Return true when this interval's volumes were booked on the fine
     /// clock. A false return leaves the coarse state and normal booking alone.
-    pub(super) fn refine<'a>(
+    pub(super) fn refine(
         &mut self,
         model: &Model,
         run: &mut AreaRun<'a>,
@@ -902,8 +1088,9 @@ impl Refiner {
         let converged = diagnostic.status >= 0
             && f64::from(diagnostic.residual.0.abs()) <= run.controls.volume_tolerance
             && f64::from(diagnostic.correction.0.abs()) <= run.controls.stage_tolerance;
+        let estimator = self.config.estimator;
         let rate = |i: usize, end: f64, excess: f64| {
-            self.config.estimator.rate(
+            estimator.rate(
                 run.geometry,
                 i,
                 run.state.stage[i],
@@ -912,9 +1099,14 @@ impl Refiner {
                 span.seconds,
             )
         };
-        let mut rates: Vec<_> = (0..n)
-            .map(|i| rate(i, coarse.stage[i], run.sources[i] * span.seconds))
-            .collect();
+        let mut rates = std::mem::take(&mut self.rates);
+        rates.clear();
+        let mut coarse_rain = 0.0;
+        for i in 0..n {
+            let source = run.sources[i] * span.seconds;
+            coarse_rain += source;
+            rates.push(rate(i, coarse.stage[i], source));
+        }
         let region = if converged {
             self.select(model, &run.state.stage, coarse, span.seconds, &rates)
         } else {
@@ -930,7 +1122,12 @@ impl Refiner {
         stats.dropped_clusters += region.dropped;
         let refined = !region.cells.is_empty();
         if refined {
-            let started = std::time::Instant::now();
+            let mut timer = Timer::new();
+            self.local.resize(n, 0);
+            if self.scratch.is_none() {
+                self.scratch = Some(Trial::new(run)?);
+            }
+            let trial = self.scratch.as_mut().unwrap();
             let interval = Interval {
                 model,
                 run,
@@ -943,14 +1140,22 @@ impl Refiner {
             // A failed local attempt owns all its scratch. A converged
             // coarse solve remains valid, so discard that attempt intact.
             // Only an unconverged coarse solve requires a whole-grid retry.
-            let trial = loop {
-                match interval.trial(&region, count) {
-                    Ok(result) => break result,
+            loop {
+                match interval.trial_into(
+                    &region,
+                    count,
+                    trial,
+                    &mut self.local,
+                    &mut timer,
+                    (coarse_rain, self.config.full_closure),
+                ) {
+                    Ok(()) => break,
                     Err(_) if converged => {
                         let stats = run.output.substep.get_or_insert_default();
                         stats.dropped_clusters += region.admitted;
-                        stats.substep_seconds += started.elapsed().as_secs_f64();
-                        self.previous_rate = rates;
+                        timer.finish(stats);
+                        self.inside = region.inside;
+                        self.rates = std::mem::replace(&mut self.previous_rate, rates);
                         return Ok(false);
                     }
                     Err(_) if count < self.config.count << crate::pieces::REDO_HALVINGS => {
@@ -963,7 +1168,7 @@ impl Refiner {
                         ));
                     }
                 }
-            };
+            }
             for &i in &region.cells {
                 rates[i] = rate(i, trial.state.stage[i], trial.excess[i]);
             }
@@ -979,32 +1184,40 @@ impl Refiner {
             run.volume.flux_out += trial.outflow;
             run.volume.book_withdrawal(trial.withdrawn);
             run.volume.source_volume += trial.rain_volume;
-            if let Some((rain, cursor)) = run.rain.as_mut().zip(trial.rain) {
-                rain.state = cursor;
-                rain.step = trial.depths;
+            if let Some((rain, patch)) = run.rain.as_mut().zip(trial.rain.as_ref()) {
+                rain.state.adopt_clock(&patch.state);
+                for &i in &region.cells {
+                    rain.step[i] = trial.depths[i];
+                }
             }
-            if let Some((loss, fine)) = run.loss.as_mut().zip(trial.loss) {
-                loss.stage_refinement(&fine, &region.cells);
+            if let Some((loss, fine)) = run.loss.as_mut().zip(trial.loss.as_ref()) {
+                loss.stage_refinement(fine, &region.cells);
             }
-            if trial.perimeter.is_some() {
-                run.engine.track_volume_stage(&trial.state.stage);
+            for &i in &region.cells {
+                coarse.stage[i] = trial.state.stage[i];
             }
+            for &f in trial.forcing.refinement_faces() {
+                coarse.discharge[f] = trial.state.discharge[f];
+            }
+            coarse.iterations = trial.state.iterations;
+            coarse.maximum_volume_residual = trial.state.maximum_volume_residual;
             if let Some(samples) = &mut run.output.reference {
                 samples.accept_refined_volumes(&trial.reference_volumes);
             }
-            self.perimeter = trial.perimeter;
+            self.perimeter = trial.perimeter.take();
             run.forcing
                 .commit_refinement(&trial.forcing, &region.cells, &region.inside);
             run.engine.record_refinement(
-                &trial.state,
-                trial.reference,
+                coarse,
+                &trial.reference,
+                &region.cells,
                 fraction,
                 trial.max_depth_residual,
             );
-            *coarse = trial.state;
-            stats.substep_seconds += started.elapsed().as_secs_f64();
+            timer.finish(stats);
+            self.inside = region.inside;
         }
-        self.previous_rate = rates;
+        self.rates = std::mem::replace(&mut self.previous_rate, rates);
         Ok(refined)
     }
 }
@@ -1237,14 +1450,16 @@ mod tests {
             assert_eq!(trial.state.stage[360], run.state.stage[360]);
             assert_eq!(taken, trial.excess[360]);
             assert_eq!(taken > 0.0, raining);
-            assert!(
-                trial
-                    .state
-                    .stage
-                    .iter()
-                    .zip(&run.geometry.mesh.cells)
-                    .all(|(&z, cell)| z >= f64::from(cell.minimum_elevation))
-            );
+            // Only selected rows in the scratch stage are solved. Check
+            // every physical cell of the combined state.
+            for (i, &inside) in patch.inside.iter().enumerate() {
+                let stage = if inside {
+                    trial.state.stage[i]
+                } else {
+                    coarse.stage[i]
+                };
+                assert!(stage >= f64::from(run.geometry.mesh.cells[i].minimum_elevation));
+            }
         }
     }
 
@@ -1276,7 +1491,7 @@ mod tests {
         coarse.stage[seed] += 0.1;
         let mut refinement = Refiner::new(Config::default());
         refinement.previous_rate = vec![0.0; n];
-        let marked = |z: &[f64], step: &Step| {
+        let mut marked = |z: &[f64], step: &Step| {
             let rates: Vec<_> = step
                 .stage
                 .iter()
@@ -1332,7 +1547,7 @@ mod tests {
             share: 1.0,
         };
         let rain_hours = [30.0 / 3600.0, 60.0 / 3600.0];
-        let bytes = |loss: &LossState<'_>| {
+        let bytes = |loss: &crate::infiltration::LossState<'_>| {
             let mut writer = crate::checkpoint::Writer::default();
             loss.save(&mut writer);
             writer.0
@@ -1343,6 +1558,7 @@ mod tests {
                 .unwrap();
             let mut refiner = Refiner::new(Config {
                 max_fraction: 0.5,
+                full_closure: true,
                 ..Config::default()
             });
             let advance = |run: &mut AreaRun<'_>, start: f64, end: f64| {
@@ -1482,7 +1698,9 @@ mod tests {
         // An isolated dry cell would be clamped. Reject the entire trial.
         let face = mesh.cell_faces(i)[0];
         coarse.discharge[face.face] = f64::from(face.orientation);
-        let mut grid = Grid::new(&run, &region, &coarse, 30.0, 8).unwrap();
+        let mut timer = Timer::new();
+        let mut local = vec![0; mesh.physical_cell_count];
+        let mut grid = Grid::new(&run, &region, &coarse, 30.0, 8, &mut local, &mut timer).unwrap();
         assert_eq!(grid.matrix.pattern.n, 1);
         assert_eq!(grid.border, [-3.75]);
         assert!(
@@ -1502,7 +1720,9 @@ mod tests {
         );
         coarse.stage.clone_from(&run.state.stage);
         coarse.discharge[face.face] *= -1.0;
-        let mut grid = Grid::new(&run, &region, &coarse, 30.0, 8).unwrap();
+        let mut timer = Timer::new();
+        let mut local = vec![0; mesh.physical_cell_count];
+        let mut grid = Grid::new(&run, &region, &coarse, 30.0, 8, &mut local, &mut timer).unwrap();
         for _ in 0..8 {
             grid.solve(
                 run.geometry,

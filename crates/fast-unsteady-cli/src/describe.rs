@@ -155,6 +155,7 @@ pub fn report() -> Value {
                 fast_unsteady_2d::dw_substep::RINGS_ENV,
                 fast_unsteady_2d::dw_substep::FRACTION_ENV,
                 fast_unsteady_2d::dw_substep::ESTIMATOR_ENV,
+                fast_unsteady_2d::dw_substep::FULL_CLOSURE_ENV,
             ]
         },
         // Without it, a plan takes the keys it needs whose feature no comparison contradicts.

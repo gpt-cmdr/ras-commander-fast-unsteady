@@ -484,6 +484,7 @@ pub(super) fn valley(interval: &str, refine: bool) -> Model {
     model.redo_halvings = REDO_HALVINGS;
     model.substep = refine.then_some(dw_substep::Config {
         max_fraction: 0.5,
+        full_closure: true,
         ..Default::default()
     });
     model
@@ -520,6 +521,7 @@ fn substep_reference_line_integrates_the_ramp_on_both_clocks() {
         for refine in [false, true] {
             model.substep = refine.then_some(dw_substep::Config {
                 max_fraction: 0.5,
+                full_closure: true,
                 ..Default::default()
             });
             let output = if adaptive {
@@ -765,6 +767,7 @@ fn substep_adaptive_refines_on_the_accepted_clock() {
         let coarse = model.run_native_courant(solver, 30, 30, false).unwrap();
         model.substep = Some(dw_substep::Config {
             max_fraction: 0.5,
+            full_closure: true,
             ..Default::default()
         });
         let out = model.run_native_courant(solver, 30, 30, false).unwrap();
@@ -783,6 +786,14 @@ fn substep_adaptive_refines_on_the_accepted_clock() {
         assert!(stats.steps > stats.full_fallbacks);
         assert!(stats.widened_steps <= stats.steps);
         assert!(stats.substep_seconds > 0.0 && stats.substep_seconds.is_finite());
+        let phases = [
+            stats.substep_forcing_seconds,
+            stats.substep_assembly_seconds,
+            stats.substep_solve_seconds,
+            stats.substep_closure_copy_seconds,
+        ];
+        assert!(phases.iter().all(|&v| v > 0.0));
+        assert!(phases.iter().sum::<f64>() <= stats.substep_seconds);
         assert!(
             stats.marked_cell_fraction_mean > 0.0
                 && stats.marked_cell_fraction_mean <= stats.marked_cell_fraction_max

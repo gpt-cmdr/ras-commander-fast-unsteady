@@ -567,12 +567,14 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let env = [("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "1000000")];
     let fraction = "FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION";
     let estimator = "FAST_UNSTEADY_DW_LOCAL_ESTIMATOR";
+    let full_closure = "FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE";
     let malformed = [
         ("FAST_UNSTEADY_DW_LOCAL_M", "bad"),
         ("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "bad"),
         ("FAST_UNSTEADY_DW_LOCAL_RINGS", "bad"),
         (fraction, "NaN"),
         (estimator, "unknown"),
+        (full_closure, "2"),
     ];
     let off_caps = run(&["capabilities", text(&input)], &malformed);
     assert_eq!(off_caps.code, Some(0), "{}", off_caps.stderr);
@@ -584,6 +586,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let settings = &on.report["engine_report"]["dw_local_substep"];
     assert_eq!(settings["max_fraction"], 0.05);
     assert_eq!(settings["estimator"], "stage");
+    assert_eq!(settings["full_closure"], true);
     assert_eq!(on.report["engine_report"]["substep_steps"], 0);
     assert_eq!(on.report["engine_report"]["substep_seconds"], 0.0);
     assert_eq!(final_stages(&plain), final_stages(&quiet));
@@ -605,6 +608,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
             ("FAST_UNSTEADY_DW_LOCAL_M", "4"),
             (fraction, "1"),
             (estimator, "hydraulic"),
+            (full_closure, "1"),
         ],
     );
     assert!(result.written(), "{} {}", result.stderr, result.report);
@@ -615,6 +619,18 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     );
     let engine = &result.report["engine_report"];
     assert_eq!(engine["accuracy_tier"], "unqualified");
+    let detail = &engine["dw_local_substep"];
+    assert_eq!(detail["full_closure"], true);
+    let phases = [
+        "substep_forcing_seconds",
+        "substep_assembly_seconds",
+        "substep_solve_seconds",
+        "substep_closure_copy_seconds",
+    ]
+    .map(|field| detail[field].as_f64().unwrap());
+    assert!(phases.iter().all(|&v| v >= 0.0));
+    assert_eq!(detail["substep_seconds"], engine["substep_seconds"]);
+    assert!(phases.iter().sum::<f64>() <= detail["substep_seconds"].as_f64().unwrap());
     assert_eq!(engine["dw_local_substep"]["M"], 4);
     assert_eq!(engine["dw_local_substep"]["m"], 4);
     assert_eq!(engine["dw_local_substep"]["rings"], 2);
@@ -639,7 +655,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
         &adaptive,
         &scratch.path("adaptive.hdf"),
         &grant,
-        &[(fraction, "1")],
+        &[(fraction, "1"), (full_closure, "1")],
     );
     assert!(result.written(), "{} {}", result.stderr, result.report);
     let engine = &result.report["engine_report"];
@@ -664,6 +680,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
         (fraction, "1.1"),
         (fraction, "NaN"),
         (estimator, "unknown"),
+        (full_closure, "2"),
     ] {
         let caps = run(&["capabilities", text(&input), grant[0], key], &[setting]);
         let bad = solve(&input, &out, &grant, &[setting]);

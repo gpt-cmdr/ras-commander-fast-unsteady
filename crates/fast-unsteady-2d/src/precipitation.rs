@@ -237,6 +237,10 @@ struct AreaStencil {
 /// One native "metdata" object: the previous and next pushed columns and their times.
 #[derive(Debug, Clone)]
 struct MetSlot {
+    // Column identities let a local trial carry just the interpolation clock.
+    // A changed bracket is materialized on the next use of that stencil.
+    columns: [Option<usize>; 2],
+    pending: bool,
     started: bool,
     t0: f64,
     t1: f64,
@@ -263,7 +267,27 @@ impl RainState {
     }
 }
 
+/// A local trial uses the ordinary interpolation kernel, with the same
+/// stencil order for each cell but no entries for cells outside the patch.
+pub(crate) struct PatchRain {
+    stencil: AreaStencil,
+    pub(crate) state: RainState,
+    pub(crate) rates: Vec<f64>,
+}
+
 impl RainState {
+    pub(crate) fn cursor(&self) -> Self {
+        let mut cursor = GriddedRain::state_of(0);
+        cursor.adopt_clock(self);
+        cursor
+    }
+
+    pub(crate) fn adopt_clock(&mut self, other: &Self) {
+        self.two_lanes = other.two_lanes;
+        self.begin.adopt(&other.begin);
+        self.end.adopt(&other.end);
+    }
+
     /// Write both interpolation slots (a slab checkpoint). The scratch column is rebuilt.
     pub(crate) fn save(&self, out: &mut crate::checkpoint::Writer) {
         for slot in [&self.begin, &self.end] {
@@ -306,6 +330,8 @@ fn two_lane_sum(indexes: &[usize], weights: &[f32], row: &[f32]) -> f64 {
 impl MetSlot {
     fn new(count: usize) -> Self {
         Self {
+            columns: [None; 2],
+            pending: false,
             started: false,
             t0: 0.0,
             t1: -1e30,
@@ -314,11 +340,22 @@ impl MetSlot {
         }
     }
 
-    fn push(&mut self, time: f64, column: impl FnOnce(&mut [f64])) {
+    fn adopt(&mut self, other: &Self) {
+        self.pending |= self.columns != other.columns;
+        self.columns = other.columns;
+        self.started = other.started;
+        self.t0 = other.t0;
+        self.t1 = other.t1;
+    }
+
+    fn push(&mut self, index: usize, time: f64, column: impl FnOnce(&mut [f64])) {
         if (self.t1 - time).abs() < 1e-10 {
             return;
         }
+        self.columns[0] = self.columns[1];
+        self.columns[1] = Some(index);
         if self.t1 < -1e-20 {
+            self.columns[0] = None;
             self.previous.fill(0.0);
         } else {
             std::mem::swap(&mut self.previous, &mut self.next);
@@ -328,6 +365,7 @@ impl MetSlot {
         self.started = true;
         self.t1 = time;
         if (self.t0 - self.t1).abs() < 1e-10 {
+            self.columns[0] = Some(index);
             self.previous.copy_from_slice(&self.next);
         }
     }
@@ -849,6 +887,57 @@ impl GriddedRain {
         Self::state_of(self.areas.get(area).map_or(0, |a| a.count))
     }
 
+    pub(crate) fn refinement_trial(
+        &self,
+        area: usize,
+        cursor: &RainState,
+        cells: &[usize],
+    ) -> Result<PatchRain, String> {
+        let source = self.areas.get(area).ok_or("unknown rainfall area")?;
+        let mut stencil = AreaStencil {
+            count: cells.len(),
+            spans: Vec::new(),
+            indexes: Vec::new(),
+            weights: Vec::new(),
+        };
+        if !source.spans.is_empty() {
+            for &i in cells {
+                let span = source.spans[i].clone();
+                let start = stencil.indexes.len();
+                stencil
+                    .indexes
+                    .extend_from_slice(&source.indexes[span.clone()]);
+                stencil.weights.extend_from_slice(&source.weights[span]);
+                stencil.spans.push(start..stencil.indexes.len());
+            }
+        }
+        let mut state = Self::state_of(cells.len());
+        state.adopt_clock(cursor);
+        Ok(PatchRain {
+            stencil,
+            state,
+            rates: vec![0.0; cells.len()],
+        })
+    }
+
+    pub(crate) fn refinement_rates(
+        &self,
+        patch: &mut PatchRain,
+        begin: f64,
+        end: f64,
+        seconds: f64,
+    ) -> Result<(), String> {
+        self.stencil_rates(
+            None,
+            &patch.stencil,
+            &mut patch.state,
+            begin,
+            end,
+            seconds,
+            &mut patch.rates,
+        )
+    }
+
     fn state_of(count: usize) -> RainState {
         RainState {
             begin: MetSlot::new(count),
@@ -914,6 +1003,8 @@ impl GriddedRain {
         let upper = self.times.partition_point(|&time| f64::from(time) < hours);
         let before = upper.saturating_sub(1);
         let after = upper.min(self.times.len() - 1);
+        slot.columns = [Some(before), Some(after)];
+        slot.pending = false;
         slot.started = true;
         slot.t0 = f64::from(self.times[before]);
         slot.t1 = f64::from(self.times[after]);
@@ -1039,10 +1130,28 @@ impl GriddedRain {
             let dt32 = (step_seconds as f32) / 3600.0;
             let first = self.index_at(t32);
             let last = self.index_at(t32 + dt32);
-            state.begin.push(f64::from(self.times[first]), |out| {
-                self.column(stencil, first, two_lanes, out)
-            });
-            state.end.push(f64::from(self.times[last]), |out| {
+            for slot in [&mut state.begin, &mut state.end] {
+                if slot.pending {
+                    for (column, values) in slot
+                        .columns
+                        .into_iter()
+                        .zip([&mut slot.previous, &mut slot.next])
+                    {
+                        if let Some(index) = column {
+                            self.column(stencil, index, two_lanes, values);
+                        } else {
+                            values.fill(0.0);
+                        }
+                    }
+                    slot.pending = false;
+                }
+            }
+            state
+                .begin
+                .push(first, f64::from(self.times[first]), |out| {
+                    self.column(stencil, first, two_lanes, out)
+                });
+            state.end.push(last, f64::from(self.times[last]), |out| {
                 self.column(stencil, last, two_lanes, out)
             });
             // Both interpolations in one pass over the cells ([`MetSlot::at`] twice).
@@ -1175,6 +1284,59 @@ mod tests {
             split_straddles: false,
             period_rates: None,
             warmup_rate: None,
+        }
+    }
+
+    #[test]
+    fn substep_patch_preserves_rain_brackets_and_stencil_order() {
+        let mut rain = rain();
+        rain.areas = Arc::new(vec![AreaStencil {
+            count: 3,
+            spans: vec![0..3, 3..4, 4..7],
+            indexes: vec![0; 7],
+            weights: vec![0.2, 0.7, 0.1, 1.0, 0.1, 0.2, 0.7],
+        }]);
+        for split in [false, true] {
+            rain.split_straddles = split;
+            for two_lanes in [false, true] {
+                let mut state = rain.state(0);
+                state.two_lanes = two_lanes;
+                let mut rates = [0.0; 3];
+                rain.step_rates(0, &mut state, 0.0, 30.0 / 3600.0, 30.0, &mut rates)
+                    .unwrap();
+                let mut full = state.clone();
+                let cells = [2, 0];
+                let mut patch = rain.refinement_trial(0, &state.cursor(), &cells).unwrap();
+                // The coarse and fine clocks push different brackets.
+                rain.step_rates(
+                    0,
+                    &mut state,
+                    30.0 / 3600.0,
+                    105.0 / 3600.0,
+                    75.0,
+                    &mut rates,
+                )
+                .unwrap();
+                for t in [30.0, 55.0, 80.0] {
+                    let (a, b) = (t / 3600.0, (t + 25.0) / 3600.0);
+                    rain.step_rates(0, &mut full, a, b, 25.0, &mut rates)
+                        .unwrap();
+                    rain.refinement_rates(&mut patch, a, b, 25.0).unwrap();
+                    for (&i, &rate) in cells.iter().zip(&patch.rates) {
+                        assert_eq!(rates[i].to_bits(), rate.to_bits());
+                    }
+                }
+                state.adopt_clock(&patch.state);
+                for t in [105.0, 120.0, 135.0] {
+                    let (a, b) = (t / 3600.0, (t + 15.0) / 3600.0);
+                    let mut merged = [0.0; 3];
+                    rain.step_rates(0, &mut full, a, b, 15.0, &mut rates)
+                        .unwrap();
+                    rain.step_rates(0, &mut state, a, b, 15.0, &mut merged)
+                        .unwrap();
+                    assert_eq!(rates.map(f64::to_bits), merged.map(f64::to_bits));
+                }
+            }
         }
     }
 

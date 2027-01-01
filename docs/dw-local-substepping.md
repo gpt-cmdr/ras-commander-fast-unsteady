@@ -26,9 +26,10 @@ reject invalid settings with exit code 2 before opening the plan.
 | `FAST_UNSTEADY_DW_LOCAL_RINGS` | 2 | Minimum number of neighboring cell rings, from 2 through 64 |
 | `FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION` | 0.05 | Fraction of active cells available for local refinement, greater than 0 and at most 1 |
 | `FAST_UNSTEADY_DW_LOCAL_ESTIMATOR` | `stage` | Use `stage` or `hydraulic` for the temporal error test |
+| `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE` | 1 | Set to 1 for an additional whole-mesh closure check or 0 for patch closure alone |
 
 For example, in PowerShell, `$env:FAST_UNSTEADY_DW_LOCAL_M = '4'` selects four pieces.
-The receipt records `tol_ft`, `m` (also `M`), `rings`, `max_fraction` and `estimator`
+The receipt records `tol_ft`, `m` (also `M`), `rings`, `max_fraction`, `estimator` and `full_closure`
 in `engine_report.dw_local_substep`.
 
 ## Scope
@@ -90,9 +91,10 @@ the full-mesh safety path, even at a large marking tolerance.
    would exceed the budget, discard that candidate and try the next cluster. Dropped
    cells keep their converged coarse result.
 4. Start a trial at `z_n` with its own rain cursor and boundary stage memory. Re-evaluate
-   rain over each piece and selected hydrographs at its end. Forcing uses the mesh-wide gradient
-   stencils with exterior stages at `z_n`. Only selected cells enter the sparse implicit
-   solve. Each interior face contributes one transfer with opposite signs. A cut face has
+   rain over each piece and selected hydrographs at its end. Refresh the normals on all
+   faces incident to the patch, including cut faces with exterior stages at `z_n`.
+   This preserves the gradient stencils on solved faces. Analyze the compact sparse
+   pattern once per attempt and reuse it across pieces and Newton iterations. Each interior face contributes one transfer with opposite signs. A cut face has
    no pressure coupling. Its prescribed contribution to the inside cell is
    `-sign * (Q_coarse * dt) / M`. The power-of-two division preserves the coarse transfer
    to floating-point precision. The exterior already includes the opposite transfer.
@@ -110,9 +112,14 @@ all clusters in the failed trial as dropped. **Only coarse non-convergence trigg
 whole-mesh retry.** This safety solve is exempt from the local budget. It restarts from
 the original state in `M` pieces and doubles that count up to four times if needed.
 A failure at that limit stops the run.
-No negative-volume clamp or unconverged refined interval is accepted. The interval closure
-limit is `1e-11 * max(1 ft³, initial storage + absolute external transfers + rainfall excess)`.
-Coarse steps retained without marks keep their original convergence and volume rules.
+No negative-volume clamp or unconverged refined interval is accepted. Patch closure compares
+the selected storage change with rainfall excess, signed external line volumes and the
+net prescribed cut volume. Its limit is
+`1e-11 * max(1 ft³, initial storage + absolute external transfers + rainfall excess + abs(net cut volume))`.
+With `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE=1`, a second check uses all physical cells and
+all external transfers. Cut fluxes then cancel. A failure of either check discards the trial.
+The second check can reject a locally balanced patch because of residuals in the unchanged
+coarse exterior. Coarse steps retained without marks keep their original convergence and volume rules.
 
 ## External withdrawals
 
@@ -129,8 +136,9 @@ Every attempt starts with the rain cursor and per-cell storm history at the begi
 the coarse interval. Each piece routes gross rain through the same cumulative SCS
 curve-number method, including the cell's abstraction ratio, minimum rate and pervious
 fraction. The hydraulic source is the resulting excess. Reported precipitation remains
-gross. Rain interpolation and loss evaluation use mesh-wide arrays. Only the selected
-cells enter the local hydraulic solve.
+gross. Fine rain stencils and storm records contain only selected rows. Each row
+keeps its original stencil order. The accepted rain cursor carries the column identities
+needed to rebuild changed interpolation brackets on the next coarse step.
 
 A successful trial replaces the loss record only for those cells. Exterior cells keep
 their coarse record. Finer sampling can change when abstraction is satisfied or a minimum
@@ -166,11 +174,26 @@ the departure in `known_differences`. `describe` lists the option without openin
 | `substep_largest_count` | Largest number of pieces in an accepted interval, zero without refinement |
 | `substep_marked_cell_fraction_mean` | Mean fraction of physical cells solved again over refined intervals, counting full retries as 1 |
 | `substep_marked_cell_fraction_max` | Largest such fraction |
-| `substep_mass_closure_ft3` | Sum of absolute storage-change minus net-input errors over refined intervals, in cubic feet |
+| `substep_mass_closure_ft3` | Sum of absolute balance errors in cubic feet over accepted trials, measured on the patch or on the combined mesh when full closure is enabled |
 
 `fraction_mean` and `fraction_max` are aliases of the buffered
 `substep_marked_cell_fraction_mean` and `substep_marked_cell_fraction_max`.
 A run can have marks and dropped clusters with zero refined intervals.
+
+The `dw_local_substep` object repeats `substep_seconds` and splits that wall time into
+four non-overlapping phases. Their sum is at most the total, which includes timing overhead.
+
+| Field under `engine_report.dw_local_substep` | Work measured in seconds |
+| --- | --- |
+| `substep_forcing_seconds` | Rain, losses, face and boundary forcing, withdrawal limits |
+| `substep_assembly_seconds` | Compact CSR construction, matrix and right-hand side assembly, residuals and corrections |
+| `substep_solve_seconds` | Symbolic analysis, numerical factorization and linear solves |
+| `substep_closure_copy_seconds` | Patch setup, stage and flow copies, volume accounting, closure checks and commit |
+
+Mesh-indexed buffers are allocated on the first trial and reused. The initial coarse
+solve and error estimator still cover the mesh. The piece loop visits patch cells,
+incident faces, selected lines and any requested reference and region faces. Full
+retries and the optional whole-mesh check cost more than a local trial.
 
 ## Reproducing the synthetic check
 

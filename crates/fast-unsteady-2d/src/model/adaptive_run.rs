@@ -551,9 +551,9 @@ impl Model {
     /// A step that does not converge is taken in smaller pieces ([`crate::pieces`]). The ladder
     /// then goes on from the last piece, with its Courant numbers taken over the whole step.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn courant_step(
+    pub(super) fn courant_step<'a>(
         &self,
-        runs: &mut [AreaRun<'_>],
+        runs: &mut [AreaRun<'a>],
         clock: &mut NativeStepController,
         step: &ClockStep,
         hours: f64,
@@ -561,7 +561,7 @@ impl Model {
         face_courant: &mut [(Vec<f32>, Vec<f32>)],
         area_courant: &mut [(f32, i32)],
         mut regions: Option<&mut RegionRun<'_>>,
-        mut refinement: Option<&mut Refiner>,
+        mut refinement: Option<&mut Refiner<'a>>,
     ) -> Result<StepCourant, String> {
         for run in runs.iter_mut() {
             run.redoes = self.redo_halvings > 0 || refinement.is_some();
@@ -569,7 +569,7 @@ impl Model {
         let mut pieces = Pieces::new(self.redo_halvings);
         loop {
             let span = pieces.span(hours, step.end_hours, step.seconds);
-            let start = (pieces.may_split() || refinement.is_some())
+            let start = (pieces.may_split() && refinement.is_none())
                 .then(|| runs.iter().map(AreaRun::before_step).collect::<Vec<_>>());
             let Some(step_courant) = self.courant_piece(
                 runs,
@@ -609,21 +609,25 @@ impl Model {
     /// Take one piece of a Courant step, or give `None` after undoing it when it did not converge
     /// and `start` says that it may be split.
     #[allow(clippy::too_many_arguments)]
-    fn courant_piece(
+    fn courant_piece<'a>(
         &self,
-        runs: &mut [AreaRun<'_>],
+        runs: &mut [AreaRun<'a>],
         pieces: &mut Pieces,
         span: Span,
         start: Option<Vec<BeforeStep>>,
         courant_scale: f64,
         face_courant: &mut [(Vec<f32>, Vec<f32>)],
         area_courant: &mut [(f32, i32)],
-        refinement: Option<&mut Refiner>,
+        refinement: Option<&mut Refiner<'a>>,
     ) -> Result<Option<StepCourant>, String> {
         let hours = span.start;
         let next_hours = span.end;
         let step_seconds = span.seconds;
         let t1 = next_hours * 3600.0;
+        let rain_cursor = refinement
+            .as_ref()
+            .and_then(|_| runs[0].rain.as_ref())
+            .map(|rain| rain.state.cursor());
         let mut accepted = Vec::with_capacity(runs.len());
         for (i, area) in runs.iter_mut().enumerate() {
             if let Some(rain) = &self.precipitation {
@@ -699,7 +703,7 @@ impl Model {
                     ..span
                 },
                 [hours, next_hours],
-                start.as_ref().and_then(|s| s[0].rain.as_ref()),
+                rain_cursor.as_ref(),
             )?
         } else {
             false
