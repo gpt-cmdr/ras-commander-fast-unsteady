@@ -6,7 +6,8 @@ bridge inside one 2D flow area, modeled with the preprocessor's 1D rating-curve 
 Under the 6.6 rules, fixed-step diffusion wave needs the explicit opt-in
 `--allow-unqualified-feature geometry.2d_bridges`. This applies even when the plan selects
 6.6 by file version and every bridge is aligned. Under the 7.0 rules diffusion wave runs with
-a warning and SWE-ELM needs the opt-in. The engine reports these runs as unqualified.
+a warning unless the plan also has an [internal inflow](#bridges-with-an-internal-inflow).
+That combination and SWE-ELM require the bridge opt-in. The engine reports these runs as unqualified.
 Under 7.0, **no opt-in allows a cell on both sides**. A refusal names all failing bridges
 and gives the reason for each.
 
@@ -383,6 +384,12 @@ diffusion-wave steps. In 19 configurations run with each of HEC-RAS 6.6
 and 7.0.2, both versions identified the same conflict cells in 11 cases
 and completed the other eight. This tests startup only. It does not
 establish hydraulic agreement or cover pumps, drop inlets or internal stage lines.
+
+### Bridges with an internal inflow
+
+With the line clear of every deck, the [BaldEagle inflow trial](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/232935770f237406df2a93e9e8918700c7db5684/docs/2d-bridges.md#bridges-with-an-internal-inflow)
+missed L2 at both output intervals. Both rule sets therefore require
+`--allow-unqualified-feature geometry.2d_bridges` for this combination.
 
 ## Files of HEC-RAS 6.6 and 6.4.1
 
