@@ -2579,6 +2579,14 @@ FU_R25_API int fu_gpu_r25_step(void* engine, double g, int again, int raining, c
     return 0;
 }
 
+FU_R25_API int fu_gpu_r25_read_rain_flow(void* engine, double* flow) {
+    fu_r25::Engine* e = fu_r25::as_engine(engine);
+    if (!fu_r25::on(e) || !e->d.rain || !flow) return 1;
+    if (fu_r25::get(e, flow, e->d.rain_flow, e->d.nc)) return 0;
+    fu_r25::fail(e, "reading rain flows failed");
+    return 1;
+}
+
 FU_R25_API int fu_gpu_r25_read_diag(void* engine, double* limit, uint8_t* level, uint8_t* face_level) {
     fu_r25::Engine* e = fu_r25::as_engine(engine);
     if (!fu_r25::on(e)) return 1;

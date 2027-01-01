@@ -177,6 +177,9 @@ FU_R25_API int fu_gpu_r25_limits(void* engine, const double* source, const doubl
 // state as it was. `rain_mean` holds the mean rate of each column over the step, ft/s
 // (rain_columns). When raining, NULL reuses the last upload. Pass raining=0 during warm-up.
 FU_R25_API int fu_gpu_r25_step(void* engine, double g, int again, int raining, const double* rain_mean, int* accepted);
+
+// Optional ABI 3 extension: the rain taken (ft3/s) on the last attempt, nc doubles.
+FU_R25_API int fu_gpu_r25_read_rain_flow(void* engine, double* flow);
 // The limits of the last `limits` call (nc), the cell levels (nc) and the face levels (nf) of the
 // last step, for tests. Any output may be NULL.
 FU_R25_API int fu_gpu_r25_read_diag(void* engine, double* limit, uint8_t* level, uint8_t* face_level);

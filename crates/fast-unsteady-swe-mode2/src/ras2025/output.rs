@@ -17,6 +17,15 @@ pub(super) fn number(name: &str, value: f64) -> Attr {
     Attr::numbers(name, H5Type::Float { size: 8 }, 1, bytes)
 }
 
+/// Additional attributes only for opted-in runs. Keep the original Rain attribute
+/// as the water actually received by the mesh.
+pub(super) fn rain_attrs(attrs: &mut Vec<Attr>, v: super::infiltration::Volumes) {
+    attrs.push(Attr::text("InfiltrationFeature", super::infiltration::KEY));
+    attrs.push(number("Rain Gross", v.gross));
+    attrs.push(number("Infiltration Loss", v.loss));
+    attrs.push(number("Rain Excess", v.excess));
+}
+
 /// The engines of this physics, by the names they give themselves.
 pub(super) const ENGINES: [&str; 2] = ["cpu", "gpu"];
 
@@ -53,6 +62,10 @@ pub fn write(
     if p.rain.is_some() {
         attrs.push(number("Rain", report.ledger.rain));
         attrs.push(number("Rain Not Taken", report.ledger.rain_missed));
+    }
+    if let (Some(layer), Some(cells)) = (&p.infiltration, &report.rain_by_cell) {
+        attrs.push(Attr::text("Infiltration Method", layer.method()));
+        rain_attrs(&mut attrs, cells.iter().copied().sum());
     }
     let file = File {
         attrs: vec![Attr::text("File Type", FILE_TYPE)],
@@ -101,6 +114,23 @@ pub(super) fn area_datasets(
         table("Face Velocity", &rows.velocity, p.mesh.nf),
         table("Face Flow", &rows.flow, p.mesh.nf),
     ];
+    if let Some(cells) = &report.rain_by_cell {
+        let values = |name: &str, field: fn(&super::infiltration::Volumes) -> f64| {
+            let v: Vec<_> = cells.iter().map(field).collect();
+            f64_dataset(
+                &format!("{group}/Cell {name}"),
+                &[p.mesh.nc as u64],
+                &v,
+                vec![Attr::text("Units", "ft3")],
+            )
+        };
+        datasets.extend([
+            values("Rain Gross", |v| v.gross),
+            values("Infiltration Loss", |v| v.loss),
+            values("Rain Excess", |v| v.excess),
+            values("Rain Not Taken", |v| v.missed),
+        ]);
+    }
     if !p.culverts.is_empty() {
         let n = p.culverts.len();
         let names: Vec<String> = p.culverts.iter().map(|b| b.name.clone()).collect();

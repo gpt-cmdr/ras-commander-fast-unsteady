@@ -74,6 +74,11 @@ impl MultiProblem {
                 return Err(bad(format!("duplicate 2D flow area name {:?}", area.area)));
             }
             area.check()?;
+            if area.infiltration.is_some() != self.areas[0].infiltration.is_some() {
+                return Err(bad(
+                    "the infiltration extension must cover all area ledgers",
+                ));
+            }
             if &area.plan != first_plan {
                 return Err(bad(format!(
                     "2D flow area {:?} does not share the plan settings of {:?}",
@@ -123,6 +128,17 @@ impl MultiReport {
             }
         }
         Ok(())
+    }
+
+    pub fn total_rain(&self) -> Option<super::infiltration::Volumes> {
+        self.areas.first()?.rain_by_cell.as_ref()?;
+        Some(
+            self.areas
+                .iter()
+                .filter_map(|r| r.rain_by_cell.as_ref())
+                .flat_map(|cells| cells.iter().copied())
+                .sum(),
+        )
     }
 
     pub fn total_start_volume(&self) -> f64 {
@@ -293,6 +309,14 @@ fn assign_bc_line(
 ///
 /// Single-area files delegate directly to [`super::load::load`].
 pub fn load(path: &Path) -> Result<MultiProblem, Mode2Error> {
+    load_with(path, None)
+}
+
+/// Apply an explicitly granted infiltration reader to every declared area.
+pub fn load_with(
+    path: &Path,
+    extension: Option<&super::infiltration::Extension>,
+) -> Result<MultiProblem, Mode2Error> {
     let h = H5::open(path).map_err(bad)?;
     let r = Reader { h: &h };
     units(&r)?;
@@ -313,11 +337,10 @@ pub fn load(path: &Path) -> Result<MultiProblem, Mode2Error> {
         // Drop the handle before delegating so single-area files follow the exact legacy path.
         drop(h);
         return Ok(MultiProblem {
-            areas: vec![super::load::load(path)?],
+            areas: vec![super::load::load_with(path, extension)?],
         });
     }
     let plan = load_plan(&r)?;
-    validate_geometry(&h)?;
 
     let mut area_names = Vec::with_capacity(names.len());
     let mut seen = HashSet::with_capacity(names.len());
@@ -339,6 +362,7 @@ pub fn load(path: &Path) -> Result<MultiProblem, Mode2Error> {
         area_names.push(name);
     }
 
+    validate_geometry(&h, &area_names, extension)?;
     // Refuse any unexpected subgroup under Geometry/2D Flow Areas (such as inter-area connections).
     let (subgroups, _) = h.members(AREAS).map_err(bad)?;
     for sub in &subgroups {
@@ -380,6 +404,9 @@ pub fn load(path: &Path) -> Result<MultiProblem, Mode2Error> {
     {
         let (depth, velocity) = read_initial(&h, &area, &mesh, &boundaries)?;
         areas.push(Problem {
+            infiltration: extension
+                .map(|ext| ext.read(&h, &area, mesh.nc))
+                .transpose()?,
             rain: super::weather::load(&h, &mesh, plan.start)?,
             culverts,
             mesh,
@@ -564,6 +591,9 @@ pub fn write(
         root_group_attrs.push(number("Rain", total_ledger.rain));
         root_group_attrs.push(number("Rain Not Taken", total_ledger.rain_missed));
     }
+    if let Some(total) = report.total_rain() {
+        super::output::rain_attrs(&mut root_group_attrs, total);
+    }
     let mut group_attrs = Vec::with_capacity(1 + p.areas.len());
     group_attrs.push((HDF_GROUP.to_string(), root_group_attrs));
 
@@ -592,6 +622,10 @@ pub fn write(
         if area.rain.is_some() {
             area_attrs.push(number("Rain", rep.ledger.rain));
             area_attrs.push(number("Rain Not Taken", rep.ledger.rain_missed));
+        }
+        if let (Some(layer), Some(cells)) = (&area.infiltration, &rep.rain_by_cell) {
+            area_attrs.push(Attr::text("Infiltration Method", layer.method()));
+            super::output::rain_attrs(&mut area_attrs, cells.iter().copied().sum());
         }
         group_attrs.push((group, area_attrs));
     }
