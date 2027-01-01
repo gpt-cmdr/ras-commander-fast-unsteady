@@ -76,6 +76,49 @@ enum Status {
     Refused,
 }
 
+/// How a solver on a plan's route responds to `--threads N`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Threading {
+    /// Ignores `--threads N > 1` and executes on 1 CPU thread (`max_threads: 1`).
+    Single,
+    /// Honors `--threads N` across multiple CPU threads (`max_threads: null`, or a finite
+    /// small-mesh cap such as 4 for standalone 2D diffusion wave below 10,000 physical cells).
+    Multi,
+    /// Steps on the CUDA device; CPU `--threads` does not govern stepping (`max_threads: null`).
+    Device,
+}
+
+/// Pre-run threading capability for `route` and `backend` on a plan with `cell_count_2d` physical
+/// 2D cells, matching what `solve` executes and reports in `threads`.
+pub(crate) fn route_threading(
+    route: Route,
+    backend: Option<Backend>,
+    cell_count_2d: Option<u64>,
+) -> (Threading, Option<usize>) {
+    if backend.is_some_and(Backend::is_resident) {
+        return (Threading::Device, None);
+    }
+    match route {
+        Route::Fd1d
+        | Route::Fv1d { .. }
+        | Route::TwoD(
+            route::Engine::CoupledDiffusionWave
+            | route::Engine::CoupledFv1dDiffusionWave
+            | route::Engine::DirectCoupledDiffusionWave,
+        ) => (Threading::Single, Some(1)),
+        Route::TwoD(route::Engine::DiffusionWave) => {
+            let cap = cell_count_2d
+                .filter(|&n| n < route::DW_THREADS_MIN_CELLS)
+                .map(|_| route::DW_SMALL_MESH_THREADS);
+            (Threading::Multi, cap)
+        }
+        Route::TwoD(
+            route::Engine::SweElm | route::Engine::SweLia | route::Engine::CoupledSweElm,
+        ) => (Threading::Multi, None),
+    }
+}
+
 #[derive(Serialize)]
 struct Row {
     solver: &'static str,
@@ -86,6 +129,9 @@ struct Row {
     plain_reason: Option<&'static str>,
     reason_key: Option<String>,
     qualified: bool,
+    route: Option<&'static str>,
+    threading: Option<Threading>,
+    max_threads: Option<usize>,
     exit_code: u8,
     refusals: Vec<Value>,
     warnings: Vec<Value>,
@@ -107,6 +153,9 @@ impl Row {
             plain_reason: None,
             reason_key: None,
             qualified: false,
+            route: None,
+            threading: None,
+            max_threads: None,
             exit_code: 3,
             refusals: Vec::new(),
             warnings: Vec::new(),
@@ -357,28 +406,32 @@ fn required_keys(
     b: &Bundle,
     args: &Args,
     first: &opt_in_hints::Hints,
-) -> Result<Vec<String>, (u8, String)> {
+) -> Result<(Vec<String>, Option<Route>), (u8, String)> {
     let mut keys = Vec::new();
     let mut hints = first.clone();
+    let mut admitted_route;
     loop {
         // Each search considers only grants absent from the previous trial.
         if hints.keys.is_empty() && !hints.ruleset {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         keys.extend(hints.keys);
         if hints.ruleset {
             keys.push(opt_in_hints::RULESET_FLAG.into());
         }
         let mut trial = with_keys(args, &keys);
-        let Assessment { mut caps, .. } = assess_capabilities(b, &mut trial)?;
+        let Assessment {
+            mut caps, route, ..
+        } = assess_capabilities(b, &mut trial)?;
         if caps.is_supported() {
+            admitted_route = route;
             break;
         }
         if correction_refused(&caps) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let Some(next) = hints_for(b, &trial, &mut caps) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         };
         hints = next;
     }
@@ -388,12 +441,15 @@ fn required_keys(
         for i in (0..keys.len()).rev() {
             let key = keys.remove(i);
             let mut trial = with_keys(args, &keys);
-            if !assess_capabilities(b, &mut trial)?.caps.is_supported() {
+            let result = assess_capabilities(b, &mut trial)?;
+            if result.caps.is_supported() {
+                admitted_route = result.route;
+            } else {
                 keys.insert(i, key);
             }
         }
     }
-    Ok(keys)
+    Ok((keys, admitted_route))
 }
 
 /// Solver refusals carry their own diagnostics in the row. An assessment error means
@@ -463,11 +519,16 @@ fn assess(
     } else {
         None
     };
-    let mut keys = hints
+    let (mut keys, opt_in_route) = hints
         .as_ref()
         .map(|h| required_keys(b, &args, h))
         .transpose()?
         .unwrap_or_default();
+    let admitted_route = if caps.is_supported() {
+        route
+    } else {
+        opt_in_route
+    };
     if let Some(key) = resident_key
         && (caps.is_supported() || !keys.is_empty())
     {
@@ -515,6 +576,14 @@ fn assess(
             Some(keys[0].clone())
         };
         row.opt_in_keys = keys;
+    }
+    if row.status != Status::Refused
+        && let Some(r) = admitted_route
+    {
+        let (threading, max_threads) = route_threading(r, Some(backend), plan.cell_count_2d);
+        row.route = Some(r.name());
+        row.threading = Some(threading);
+        row.max_threads = max_threads;
     }
     Ok(())
 }
@@ -688,5 +757,88 @@ mod tests {
         rows[3].status = Status::SupportedWithOptIn;
         let coupled = plan(true, Some("Diffusion Wave"), u64::MAX);
         check(&coupled, &rows, "gpu-amg");
+    }
+
+    #[test]
+    fn route_threading_matches_every_route_and_solver() {
+        use fast_unsteady_2d::route::{DW_SMALL_MESH_THREADS, DW_THREADS_MIN_CELLS, Engine};
+
+        let host_solvers = [
+            Some(Backend::Mkl),
+            Some(Backend::Faer),
+            Some(Backend::Amg),
+            Some(Backend::GpuAmg),
+            None,
+        ];
+        // Single-threaded routes: 1D FD, 1D FV, and all three coupled diffusion-wave routes.
+        for route in [
+            Route::Fd1d,
+            Route::Fv1d { crossings: false },
+            Route::Fv1d { crossings: true },
+            Route::TwoD(Engine::CoupledDiffusionWave),
+            Route::TwoD(Engine::CoupledFv1dDiffusionWave),
+            Route::TwoD(Engine::DirectCoupledDiffusionWave),
+        ] {
+            for backend in host_solvers {
+                assert_eq!(
+                    route_threading(route, backend, Some(50_000)),
+                    (Threading::Single, Some(1)),
+                    "{route:?} {backend:?}"
+                );
+            }
+        }
+        // Standalone 2D diffusion wave caps small meshes at DW_SMALL_MESH_THREADS (4) and is
+        // unbounded from DW_THREADS_MIN_CELLS (10,000) cells.
+        for backend in host_solvers {
+            assert_eq!(
+                route_threading(
+                    Route::TwoD(Engine::DiffusionWave),
+                    backend,
+                    Some(DW_THREADS_MIN_CELLS - 1)
+                ),
+                (Threading::Multi, Some(DW_SMALL_MESH_THREADS)),
+                "{backend:?}"
+            );
+            assert_eq!(
+                route_threading(
+                    Route::TwoD(Engine::DiffusionWave),
+                    backend,
+                    Some(DW_THREADS_MIN_CELLS)
+                ),
+                (Threading::Multi, None),
+                "{backend:?}"
+            );
+            assert_eq!(
+                route_threading(Route::TwoD(Engine::DiffusionWave), backend, None),
+                (Threading::Multi, None),
+                "{backend:?}"
+            );
+        }
+        // Standalone SWE-ELM / SWE-LIA and coupled SWE-ELM honor `--threads N` without a mesh cap.
+        for route in [
+            Route::TwoD(Engine::SweElm),
+            Route::TwoD(Engine::SweLia),
+            Route::TwoD(Engine::CoupledSweElm),
+        ] {
+            for backend in host_solvers {
+                assert_eq!(
+                    route_threading(route, backend, Some(20)),
+                    (Threading::Multi, None),
+                    "{route:?} {backend:?}"
+                );
+            }
+        }
+        // Resident GPU always reports device execution regardless of mesh size.
+        for route in [
+            Route::TwoD(Engine::DiffusionWave),
+            Route::TwoD(Engine::SweElm),
+            Route::TwoD(Engine::SweLia),
+        ] {
+            assert_eq!(
+                route_threading(route, Some(Backend::GpuAmgVram), Some(4026)),
+                (Threading::Device, None),
+                "{route:?}"
+            );
+        }
     }
 }

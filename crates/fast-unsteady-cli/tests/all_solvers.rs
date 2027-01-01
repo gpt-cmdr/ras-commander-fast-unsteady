@@ -72,7 +72,32 @@ fn compare(hdf: &Path, flags: &[&str]) -> Value {
         if row["status"] == "supported" {
             assert_eq!(row.get("plain_reason"), Some(&Value::Null));
             assert_eq!(row.get("reason_key"), Some(&Value::Null));
+            assert!(row["route"].as_str().is_some(), "{row}");
+            assert!(
+                matches!(
+                    row["threading"].as_str(),
+                    Some("single" | "multi" | "device")
+                ),
+                "{row}"
+            );
+            assert_eq!(row["route"], single["route"], "{name}");
+            assert_eq!(row["threading"], single["threading"], "{name}");
+            assert_eq!(row["max_threads"], single["max_threads"], "{name}");
         } else {
+            if row["status"] == "supported_with_opt_in" {
+                assert!(row["route"].as_str().is_some(), "{row}");
+                assert!(
+                    matches!(
+                        row["threading"].as_str(),
+                        Some("single" | "multi" | "device")
+                    ),
+                    "{row}"
+                );
+            } else {
+                assert!(row["route"].is_null(), "{row}");
+                assert!(row["threading"].is_null(), "{row}");
+                assert!(row["max_threads"].is_null(), "{row}");
+            }
             let reason = row["plain_reason"].as_str().unwrap();
             assert_eq!(reason.lines().count(), 1);
             assert!(reason.ends_with('.') && !reason.contains(['/', '_']));
@@ -210,6 +235,18 @@ fn physical_cells_exit_codes_and_host_availability() {
     assert_eq!(plan["equation_set"], "Diffusion Wave");
     assert_eq!(plan["cell_count_2d"], channel::LONG * channel::WIDE);
     let rows = &matrix["solvers"];
+    for idx in 0..4 {
+        if rows[idx]["status"] != "refused" {
+            assert_eq!(rows[idx]["route"], "2d_diffusion_wave", "{}", rows[idx]);
+            assert_eq!(rows[idx]["threading"], "multi", "{}", rows[idx]);
+            assert_eq!(rows[idx]["max_threads"], 4, "{}", rows[idx]);
+        }
+    }
+    if rows[4]["status"] != "refused" {
+        assert_eq!(rows[4]["route"], "2d_diffusion_wave", "{}", rows[4]);
+        assert_eq!(rows[4]["threading"], "device", "{}", rows[4]);
+        assert!(rows[4]["max_threads"].is_null(), "{}", rows[4]);
+    }
     assert_eq!(
         rows[0]["available_on_host"],
         fast_unsteady_linalg::mkl_version().is_some()
@@ -568,6 +605,18 @@ fn swe_warning_grants_and_ruleset_do_not_leak_between_solvers() {
     }
     assert_eq!(granted["ruleset"], "6.6");
     assert_eq!(granted["plan_summary"]["equation_set"], "SWE-ELM");
+    for idx in 0..4 {
+        if plain["solvers"][idx]["status"] != "refused" {
+            assert_eq!(plain["solvers"][idx]["route"], "2d_swe_elm");
+            assert_eq!(plain["solvers"][idx]["threading"], "multi");
+            assert!(plain["solvers"][idx]["max_threads"].is_null());
+        }
+    }
+    if plain["solvers"][4]["status"] != "refused" {
+        assert_eq!(plain["solvers"][4]["route"], "2d_swe_elm");
+        assert_eq!(plain["solvers"][4]["threading"], "device");
+        assert!(plain["solvers"][4]["max_threads"].is_null());
+    }
     if cfg!(all(feature = "gpu-amg", feature = "faer")) {
         // The first single-solver hint fixes the outlet. Only then is the GPU key visible.
         let gpu = &strict["solvers"][3];
