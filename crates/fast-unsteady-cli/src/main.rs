@@ -325,6 +325,7 @@ USAGE:
       FAST_UNSTEADY_DW_LOCAL_TOL_FT (0.003), FAST_UNSTEADY_DW_LOCAL_M (8),
       FAST_UNSTEADY_DW_LOCAL_RINGS (2), FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION (0.05) and
       FAST_UNSTEADY_DW_LOCAL_ESTIMATOR (stage or hydraulic, default stage) tune standalone DW refinement.
+      FAST_UNSTEADY_DW_LOCAL_CONVERGENCE selects roundoff (default) or volume.
       FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE=1 also checks whole-mesh balance (default 0).
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
@@ -3846,6 +3847,7 @@ fn run_command(
                             "tol_ft": config.tol_ft, "M": config.count, "m": config.count, "rings": config.rings,
                             "max_fraction": config.max_fraction, "estimator": config.estimator.name(),
                             "full_closure": config.full_closure,
+                            "convergence":config.convergence.name(),
                             "substep_seconds": stats.substep_seconds,
                             "substep_forcing_seconds": stats.substep_forcing_seconds,
                             "substep_assembly_seconds": stats.substep_assembly_seconds,

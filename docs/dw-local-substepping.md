@@ -26,10 +26,11 @@ reject invalid settings with exit code 2 before opening the plan.
 | `FAST_UNSTEADY_DW_LOCAL_RINGS` | 2 | Minimum number of neighboring cell rings, from 2 through 64 |
 | `FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION` | 0.05 | Fraction of active cells available for local refinement, greater than 0 and at most 1 |
 | `FAST_UNSTEADY_DW_LOCAL_ESTIMATOR` | `stage` | Use `stage` or `hydraulic` for the temporal error test |
+| `FAST_UNSTEADY_DW_LOCAL_CONVERGENCE` | `roundoff` | Choose `roundoff` or `volume` for the fine Newton solve |
 | `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE` | 0 | Set to 1 for an additional whole-mesh closure check or 0 for patch closure alone |
 
 For example, in PowerShell, `$env:FAST_UNSTEADY_DW_LOCAL_M = '4'` selects four pieces.
-The receipt records `tol_ft`, `m` (also `M`), `rings`, `max_fraction`, `estimator` and `full_closure`
+The receipt records `tol_ft`, `m` (also `M`), `rings`, `max_fraction`, `estimator`, `convergence` and `full_closure`
 in `engine_report.dw_local_substep`.
 
 ## Scope
@@ -105,7 +106,18 @@ the full-mesh safety path, even at a large marking tolerance.
    section was evaluated. Output times and summary sampling remain on the plan clock.
    Peaks between saved steps can be missed.
 
+### Fine convergence and conservation
+
 Every piece checks the nonlinear storage residual again after solving, including dry cells.
+Both convergence modes require a stage correction within the plan tolerance and an absolute
+volume residual per cell no larger than `volume_tolerance * surface_area`. The default
+`roundoff` mode also requires that residual to be at most
+`32 * f64::EPSILON * max(surface_area, max(abs(stage), 1) * diagonal)`, with the
+diagonal taken from the Newton matrix. The opt-in `volume` mode omits that additional
+test. It can save a Newton iteration but may change stages and flows, increase the balance
+error or cause a trial to fail the independent interval closure check. The coarse solver,
+wetting safeguards and closure limits stay the same in both modes.
+
 A below-bed iterate, a front reaching the cut, a failed solve or a failed interval balance
 discards the entire trial. When the coarse step converged, retain it unchanged and count
 all clusters in the failed trial as dropped. **Only coarse non-convergence triggers a
@@ -218,6 +230,12 @@ The hydraulic estimator refined two intervals, dropped 14 clusters and produced
 a 104.27890 ft crest. Neither run retried the whole mesh. Relative whole-run mass
 errors were 5.68 × 10⁻¹⁴ and 4.25 × 10⁻¹⁴ respectively. The smaller budget
 trades some crest accuracy for fewer local solves in this example.
+
+The moving-front check starts from a partly wet valley at 103.9 ft with no rain.
+The west boundary release wets a dry cell. Both clocks exercise local and full
+retries with and without the additional exterior check. A separate one-cell
+case crosses the storage curve's 2 ft break. The default roundoff test takes two
+Newton updates and the volume option takes one. Both meet the interval closure limit.
 
 The fixed and adaptive tests run the disabled solver and both estimators with a
 tolerance high enough to leave every cell unmarked. They compare the output bits directly

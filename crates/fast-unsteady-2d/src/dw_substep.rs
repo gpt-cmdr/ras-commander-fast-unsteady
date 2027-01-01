@@ -24,6 +24,7 @@ pub const TOL_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_TOL_FT";
 pub const COUNT_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_M";
 pub const RINGS_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_RINGS";
 pub const FRACTION_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION";
+pub const CONVERGENCE_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_CONVERGENCE";
 pub const FULL_CLOSURE_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE";
 pub const ESTIMATOR_ENV: &str = "FAST_UNSTEADY_DW_LOCAL_ESTIMATOR";
 
@@ -52,6 +53,21 @@ impl Estimator {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Convergence {
+    Roundoff,
+    Volume,
+}
+
+impl Convergence {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Roundoff => "roundoff",
+            Self::Volume => "volume",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
     pub tol_ft: f64,
@@ -60,6 +76,7 @@ pub struct Config {
     pub max_fraction: f64,
     pub estimator: Estimator,
     pub full_closure: bool,
+    pub convergence: Convergence,
 }
 
 impl Default for Config {
@@ -71,6 +88,7 @@ impl Default for Config {
             max_fraction: 0.05,
             estimator: Estimator::Stage,
             full_closure: false,
+            convergence: Convergence::Roundoff,
         }
     }
 }
@@ -92,6 +110,13 @@ impl Config {
             count: setting(COUNT_ENV, defaults.count)?,
             rings: setting(RINGS_ENV, defaults.rings)?,
             max_fraction: setting(FRACTION_ENV, defaults.max_fraction)?,
+            convergence: match setting(CONVERGENCE_ENV, defaults.convergence.name().to_owned())?
+                .as_str()
+            {
+                "roundoff" => Convergence::Roundoff,
+                "volume" => Convergence::Volume,
+                _ => return Err(format!("{CONVERGENCE_ENV} must be roundoff or volume")),
+            },
             full_closure: match setting(FULL_CLOSURE_ENV, u8::from(defaults.full_closure))? {
                 0 => false,
                 1 => true,
@@ -667,7 +692,7 @@ impl<'a> Grid<'a> {
         state: &mut Step,
         (terms, limits): (&[FaceTerm], &[VolumeLimit]),
         rates: &[f64],
-        controls: StepControls,
+        (controls, convergence): (StepControls, Convergence),
         reference: &mut [f64],
     ) -> Result<(), String> {
         let dt = controls.seconds;
@@ -729,7 +754,8 @@ impl<'a> Grid<'a> {
                 {
                     return Err(format!("invalid or below-bed trial in cell {i}"));
                 }
-                balanced &= error <= roundoff && error <= controls.volume_tolerance * surface;
+                balanced &= (convergence == Convergence::Volume || error <= roundoff)
+                    && error <= controls.volume_tolerance * surface;
                 residual = residual.max(error);
                 crate::dw::update_maximum(&mut depth_residual, error / surface, i);
             }
@@ -899,7 +925,13 @@ impl<'a> Interval<'a, '_> {
             &mut trial,
             &mut local,
             &mut Timer::new(),
-            (rain, true),
+            (
+                rain,
+                Config {
+                    full_closure: true,
+                    ..Config::default()
+                },
+            ),
         )?;
         Ok(trial)
     }
@@ -911,7 +943,7 @@ impl<'a> Interval<'a, '_> {
         trial: &mut Trial<'a>,
         local: &mut [usize],
         timer: &mut Timer,
-        (mut exterior_rain, full_closure): (f64, bool),
+        (mut exterior_rain, config): (f64, Config),
     ) -> Result<(), String> {
         timer.switch(Phase::Copy);
         let run = self.run;
@@ -1026,7 +1058,7 @@ impl<'a> Interval<'a, '_> {
                 &mut trial.state,
                 (terms, &limits),
                 &trial.rates,
-                controls,
+                (controls, config.convergence),
                 &mut trial.reference,
             )?;
             grid.timer.switch(Phase::Copy);
@@ -1061,7 +1093,7 @@ impl<'a> Interval<'a, '_> {
             trial.rain_volume += exterior_rain.max(0.0);
         }
         trial.book_lines(self.model, Some(self.coarse), self.span.seconds);
-        if full_closure {
+        if config.full_closure {
             error = trial.closure(self, region, 0.0, true)?;
         }
         trial.max_depth_residual = grid.max_depth_residual;
@@ -1147,7 +1179,7 @@ impl<'a> Refiner<'a> {
                     trial,
                     &mut self.local,
                     &mut timer,
-                    (coarse_rain, self.config.full_closure),
+                    (coarse_rain, self.config),
                 ) {
                     Ok(()) => break,
                     Err(_) if converged => {
@@ -1670,6 +1702,68 @@ mod tests {
     }
 
     #[test]
+    fn substep_volume_convergence_saves_a_newton_iteration() {
+        let model = valley("30SEC", true);
+        let run = model
+            .start_area(0, 1, crate::dw::faer_solver(), true, None, None)
+            .unwrap();
+        let mesh = &run.geometry.mesh;
+        let i = 12 * 30 + 15;
+        let mut region = Region {
+            inside: vec![false; mesh.physical_cell_count],
+            cells: vec![i],
+            ..Region::default()
+        };
+        region.inside[i] = true;
+        let terms = vec![FaceTerm::Closed; mesh.faces.len()];
+        let controls = StepControls {
+            seconds: 3.75,
+            ..run.controls
+        };
+        // Cross the storage-table kink at two feet by a tiny amount. The
+        // first Newton update meets the stage, volume and closure limits
+        // but leaves enough residual for the roundoff rule to polish.
+        let start = f64::from(mesh.cells[i].minimum_elevation) + 2.0 - 3e-7;
+        let (held, slope) = storage(run.geometry, i, start);
+        let mut rates = run.sources.clone();
+        rates[i] = slope * (3e-7 + 1e-11) / controls.seconds;
+        let solve = |convergence| {
+            let mut state = Step {
+                stage: run.state.stage.clone(),
+                discharge: run.state.discharge.clone(),
+                iterations: 0,
+                maximum_volume_residual: 0.0,
+            };
+            state.stage[i] = start;
+            let mut reference = state.stage.clone();
+            let mut timer = Timer::new();
+            let mut local = vec![0; mesh.physical_cell_count];
+            let mut grid =
+                Grid::new(&run, &region, &state, 30.0, 8, &mut local, &mut timer).unwrap();
+            grid.solve(
+                run.geometry,
+                &mut state,
+                (&terms, &[]),
+                &rates,
+                (controls, convergence),
+                &mut reference,
+            )
+            .unwrap();
+            assert!(state.maximum_volume_residual < 1e-11 * held);
+            (
+                state.iterations,
+                state.stage[i].to_bits(),
+                state.maximum_volume_residual,
+            )
+        };
+        let strict = solve(Config::default().convergence);
+        assert_eq!(strict, solve(Convergence::Roundoff));
+        let volume = solve(Convergence::Volume);
+        assert_eq!((strict.0, volume.0), (2, 1));
+        assert!(volume.2 > strict.2);
+    }
+
+    #[test]
     fn substep_neumann_volume_has_both_signs_and_no_exterior_unknowns() {
         let model = valley("30SEC", true);
         let run = model
@@ -1709,7 +1803,7 @@ mod tests {
                 &mut coarse,
                 (&terms, &[]),
                 &run.sources,
-                controls,
+                (controls, Convergence::Roundoff),
                 &mut reference
             )
             .is_err()
@@ -1729,7 +1823,7 @@ mod tests {
                 &mut coarse,
                 (&terms, &[]),
                 &run.sources,
-                controls,
+                (controls, Convergence::Roundoff),
                 &mut reference,
             )
             .unwrap();

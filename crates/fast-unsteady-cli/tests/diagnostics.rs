@@ -568,6 +568,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let fraction = "FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION";
     let estimator = "FAST_UNSTEADY_DW_LOCAL_ESTIMATOR";
     let full_closure = "FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE";
+    let convergence = "FAST_UNSTEADY_DW_LOCAL_CONVERGENCE";
     let malformed = [
         ("FAST_UNSTEADY_DW_LOCAL_M", "bad"),
         ("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "bad"),
@@ -575,6 +576,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
         (fraction, "NaN"),
         (estimator, "unknown"),
         (full_closure, "2"),
+        (convergence, "bad"),
     ];
     let off_caps = run(&["capabilities", text(&input)], &malformed);
     assert_eq!(off_caps.code, Some(0), "{}", off_caps.stderr);
@@ -587,6 +589,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     assert_eq!(settings["max_fraction"], 0.05);
     assert_eq!(settings["estimator"], "stage");
     assert_eq!(settings["full_closure"], false);
+    assert_eq!(settings["convergence"], "roundoff");
     assert_eq!(on.report["engine_report"]["substep_steps"], 0);
     assert_eq!(on.report["engine_report"]["substep_seconds"], 0.0);
     assert_eq!(final_stages(&plain), final_stages(&quiet));
@@ -609,6 +612,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
             (fraction, "1"),
             (estimator, "hydraulic"),
             (full_closure, "1"),
+            (convergence, "roundoff"),
         ],
     );
     assert!(result.written(), "{} {}", result.stderr, result.report);
@@ -655,11 +659,16 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
         &adaptive,
         &scratch.path("adaptive.hdf"),
         &grant,
-        &[(fraction, "1"), (full_closure, "1")],
+        &[
+            (fraction, "1"),
+            (full_closure, "1"),
+            (convergence, "volume"),
+        ],
     );
     assert!(result.written(), "{} {}", result.stderr, result.report);
     let engine = &result.report["engine_report"];
     assert_eq!(engine["dw_local_substep"]["tol_ft"], 0.003);
+    assert_eq!(engine["dw_local_substep"]["convergence"], "volume");
     assert!(engine["substep_steps"].as_u64().unwrap() > 0);
     assert!(engine["substep_seconds"].as_f64().unwrap() > 0.0);
     assert!(engine["widened_steps"].is_u64());
@@ -681,6 +690,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
         (fraction, "NaN"),
         (estimator, "unknown"),
         (full_closure, "2"),
+        (convergence, "bad"),
     ] {
         let caps = run(&["capabilities", text(&input), grant[0], key], &[setting]);
         let bad = solve(&input, &out, &grant, &[setting]);
