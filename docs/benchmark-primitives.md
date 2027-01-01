@@ -7,15 +7,18 @@ existing `fast-unsteady-solve/v1` receipt field for backwards compatibility.
 
 ## Additive `solve` JSON report fields
 
-Every `fast-unsteady solve` JSON receipt adds five top-level fields alongside the existing
-`timing`, `phases_s`, `total_s`, `engine_report`, and `provenance` fields:
+Every `fast-unsteady solve` JSON receipt adds top-level benchmark and execution-telemetry fields
+alongside the existing `timing`, `phases_s`, `total_s`, `engine_report`, and `provenance` fields:
 
 | Field | Type | Semantics |
 |---|---|---|
 | `timings` | `{ read_s, setup_s, solve_s, write_s, total_s }` | Per-phase wall times in seconds (`Option<f64>` for the four sub-phases; `f64` for `total_s`). Any phase that cannot be measured for a run (for example `setup_s` and `solve_s` on `--placeholder`, or `write_s` on pack-only collection) is `null` — never `0.0`. `total_s` is measured independently end-to-end rather than summed from the sub-phases. |
 | `memory` | `{ peak_rss_bytes, peak_device_bytes }` | Process peak resident memory in bytes (`Option<u64>`, from Win32 `K32GetProcessMemoryInfo` `PeakWorkingSetSize` on Windows, `/proc/self/status` `VmHWM` with `getrusage` fallback on Linux, and `getrusage` `ru_maxrss` on macOS/BSD) and peak GPU allocation in bytes (`Option<u64>`, `null` on CPU solvers or when no GPU solve ran). |
-| `threads` | `Option<usize>` | Actual CPU solver thread count used for the run (`null` when no CPU solver stepped, e.g. `--placeholder` or VRAM-resident GPU stepping). |
-| `device` | `Option<String>` | GPU device name when running on a CUDA device, or `null` on CPU. |
+| `threads` | `Option<usize>` | Actual CPU solver thread count used for the run (`null` when no CPU solver stepped, e.g. `--placeholder` or VRAM-resident GPU stepping). Matches the pre-run `threading` and `max_threads` constraints reported by `capabilities --all-solvers`. |
+| `device` | `Option<String>` | GPU device name when the GPU executed work, or `null` on CPU (including `gpu-amg` runs where 100% of linear solves delegated to CPU AMG). |
+| `execution_backend` | `Option<String>` | Unambiguous execution backend: `"cpu"` (CPU-only solver: `mkl`, `faer`, `amg`, `native-skyline`, `jacobi-pcg`), `"cpu_delegated"` (hybrid `gpu-amg` requested, `gpu_solves == 0` — all solves delegated to CPU AMG, `device: null`), `"hybrid"` (hybrid `gpu-amg` ran at least one linear solve on GPU, `device` populated), `"gpu"` (resident GPU stepping such as `gpu-amg-vram`, `device` populated), or `null` (`--placeholder`). |
+| `device_note` | `Option<String>` | Human-readable explanation when `gpu-amg` delegated all solves to CPU (explaining why `device` is `null`, with solve counts, largest active system size, and `min_n`) or split solves between GPU and CPU; `null` otherwise. |
+| `gpu_delegation` | `Option<{ reason, gpu_solves, cpu_delegated_solves, min_n, max_delegated_n }>` | Machine-readable hybrid CPU delegation counts and threshold (`reason` is `"below_min_n"`, `"partial_below_min_n"`, or `"no_linear_solves"`); `null` when not applicable. Mirrored in `engine_report.gpu_amg` alongside `execution_backend`, `delegated_to_cpu_reason`, `max_delegated_n`, and `device_note`. |
 | `truncated_hours` | `Option<f64>` | Requested truncation window in hours when `--stop-after-hours` or `FAST_UNSTEADY_STOP_AFTER_HOURS` was active, or `null` for a full-window solve. |
 
 Example (synthetic 2-hour 2D solve truncated at 0.5 h on CPU):
@@ -35,7 +38,27 @@ Example (synthetic 2-hour 2D solve truncated at 0.5 h on CPU):
   },
   "threads": 1,
   "device": null,
+  "execution_backend": "cpu",
+  "device_note": null,
+  "gpu_delegation": null,
   "truncated_hours": 0.5
+}
+```
+
+Example (small 2D plan run with `--solver gpu-amg` where every active system is below `min_n=4096`):
+
+```json
+{
+  "device": null,
+  "execution_backend": "cpu_delegated",
+  "device_note": "Ran on CPU AMG: all 240 linear solves had at most 4026 active unknowns, below the hybrid GPU threshold (min_n=4096).",
+  "gpu_delegation": {
+    "reason": "below_min_n",
+    "gpu_solves": 0,
+    "cpu_delegated_solves": 240,
+    "min_n": 4096,
+    "max_delegated_n": 4026
+  }
 }
 ```
 
@@ -93,6 +116,24 @@ primitive support without checking binary versions by reading `fast-unsteady des
 
 ```json
 {
+  "hybrid_gpu_min_n_default": 4096,
+  "route_threading": {
+    "fd1d": { "threading": "single", "max_threads": 1 },
+    "fv1d": { "threading": "single", "max_threads": 1 },
+    "fv1d_crossings": { "threading": "single", "max_threads": 1 },
+    "2d_diffusion_wave": {
+      "threading": "multi",
+      "max_threads": null,
+      "small_mesh_max_threads": 4,
+      "small_mesh_cell_limit": 10000
+    },
+    "2d_swe_elm": { "threading": "multi", "max_threads": null },
+    "2d_swe_lia": { "threading": "multi", "max_threads": null },
+    "1d_2d_coupled_diffusion_wave": { "threading": "single", "max_threads": 1 },
+    "1d_2d_coupled_swe_elm": { "threading": "multi", "max_threads": null },
+    "fv1d_2d_coupled_diffusion_wave": { "threading": "single", "max_threads": 1 },
+    "1d_2d_direct_diffusion_wave": { "threading": "single", "max_threads": 1 }
+  },
   "progress_schema": "fast-unsteady-progress/v1",
   "progress_routes": [
     "fd1d",
@@ -116,7 +157,11 @@ primitive support without checking binary versions by reading `fast-unsteady des
     "stop_after_hours_flag": "--stop-after-hours",
     "stop_after_hours_all_routes": true,
     "solve_timings": true,
-    "solve_memory": true
+    "solve_memory": true,
+    "solve_execution_backend": true,
+    "solve_device_note": true,
+    "solve_gpu_delegation": true,
+    "solver_matrix_threading": true
   }
 }
 ```
