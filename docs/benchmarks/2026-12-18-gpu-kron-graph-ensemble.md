@@ -1,4 +1,9 @@
-# GPU frontier: Bounded-Kron-32, CUDA-graph ablation, multi-storm ensemble
+# GPU diffusion wave: storm ensembles and CUDA graphs (2026-12-18)
+
+!!! note "Development record"
+    These results come from a development build of December 2026 and do not describe the
+    current release. See [Benchmarks](https://rascommander.info/ras/native-unsteady-engine/#unsteady-benchmarks)
+    for current figures.
 
 2026-12-18, on top of `v0.2.0-exp`. All runs use the
 VRAM-resident diffusion-wave route (`--solver gpu-amg-vram`), the default certified Krylov
@@ -8,7 +13,7 @@ and Quadro P2200 5 GiB. Anchors from `v0.2.0-exp`: 980k 3 h **197.6 s**, 292k
 
 Everything added here is opt-in. No default changed.
 
-## Track 5A-1: Bounded-Kron-32 sliver condensation — kill-test: **NO-GO**
+## Bounded-Kron-32 sliver condensation (not adopted)
 
 `examples/kron_sliver_bench` takes a captured system, eliminates the cells with
 `Fo_i = T_ii / D_i > tau` and at most `dmax` neighbours by an exact Schur complement (greedy
@@ -49,7 +54,7 @@ Findings:
 
 Verdict: Bounded-Kron-32 stays a research bench; it is not integrated into the engine.
 
-## Track 5A-2: CUDA graph capture of the preconditioner — ablation
+## CUDA graph capture of the preconditioner — ablation
 
 Graph capture of the V/K-cycle was already on by default (`use_cuda_graph = 1`). The new
 `FAST_UNSTEADY_GPU_DW_GRAPH=0` switch (VRAM session; other values refused) turns it off.
@@ -63,10 +68,10 @@ Graph capture of the V/K-cycle was already on by default (`use_cuda_graph = 1`).
 
 Bench level (repeated solves): 980k 65.95 vs 66.03 ms (P2200), 44.48 vs 44.59 ms (1660 Ti);
 identical iterations and residuals. Results are bitwise identical with and without the graph
-(see Track 5B parity, where concurrent storms run without it). Launch overhead is no longer a
+(see the ensemble results below, where concurrent storms run without it). Launch overhead is no longer a
 lever: the default stays as is.
 
-## Track 5B: end-to-end multi-storm ensemble (H5b)
+## Storm ensembles
 
 `fast-unsteady solve-ensemble <plan> --rain-scales X1,...,XB --out-dir D [--ensemble-mode
 concurrent|sequential] [solve flags]` runs one complete `solve` per storm (`--rain-scale Xk`
@@ -126,14 +131,3 @@ Limits found:
   P2200); batching only the solves of
   storms that happen to be solving together cannot lift the slowest-lane bound above. The
   concurrent-session driver is the end-to-end form that is exact (bitwise) today.
-
-## Gates
-
-* `cargo fmt --all -- --check`; `cargo clippy -D warnings` (workspace all-targets, GPU crate
-  all-features, 2d+cli `gpu-amg`, 2d+cli `release,gpu-amg`); `cargo test` workspace and 2d+cli
-  `gpu-amg`: 1411 passed, 0 failed.
-* Canary on the device, both GPUs (1660 Ti and P2200): `test_c_abi` with `dw_500k` ALL
-  PASSED, `test_dw_vram` ALL PASSED, GPU crate tests 17/17, Chippewa 816 h on the default VRAM
-  route L2 pass with bitwise Maximum Water Surface envelope.
-* Default runs on the new binary: 292k 6 h 40.5-40.8 s and 980k 3 h 197.3 s on the 1660 Ti
-  (v0.2.0-exp: 41.2 / 197.6 s); 50.5 s and 296.5 s on the P2200 (51.5 / 296.0 s).
