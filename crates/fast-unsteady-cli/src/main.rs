@@ -158,7 +158,8 @@ USAGE:
       --all-solvers opens the bundle once. Its JSON schema is fast-unsteady-solver-matrix/v1
       with ruleset, prepared_by, plan_summary, solvers and recommended. Each solver row has
       status (supported, supported_with_opt_in or refused), opt_in_keys, plain_reason, reason_key,
-      available_on_host, unavailable_reason, qualified and the individual exit_code and diagnostics.
+      available_on_host, unavailable_reason, qualified, route, threading (single, multi or device),
+      max_threads and the individual exit_code and diagnostics.
       Exit 0 when any available solver can run the plan, including with the listed opt-ins.
       Exit 3 with the full matrix if none can. Input and bundle errors retain their usual codes.
       Do not combine with --solver. In matrix mode --allow-unqualified KEY and --allow-experimental KEY
@@ -384,7 +385,8 @@ USAGE:
       FAST_UNSTEADY_PROGRESS=1 prints steps, simulated hours and ms per step to stderr about
       once a minute. Every solve JSON report includes additive timings (read_s, setup_s, solve_s,
       write_s, total_s; null when a phase cannot be measured), memory (peak_rss_bytes,
-      peak_device_bytes), threads, device, and truncated_hours fields.
+      peak_device_bytes), threads, device, execution_backend (cpu, cpu_delegated, hybrid or gpu),
+      device_note, gpu_delegation and truncated_hours fields.
       --spd-cache-mb sets the per-thread byte budget of the SPD pattern cache (0: off).
       --ic-oracle applies to FD 1D only. --threads N gives SWE-ELM plans N workers for their
       face loops, and standalone 2D diffusion-wave plans N threads for their face, cell and
@@ -448,7 +450,7 @@ USAGE:
       --output-profile full (default), envelope-only, fim-slim, or fim-slim-full-geom (standalone
       2D areas only). full is 100% bitwise HEC-RAS parity. envelope-only writes compact summary
       extrema without a plan or time series. fim-slim writes the exact FIM Commander / fast-map
-      slimmed HDF5 schema directly from memory (minimal mapping geometry or --shared-geometry
+      slimmed HDF5 schema directly (minimal mapping geometry or --shared-geometry
       external link; kept 2D time series tiled 16x16384 with shuffle+deflate(4), canonicalizing
       dry cells to exact bed_min and skipping the multi-GB hydraulic property table copy).
       fim-slim-full-geom keeps full Geometry + Event Conditions via passthrough while emitting
@@ -458,7 +460,7 @@ USAGE:
       fim-slim), --mesh-cache <DIR> (or FAST_UNSTEADY_MESH_CACHE, SHA-256-keyed .fumesh mmap
       cache), --stage-dir <LOCAL_DIR> (or FAST_UNSTEADY_STAGE_DIR, local NVMe stage + 16 MiB
       async contiguous flush to SMB/NAS), --in-place (write results atomically back into a
-      pre-staged working bundle).
+      pre-staged working bundle with full or fim-slim-full-geom).
       --physics auto|hecras-702 uses the parity route. CPU SWE-ELM defaults to certified PCG.
       --linear-solver direct selects the default direct solver (see --solver).
       --physics swe-sx --allow-unqualified-feature physics.swe_sx selects experimental Mode 2.
@@ -1219,12 +1221,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
     a.resolve_vram();
     // An explicit backend is a direct request regardless of flag order.
     a.switches.force_direct |= direct;
-    check_output_policy(
-        a.output_profile == OutputProfile::Full,
-        a.in_place,
-        false,
-        false,
-    )?;
+    if a.in_place
+        && !matches!(
+            a.output_profile,
+            OutputProfile::Full | OutputProfile::FimSlimFullGeom
+        )
+    {
+        return Err("--in-place requires full or fim-slim-full-geom to preserve the plan".into());
+    }
     Ok(a)
 }
 
@@ -1415,6 +1419,7 @@ fn plan_restart(
 /// The refused and supported feature keys of one capability report.
 fn hint_probe(caps: &CapabilityReport) -> opt_in_hints::Probe {
     opt_in_hints::Probe {
+        model_rejected: false,
         refused: caps
             .refusals()
             .map(|f| (f.key.clone(), f.detail.clone()))
@@ -1447,7 +1452,8 @@ fn admit(b: &Bundle, args: &mut Args) -> Result<(CapabilityReport, Option<Route>
     {
         args.select_small_mesh_solver(cells);
     }
-    let first = dispatch::assess(b, args.dispatch_options())?;
+    let initial = dispatch::assess(b, args.dispatch_options())?;
+    let first = (initial.report, initial.route);
     if args.qualified_only {
         return Ok(first);
     }
@@ -1466,35 +1472,27 @@ fn admit(b: &Bundle, args: &mut Args) -> Result<(CapabilityReport, Option<Route>
     let refused: Vec<String> = first.0.refusals().map(|f| f.key.clone()).collect();
     let mut last = None;
     let chosen = run_with_warning::choose(&candidates, &refused, |keys| {
-        let (caps, route) = dispatch::assess(b, args.dispatch_options_with(keys, false))?;
+        let trial = dispatch::assess(b, args.dispatch_options_with(keys, false))?;
+        let caps = &trial.report;
         let supported = caps.is_supported();
-        let named = hint_probe(&caps)
+        let named = hint_probe(caps)
             .supported
             .into_iter()
             .chain(caps.unqualified_features_used.iter().map(|&k| k.into()))
             .collect();
-        last = Some((caps, route));
+        last = Some(trial);
         Ok(run_with_warning::Trial { supported, named })
     });
     let keys = match chosen {
         Ok(Some(keys)) => keys,
         Ok(None) => {
-            // A warning-only bridge can reach the reader and fail there. Recheck
-            // just that gate so unrelated trial settings cannot change the refusal.
-            let bridge = Gate::Bridges2d.name();
-            if candidates.contains(&bridge)
-                && refused.iter().any(|k| k == bridge)
-                && refused
-                    .iter()
-                    .all(|k| k == bridge || dispatch::provisional_2d_key(k))
-                && let Ok((caps, None)) =
-                    dispatch::assess(b, args.dispatch_options_with(&[bridge], false))
-                && caps
-                    .refusals()
-                    .map(|f| f.key.as_str())
-                    .eq([fast_unsteady_2d::route::MODEL_REJECTED])
+            // The warning trial reached the model. Its refusal can have the same key
+            // as a precheck it passed, so use the origin of the refusal, not its key.
+            if let Some(trial) = last
+                && trial.model_rejection.is_some()
+                && initial.model_rejection.is_none()
             {
-                return Ok((caps, None));
+                return Ok((trial.report, None));
             }
             return Ok(first);
         }
@@ -1506,7 +1504,11 @@ fn admit(b: &Bundle, args: &mut Args) -> Result<(CapabilityReport, Option<Route>
             return Ok(first);
         }
     };
-    let (mut caps, route) = last.expect("the set was assessed");
+    let dispatch::Assessment {
+        report: mut caps,
+        route,
+        ..
+    } = last.expect("the set was assessed");
     for key in keys {
         caps.record_unqualified_feature_used(key);
         let known = run_with_warning::known(key, &plan).unwrap_or_default();
@@ -1670,13 +1672,19 @@ fn capability_hints(
         !args.allow_unqualified_ruleset,
         |keys, ruleset| {
             let options = args.dispatch_options_with(keys, ruleset);
-            let (mut caps, route) = dispatch::assess(b, options)?;
-            plan_restart(b, route, &mut caps, args.ic_oracle.as_deref(), options);
-            model_rejection = caps
-                .refusals()
-                .find(|f| f.key == fast_unsteady_2d::route::MODEL_REJECTED)
-                .cloned();
-            Ok(hint_probe(&caps))
+            let mut trial = dispatch::assess(b, options)?;
+            plan_restart(
+                b,
+                trial.route,
+                &mut trial.report,
+                args.ic_oracle.as_deref(),
+                options,
+            );
+            model_rejection = trial.model_rejection;
+            Ok(opt_in_hints::Probe {
+                model_rejected: model_rejection.is_some(),
+                ..hint_probe(&trial.report)
+            })
         },
     )?;
     let Some(mut hints) = hints else {
@@ -1693,11 +1701,11 @@ fn capability_hints(
     if let Some(rejection) = model_rejection {
         caps.features.retain(|f| {
             matches!(f.support, Support::Supported)
-                || !(dispatch::provisional_2d_key(&f.key) || hints.admits.contains_key(&f.key))
+                || !(dispatch::provisional_2d_key(&f.key)
+                    || hints.admits.contains_key(&f.key)
+                    || f.key == rejection.key)
         });
-        if !caps.refusals().any(|f| f.key == rejection.key) {
-            caps.features.push(rejection);
-        }
+        caps.features.push(rejection);
     } else if plan.two_d
         && caps
             .refusals()
@@ -2064,9 +2072,20 @@ fn gpu_amg_report(backend: Backend) -> serde_json::Value {
         .as_deref()
         .and_then(|path| std::fs::metadata(path).ok())
         .map(|m| m.len());
+    let exec = classify_gpu_execution(
+        backend,
+        s.solves,
+        s.cpu_delegated_solves,
+        s.max_delegated_n,
+        o.min_n,
+    );
     json!({
+        "execution_backend": exec.execution_backend,
+        "delegated_to_cpu_reason": exec.gpu_delegation.as_ref().map(|d| d.reason),
+        "device_note": exec.device_note,
         "gpu_solves": s.solves,
         "cpu_delegated_solves": s.cpu_delegated_solves,
+        "max_delegated_n": (s.max_delegated_n > 0).then_some(s.max_delegated_n),
         "device_name": s.device_name,
         "device_vram_bytes": s.vram_bytes,
         "gpu_iterations": s.total_iters,
@@ -2221,6 +2240,146 @@ fn gpu_device_metrics(_backend: Backend) -> (Option<String>, Option<u64>) {
     (None, None)
 }
 
+/// Machine-readable CPU delegation summary for a hybrid `gpu-amg` solve that delegated some or
+/// all linear solves to CPU AMG (or made zero GPU solves). `None` for CPU-only solvers, resident
+/// GPU runs, `--placeholder`, and hybrid runs where every solve ran on the GPU.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct GpuDelegation {
+    /// `"below_min_n"`, `"partial_below_min_n"`, or `"no_linear_solves"`.
+    reason: &'static str,
+    gpu_solves: u64,
+    cpu_delegated_solves: u64,
+    min_n: usize,
+    max_delegated_n: Option<u64>,
+}
+
+/// Top-level execution backend and device-delegation telemetry for a `solve` JSON receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeviceExecution {
+    /// `"cpu"`, `"cpu_delegated"`, `"hybrid"`, or `"gpu"`.
+    execution_backend: &'static str,
+    /// Human-readable explanation when `gpu-amg` ran on CPU or split GPU/CPU; `None` otherwise.
+    device_note: Option<String>,
+    /// Machine-readable hybrid CPU delegation counts and threshold; `None` when not applicable.
+    gpu_delegation: Option<GpuDelegation>,
+}
+
+impl DeviceExecution {
+    const fn cpu() -> Self {
+        Self {
+            execution_backend: "cpu",
+            device_note: None,
+            gpu_delegation: None,
+        }
+    }
+
+    const fn gpu() -> Self {
+        Self {
+            execution_backend: "gpu",
+            device_note: None,
+            gpu_delegation: None,
+        }
+    }
+}
+
+/// Classify what executed a 2D solve (`cpu`, `cpu_delegated`, `hybrid`, or `gpu`) and explain why
+/// `device` is `null` (or why some solves delegated to CPU) on hybrid `gpu-amg` runs.
+fn classify_gpu_execution(
+    backend: Backend,
+    gpu_solves: u64,
+    cpu_delegated_solves: u64,
+    max_delegated_n: u64,
+    min_n: usize,
+) -> DeviceExecution {
+    if backend.is_resident() {
+        return DeviceExecution::gpu();
+    }
+    if backend != Backend::GpuAmg {
+        return DeviceExecution::cpu();
+    }
+    let max_n = (max_delegated_n > 0).then_some(max_delegated_n);
+    if gpu_solves == 0 {
+        let (reason, device_note) = if cpu_delegated_solves > 0 {
+            let note = match max_n {
+                Some(n) => format!(
+                    "Ran on CPU AMG: all {cpu_delegated_solves} linear solves had at most {n} \
+                     active unknowns, below the hybrid GPU threshold (min_n={min_n})."
+                ),
+                None => format!(
+                    "Ran on CPU AMG: all {cpu_delegated_solves} linear solves were below the \
+                     hybrid GPU threshold (min_n={min_n})."
+                ),
+            };
+            ("below_min_n", note)
+        } else {
+            (
+                "no_linear_solves",
+                format!(
+                    "No GPU linear solves ran (0 linear solves; hybrid GPU threshold min_n={min_n})."
+                ),
+            )
+        };
+        DeviceExecution {
+            execution_backend: "cpu_delegated",
+            device_note: Some(device_note),
+            gpu_delegation: Some(GpuDelegation {
+                reason,
+                gpu_solves: 0,
+                cpu_delegated_solves,
+                min_n,
+                max_delegated_n: max_n,
+            }),
+        }
+    } else if cpu_delegated_solves > 0 {
+        let note = match max_n {
+            Some(n) => format!(
+                "Hybrid GPU/CPU AMG: {gpu_solves} linear solves ran on GPU and \
+                 {cpu_delegated_solves} smaller systems (max n={n} < min_n={min_n}) ran on CPU AMG."
+            ),
+            None => format!(
+                "Hybrid GPU/CPU AMG: {gpu_solves} linear solves ran on GPU and \
+                 {cpu_delegated_solves} smaller systems (< min_n={min_n}) ran on CPU AMG."
+            ),
+        };
+        DeviceExecution {
+            execution_backend: "hybrid",
+            device_note: Some(note),
+            gpu_delegation: Some(GpuDelegation {
+                reason: "partial_below_min_n",
+                gpu_solves,
+                cpu_delegated_solves,
+                min_n,
+                max_delegated_n: max_n,
+            }),
+        }
+    } else {
+        DeviceExecution {
+            execution_backend: "hybrid",
+            device_note: None,
+            gpu_delegation: None,
+        }
+    }
+}
+
+/// Execution backend and CPU-delegation telemetry for a 2D solve from process GPU statistics.
+#[cfg(feature = "gpu-amg")]
+fn device_execution(backend: Backend) -> DeviceExecution {
+    let o = fast_unsteady_gpu_dw_cuda::options();
+    let s = fast_unsteady_gpu_dw_cuda::stats();
+    classify_gpu_execution(
+        backend,
+        s.solves,
+        s.cpu_delegated_solves,
+        s.max_delegated_n,
+        o.min_n,
+    )
+}
+
+#[cfg(not(feature = "gpu-amg"))]
+fn device_execution(backend: Backend) -> DeviceExecution {
+    classify_gpu_execution(backend, 0, 0, 0, 4096)
+}
+
 /// Actual CPU solver thread count used for a 2D/coupled solve, or `None` when stepping on a GPU.
 fn actual_2d_threads(
     engine: Engine2d,
@@ -2235,7 +2394,22 @@ fn actual_2d_threads(
         LinearMethod::Faer => {
             #[cfg(feature = "faer")]
             {
-                fast_unsteady_linalg::faer_spd::options().threads.max(1)
+                let opts = *fast_unsteady_linalg::faer_spd::options();
+                let is_dw = matches!(
+                    engine,
+                    Engine2d::DiffusionWave
+                        | Engine2d::CoupledDiffusionWave
+                        | Engine2d::CoupledFv1dDiffusionWave
+                        | Engine2d::DirectCoupledDiffusionWave
+                );
+                match cells {
+                    Some(n) => {
+                        let rows = usize::try_from(n).unwrap_or(usize::MAX);
+                        let effective = if is_dw { opts.for_mesh(rows) } else { opts };
+                        effective.factor_threads(rows).max(1)
+                    }
+                    None => opts.threads.max(1),
+                }
             }
             #[cfg(not(feature = "faer"))]
             {
@@ -2256,13 +2430,28 @@ fn actual_2d_threads(
     Some(loop_threads.max(solver_threads))
 }
 
-/// Actual CPU solver thread count used for a 1D solve.
-fn actual_1d_threads(solver: &str) -> usize {
-    #[cfg(feature = "faer")]
-    if solver == "faer" {
-        return fast_unsteady_linalg::faer_spd::options().threads.max(1);
+fn htab_warning(entries: &[fast_unsteady_fd1d::engine::RatingExtrapolation]) -> Option<String> {
+    if entries.is_empty() {
+        return None;
     }
-    let _ = solver;
+    let trials: u64 = entries.iter().map(|e| e.counts.trials).sum();
+    let accepted: u64 = entries.iter().map(|e| e.counts.accepted).sum();
+    Some(format!(
+        "Extrapolated beyond bridge/culvert HTAB rating curves at {} crossing(s) \
+         in {trials} trials and {accepted} accepted states. See engine_report.summary.htab_extrapolations.",
+        entries.len()
+    ))
+}
+
+/// Actual CPU solver thread count used for a 1D solve.
+fn actual_1d_threads(route: Route, solver: &str, rows: usize) -> usize {
+    #[cfg(feature = "faer")]
+    if matches!(route, Route::Fv1d { .. }) && solver == "faer" {
+        return fast_unsteady_linalg::faer_spd::options()
+            .factor_threads(rows)
+            .max(1);
+    }
+    let _ = (route, solver, rows);
     1
 }
 
@@ -2288,10 +2477,7 @@ fn gpu_amg_notice(s: &fast_unsteady_gpu_dw_cuda::GpuAmgStats, min_n: usize) -> O
     }
 }
 
-fn check_output_policy(full: bool, in_place: bool, pack: bool, si: bool) -> Result<(), String> {
-    if in_place && !full {
-        return Err("--in-place requires --output-profile full to preserve the plan".into());
-    }
+fn check_output_policy(full: bool, pack: bool, si: bool) -> Result<(), String> {
     if si && (!full || pack) {
         return Err("SI Units require --output-profile full without --campaign-pack".into());
     }
@@ -2808,7 +2994,9 @@ fn run_command(
                 };
             }
             let Assessment {
-                mut caps, restart, ..
+                mut caps,
+                route,
+                restart,
             } = match assess_capabilities(&b, &mut args) {
                 Ok(result) => result,
                 Err((code, e)) => return fail(code, e),
@@ -2827,6 +3015,21 @@ fn run_command(
                     None
                 };
                 let mut report = serde_json::to_value(&caps).unwrap();
+                if caps.is_supported()
+                    && let Some(r) = route
+                {
+                    let cells = matches!(r, Route::TwoD(_))
+                        .then(|| fast_unsteady_2d::route::physical_cells(&b).ok())
+                        .flatten();
+                    let (threading, max_threads) = all_solvers::route_threading(
+                        r,
+                        args.dispatch_options().solver.backend(),
+                        cells,
+                    );
+                    report["route"] = json!(r.name());
+                    report["threading"] = json!(threading);
+                    report["max_threads"] = json!(max_threads);
+                }
                 if !restart.is_null() {
                     report["restart_write"] = restart;
                 }
@@ -2968,7 +3171,6 @@ fn run_command(
             let pack = writer.as_ref().and_then(|w| w.campaign_path());
             if let Err(e) = check_output_policy(
                 args.output_profile == OutputProfile::Full,
-                args.in_place,
                 pack.is_some(),
                 b.summary.units_system == fast_unsteady_bundle::units::SI,
             ) {
@@ -3172,12 +3374,39 @@ fn run_command(
             let mut truncated_hours: Option<f64> = None;
             let mut solve_threads: Option<usize> = None;
             let mut solve_device: Option<String> = None;
+            let mut solve_execution: Option<DeviceExecution> = None;
             let mut peak_device_bytes: Option<u64> = None;
             let mut xs_count = b.summary.cross_sections as usize;
             let mut restart_report = serde_json::Value::Null;
             let mut restart_files: Vec<(String, Vec<u8>)> = Vec::new();
             let mut restart_written = RestartWritten::default();
             let mut dw_restart_files = false;
+            let slim = args.output_profile.is_slim().then(|| {
+                let policy = fast_unsteady_h5::slim::FimSlimPolicy {
+                    extra_series: args.extra_series.clone(),
+                    deflate_level: args
+                        .slim_deflate_level
+                        .unwrap_or(fast_unsteady_h5::slim::DEFAULT_DEFLATE_LEVEL),
+                    quantize_ft: args.slim_quantize,
+                    ..Default::default()
+                };
+                let beds = b
+                    .shared_geometry("h5.bed_elevations", || {
+                        let mut map = std::collections::BTreeMap::new();
+                        if let Ok((meshes, _)) = b.h5.members("Geometry/2D Flow Areas") {
+                            for m in meshes {
+                                let p =
+                                    format!("Geometry/2D Flow Areas/{m}/Cells Minimum Elevation");
+                                if let Ok((_, v)) = b.h5.f32_array(&p) {
+                                    map.insert(m, v);
+                                }
+                            }
+                        }
+                        Ok::<_, String>(map)
+                    })
+                    .ok();
+                fast_unsteady_h5::stage::SlimStage { policy, beds }
+            });
             let mut staged = None;
             let mut solved_envelopes: Vec<fast_unsteady_2d::route::AreaEnvelope> = Vec::new();
             fn read_template(b: &Bundle) -> fast_unsteady_h5::Result<Arc<fast_unsteady_h5::File>> {
@@ -3232,7 +3461,8 @@ fn run_command(
                         Err(e) => return refused_at_solve(&libm, route, e),
                     };
                     let solver_name = solver_of(backend);
-                    solve_threads = Some(actual_1d_threads(solver_name));
+                    solve_threads = Some(actual_1d_threads(route, solver_name, xs_count));
+                    solve_execution = Some(DeviceExecution::cpu());
                     engine_report = json!({
                         "engine": "fv1d",
                         "route": route.name(),
@@ -3285,8 +3515,8 @@ fn run_command(
                         caps.unqualified_features_used
                             .push(fast_unsteady_2d::route::UNVERIFIED_FIRST_ROW_KEY);
                     }
-                    // Small plans, compact profiles, and direct slim profiles keep the in-memory
-                    // path (fim-slim never copies the multi-GB full input HDF to disk).
+                    // Slim tiles do not require native one-row chunks. Even narrow meshes
+                    // can stream, using only the template selected by the profile.
                     let stage_target = if let Some(ref sdir) = effective_stage_dir {
                         match fast_unsteady_h5::flush::allocate_stage_path(sdir, &out) {
                             Ok(p) => Some(p),
@@ -3295,11 +3525,19 @@ fn run_command(
                     } else {
                         None
                     };
-                    if args.output_profile == OutputProfile::Full
-                        && cells.is_some_and(|n| n >= 50_000)
+                    if slim.is_some()
+                        || (args.output_profile == OutputProfile::Full
+                            && cells.is_some_and(|n| n >= 50_000))
                     {
                         let start = Instant::now();
-                        let template = match read_template(&b) {
+                        let template = match if args.output_profile == OutputProfile::FimSlim {
+                            match &args.shared_geometry {
+                                Some(shared) => read_external_template(&b, shared),
+                                None => read_minimal_template(&b),
+                            }
+                        } else {
+                            read_template(&b)
+                        } {
                             Ok(t) => t,
                             Err(e) => return fail(1, e),
                         };
@@ -3308,11 +3546,17 @@ fn run_command(
                             overwrite_dest: args.in_place && stage_target.is_none(),
                             prefix_cache_path: None,
                         };
-                        let stage = match fast_unsteady_h5::stage::Stage::start_with_options(
-                            template.clone(),
-                            stage_dest,
-                            stage_opts,
-                        ) {
+                        use fast_unsteady_h5::stage::Stage;
+                        let stage = match if let Some(config) = &slim {
+                            Stage::start_slim(
+                                template.clone(),
+                                stage_dest,
+                                stage_opts,
+                                config.clone(),
+                            )
+                        } else {
+                            Stage::start_with_options(template.clone(), stage_dest, stage_opts)
+                        } {
                             Ok(s) => s,
                             Err(e) => return fail(1, e),
                         };
@@ -3346,6 +3590,7 @@ fn run_command(
                         Ok(fast_unsteady_2d::route::Outcome::SlabState(path)) => {
                             let phases = fast_unsteady_2d::phases::take();
                             let (device_name, device_bytes) = gpu_device_metrics(backend);
+                            let slab_execution = device_execution(backend);
                             let loop_threads = match engine {
                                 Engine2d::DiffusionWave => cells.map_or(args.threads, |cells| {
                                     fast_unsteady_2d::route::dw_loop_threads(
@@ -3393,6 +3638,9 @@ fn run_command(
                                 "memory": memory::report(device_bytes),
                                 "threads": slab_threads,
                                 "device": device_name,
+                                "execution_backend": slab_execution.execution_backend,
+                                "device_note": slab_execution.device_note,
+                                "gpu_delegation": slab_execution.gpu_delegation,
                                 "truncated_hours": stop_after_hours,
                             });
                             run.record(&mut receipt);
@@ -3497,6 +3745,7 @@ fn run_command(
                     };
                     solve_threads = actual_2d_threads(engine, backend, cells, loop_threads);
                     (solve_device, peak_device_bytes) = gpu_device_metrics(backend);
+                    solve_execution = Some(device_execution(backend));
                     let reuse = fast_unsteady_linalg::spd_reuse::options();
                     let stats = solved.spd_reuse;
                     engine_report = json!({
@@ -3663,7 +3912,8 @@ fn run_command(
                         let session_phase = fast_unsteady_results::phases::enter(
                             fast_unsteady_results::phases::Phase::Session,
                         );
-                        let out = match Engine::new(&model).run() {
+                        let mut engine = Engine::new(&model);
+                        let out = match engine.run() {
                             Ok(o) => o,
                             Err(r) => {
                                 drop(session_phase);
@@ -3686,6 +3936,13 @@ fn run_command(
                                 record_direct_rule_switches(&mut receipt, &direct_rule_switches);
                                 record_core_switches(&mut receipt, core_switches);
                                 record_low_tailwater(&mut receipt, low_tailwater_lookup);
+                                let extrapolations = engine.htab_extrapolations();
+                                if let Some(warning) = htab_warning(&extrapolations) {
+                                    receipt["engine_report"]["summary"]["htab_extrapolations"] =
+                                        json!(extrapolations);
+                                    receipt["warnings"] = json!([warning]);
+                                    eprintln!("Warning: {warning}");
+                                }
                                 print(&receipt);
                                 return ExitCode::from(3);
                             }
@@ -3705,9 +3962,12 @@ fn run_command(
                                     )
                                 }),
                         );
+                        drop(engine);
+                        solve_warnings.extend(htab_warning(&out.htab_extrapolations));
                         let v = report::values(&model, &out, t_run);
                         let solver_name = solver_of(model.linear_solver());
-                        solve_threads = Some(actual_1d_threads(solver_name));
+                        solve_threads = Some(actual_1d_threads(route, solver_name, xs_count));
+                        solve_execution = Some(DeviceExecution::cpu());
                         engine_report = json!({"engine": "fd1d", "route": route.name(),
                             "solver": solver_name,
                             "solver_choice": if args.backend.is_some() { "--solver" } else { "default" },
@@ -3916,6 +4176,9 @@ fn run_command(
                             "memory": memory::report(peak_device_bytes),
                             "threads": solve_threads,
                             "device": solve_device,
+                            "execution_backend": solve_execution.as_ref().map(|e| e.execution_backend),
+                            "device_note": solve_execution.as_ref().and_then(|e| e.device_note.as_deref()),
+                            "gpu_delegation": solve_execution.as_ref().and_then(|e| e.gpu_delegation.as_ref()),
                             "truncated_hours": truncated_hours,
                             "omitted_outputs": caps.omitted_outputs,
                             "exit_code": caps.omitted_outputs.exit_code(),
@@ -3953,13 +4216,9 @@ fn run_command(
                         f
                     }
                     OutputProfile::FimSlim => {
-                        let tpl = match &args.shared_geometry {
-                            Some(shared) => read_external_template(&b, shared),
-                            None => read_minimal_template(&b),
-                        };
-                        let mut image = match tpl {
-                            Ok(i) => Arc::try_unwrap(i).unwrap_or_else(|i| i.as_ref().clone()),
-                            Err(e) => return fail(1, e),
+                        let mut image = match prepared {
+                            Some(i) => Arc::try_unwrap(i).unwrap_or_else(|i| i.as_ref().clone()),
+                            None => return fail(1, "missing slim geometry template"),
                         };
                         // Refresh root attributes from this bundle's own plan HDF so a pooled
                         // geometry template always carries this plan's exact root metadata
@@ -4035,7 +4294,7 @@ fn run_command(
                 let streamed_rows: usize = streamed.iter().map(|s| s.rows).sum();
                 let streamed_series = streamed.len();
                 tree.apply(&mut image);
-                let mut fim_slim_report = serde_json::Value::Null;
+                let mut slim_stats = None;
                 match args.output_profile {
                     OutputProfile::Full => {}
                     OutputProfile::EnvelopeOnly => {
@@ -4043,58 +4302,14 @@ fn run_command(
                         fast_unsteady_h5::slim::optimize_envelope_storage(&mut image, lvl);
                     }
                     OutputProfile::FimSlim | OutputProfile::FimSlimFullGeom => {
-                        let policy = fast_unsteady_h5::slim::FimSlimPolicy {
-                            extra_series: args.extra_series.clone(),
-                            deflate_level: args
-                                .slim_deflate_level
-                                .unwrap_or(fast_unsteady_h5::slim::DEFAULT_DEFLATE_LEVEL),
-                            quantize_ft: args.slim_quantize,
-                            ..Default::default()
-                        };
-                        let beds = b
-                            .shared_geometry("h5.bed_elevations", || {
-                                let mut map = std::collections::BTreeMap::new();
-                                if let Ok((meshes, _)) = b.h5.members("Geometry/2D Flow Areas") {
-                                    for m in meshes {
-                                        let p = format!(
-                                            "Geometry/2D Flow Areas/{m}/Cells Minimum Elevation"
-                                        );
-                                        if let Ok((_, v)) = b.h5.f32_array(&p) {
-                                            map.insert(m, v);
-                                        }
-                                    }
-                                }
-                                Ok::<_, String>(map)
-                            })
-                            .ok();
+                        let config = slim.as_ref().expect("slim profile");
+                        let policy = &config.policy;
                         let stats = fast_unsteady_h5::slim::apply_fim_slim_with_beds(
                             &mut image,
-                            &policy,
-                            beds.as_deref(),
+                            policy,
+                            config.beds.as_deref(),
                         );
-                        let geom_mode = if args.output_profile == OutputProfile::FimSlimFullGeom {
-                            "full-passthrough"
-                        } else if args.shared_geometry.is_some() {
-                            "external-link"
-                        } else {
-                            "minimal-embedded"
-                        };
-                        fim_slim_report = json!({
-                            "geometry_mode": geom_mode,
-                            "shared_geometry": args.shared_geometry,
-                            "time_chunk_steps": policy.time_chunk_steps,
-                            "space_chunk_size": policy.space_chunk_size,
-                            "deflate_level": policy.deflate_level,
-                            "quantize_ft": policy.quantize_ft,
-                            "canonicalized_dry_values": stats.canonicalized_dry_values,
-                            "quantized_values": stats.quantized_values,
-                            "quantize_max_abs_err": stats.quantize_max_abs_err,
-                            "kept_series": stats.kept_series,
-                            "dropped_series": stats.dropped_series,
-                            "face_velocity_fallback_meshes": stats.face_velocity_fallback_meshes,
-                            "rechunked_datasets": stats.rechunked_datasets,
-                            "rechunked_summaries": stats.rechunked_summaries,
-                        });
+                        slim_stats = Some(stats);
                     }
                 }
                 if let Err(e) = b.h5.verify_source() {
@@ -4273,6 +4488,9 @@ fn run_command(
                     "memory": memory::report(peak_device_bytes),
                     "threads": solve_threads,
                     "device": solve_device,
+                    "execution_backend": solve_execution.as_ref().map(|e| e.execution_backend),
+                    "device_note": solve_execution.as_ref().and_then(|e| e.device_note.as_deref()),
+                    "gpu_delegation": solve_execution.as_ref().and_then(|e| e.gpu_delegation.as_ref()),
                     "truncated_hours": truncated_hours,
                     "timing": timing::report(&phases, total_s, &timing::Outside {
                         startup_s: opened_s - open_s,
@@ -4299,8 +4517,35 @@ fn run_command(
                     "exit_code": caps.omitted_outputs.exit_code(),
                     "capabilities": caps,
                 });
-                if !fim_slim_report.is_null() {
-                    receipt["fim_slim"] = fim_slim_report;
+                if let (Some(mut stats), Some(config)) = (slim_stats, &slim) {
+                    let policy = &config.policy;
+                    if let Some(metrics) = &staging {
+                        stats.add_values(&metrics.slim_values);
+                    }
+                    let geom_mode = if args.output_profile == OutputProfile::FimSlimFullGeom {
+                        "full-passthrough"
+                    } else if args.shared_geometry.is_some() {
+                        "external-link"
+                    } else {
+                        "minimal-embedded"
+                    };
+                    receipt["fim_slim"] = json!({
+                        "streaming": streamed_series > 0,
+                        "geometry_mode": geom_mode,
+                        "shared_geometry": args.shared_geometry,
+                        "time_chunk_steps": policy.time_chunk_steps,
+                        "space_chunk_size": policy.space_chunk_size,
+                        "deflate_level": policy.deflate_level,
+                        "quantize_ft": policy.quantize_ft,
+                        "canonicalized_dry_values": stats.canonicalized_dry_values,
+                        "quantized_values": stats.quantized_values,
+                        "quantize_max_abs_err": stats.quantize_max_abs_err,
+                        "kept_series": stats.kept_series,
+                        "dropped_series": stats.dropped_series,
+                        "face_velocity_fallback_meshes": stats.face_velocity_fallback_meshes,
+                        "rechunked_datasets": stats.rechunked_datasets,
+                        "rechunked_summaries": stats.rechunked_summaries,
+                    });
                 }
                 if let Some(sibling) = &b.summary.sibling_execution_sidecar {
                     receipt["sibling_execution_sidecar"] = json!(sibling);
@@ -4322,7 +4567,7 @@ fn run_command(
                 if let Some(m) = staging {
                     receipt["hdf_staging"] = json!({
                         "clone_method": m.clone_method,
-                        "template_bytes":m.template_bytes,"row_bytes":m.row_bytes,"row_chunks":m.rows,
+                        "template_bytes":m.template_bytes,"row_bytes":m.row_bytes,"row_chunks":m.row_chunks,
                         "streamed_series":streamed_series,"streamed_rows":streamed_rows,
                         "template_s":m.template_time.as_secs_f64(),"compress_s":m.compress_time.as_secs_f64(),
                         "row_write_s":m.row_write_time.as_secs_f64(),"drain_s":m.drain_time.as_secs_f64()});
@@ -4825,13 +5070,22 @@ mod tests {
     /// The oneMKL thread count is `--threads` unless the environment override gives a count.
     #[test]
     fn output_policy_rejects_lossy_plan_replacement_and_non_full_si() {
-        for profile in ["fim-slim", "fim-slim-full-geom", "envelope-only"] {
+        for profile in ["fim-slim", "envelope-only"] {
             assert!(parse(&argv(&["p.hdf", "--in-place", "--output-profile", profile])).is_err());
         }
-        assert!(check_output_policy(false, false, false, true).is_err());
-        assert!(check_output_policy(true, false, true, true).is_err());
-        assert!(check_output_policy(true, true, false, true).is_ok());
-        assert!(check_output_policy(false, false, true, false).is_ok());
+        assert!(
+            parse(&argv(&[
+                "p.hdf",
+                "--in-place",
+                "--output-profile",
+                "fim-slim-full-geom"
+            ]))
+            .is_ok()
+        );
+        assert!(check_output_policy(false, false, true).is_err());
+        assert!(check_output_policy(true, true, true).is_err());
+        assert!(check_output_policy(true, false, true).is_ok());
+        assert!(check_output_policy(false, true, false).is_ok());
     }
 
     #[test]
@@ -5472,15 +5726,103 @@ mod tests {
         assert_eq!(gpu_device_metrics(Backend::Mkl), (None, None));
         assert_eq!(gpu_device_metrics(Backend::Amg), (None, None));
         assert_eq!(gpu_device_metrics(Backend::GpuAmg), (None, None));
-        assert!(actual_1d_threads("native-skyline") >= 1);
-        assert!(actual_1d_threads("faer") >= 1);
+        assert_eq!(actual_1d_threads(Route::Fd1d, "native-skyline", 10), 1);
+        assert_eq!(actual_1d_threads(Route::Fd1d, "faer", 10), 1);
+        assert_eq!(
+            actual_1d_threads(Route::Fv1d { crossings: false }, "faer", 10),
+            1
+        );
         assert!(
             actual_2d_threads(Engine2d::DiffusionWave, Backend::Faer, Some(100), 1)
                 .is_some_and(|n| n >= 1)
         );
         assert_eq!(
+            actual_2d_threads(Engine2d::CoupledDiffusionWave, Backend::Faer, Some(4000), 1),
+            Some(1)
+        );
+        assert_eq!(
             actual_2d_threads(Engine2d::DiffusionWave, Backend::GpuAmgVram, Some(100), 1),
             None
+        );
+    }
+
+    #[test]
+    fn classify_gpu_execution_distinguishes_cpu_delegated_hybrid_and_gpu() {
+        for backend in [Backend::Mkl, Backend::Faer, Backend::Amg] {
+            assert_eq!(
+                classify_gpu_execution(backend, 0, 0, 0, 4096),
+                DeviceExecution::cpu(),
+                "{backend:?}"
+            );
+        }
+        assert_eq!(
+            classify_gpu_execution(Backend::GpuAmgVram, 0, 0, 0, 4096),
+            DeviceExecution::gpu()
+        );
+
+        // Hybrid GPU ran all solves on GPU.
+        let all_gpu = classify_gpu_execution(Backend::GpuAmg, 120, 0, 0, 4096);
+        assert_eq!(all_gpu.execution_backend, "hybrid");
+        assert!(all_gpu.device_note.is_none());
+        assert!(all_gpu.gpu_delegation.is_none());
+
+        // Hybrid GPU ran some solves on GPU and delegated smaller subgrids to CPU.
+        let mixed = classify_gpu_execution(Backend::GpuAmg, 100, 15, 1024, 4096);
+        assert_eq!(mixed.execution_backend, "hybrid");
+        let note = mixed.device_note.as_deref().expect("mixed note");
+        assert!(
+            note.contains("100")
+                && note.contains("15")
+                && note.contains("1024")
+                && note.contains("4096"),
+            "{note}"
+        );
+        assert_eq!(
+            mixed.gpu_delegation,
+            Some(GpuDelegation {
+                reason: "partial_below_min_n",
+                gpu_solves: 100,
+                cpu_delegated_solves: 15,
+                min_n: 4096,
+                max_delegated_n: Some(1024),
+            })
+        );
+
+        // Hybrid GPU delegated 100% of solves to CPU because every system was below min_n.
+        let delegated = classify_gpu_execution(Backend::GpuAmg, 0, 240, 4026, 4096);
+        assert_eq!(delegated.execution_backend, "cpu_delegated");
+        let note = delegated.device_note.as_deref().expect("delegated note");
+        assert!(
+            note.contains("CPU AMG")
+                && note.contains("240")
+                && note.contains("4026")
+                && note.contains("min_n=4096"),
+            "{note}"
+        );
+        assert_eq!(
+            delegated.gpu_delegation,
+            Some(GpuDelegation {
+                reason: "below_min_n",
+                gpu_solves: 0,
+                cpu_delegated_solves: 240,
+                min_n: 4096,
+                max_delegated_n: Some(4026),
+            })
+        );
+
+        // Hybrid GPU with zero linear solves at all (e.g. completely dry plan).
+        let empty = classify_gpu_execution(Backend::GpuAmg, 0, 0, 0, 4096);
+        assert_eq!(empty.execution_backend, "cpu_delegated");
+        assert!(empty.device_note.as_deref().unwrap().contains("min_n=4096"));
+        assert_eq!(
+            empty.gpu_delegation,
+            Some(GpuDelegation {
+                reason: "no_linear_solves",
+                gpu_solves: 0,
+                cpu_delegated_solves: 0,
+                min_n: 4096,
+                max_delegated_n: None,
+            })
         );
     }
 
@@ -5552,6 +5894,19 @@ mod tests {
             assert!((ratio - 1.05f64.sqrt()).abs() < 1e-12, "{ratio}");
             assert_eq!(r["vram_resident_path"], "absent");
             assert_eq!(r["gpu_solves"], 0);
+            assert_eq!(r["execution_backend"], "cpu_delegated");
+            assert!(
+                matches!(
+                    r["delegated_to_cpu_reason"].as_str(),
+                    Some("no_linear_solves" | "below_min_n")
+                ),
+                "{r}"
+            );
+            assert!(
+                r["device_note"]
+                    .as_str()
+                    .is_some_and(|n| n.contains("min_n="))
+            );
             assert!(
                 r["plugin"].is_null(),
                 "no plugin is named before one is loaded"

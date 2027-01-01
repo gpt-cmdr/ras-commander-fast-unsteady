@@ -624,7 +624,8 @@ impl FaerOptions {
         }
     }
 
-    fn factor_threads(&self, rows: usize) -> usize {
+    /// Threads this configuration uses when factoring a matrix of `rows` rows.
+    pub fn factor_threads(&self, rows: usize) -> usize {
         if self.threads > 1 && rows >= self.par_min_rows {
             self.threads
         } else {

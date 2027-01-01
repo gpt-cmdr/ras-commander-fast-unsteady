@@ -160,6 +160,9 @@ fn drive_ras2025(
         "execution_target": engine,
         "threads": (!gpu).then_some(args.threads),
         "device": serde_json::Value::Null,
+        "execution_backend": if gpu { "gpu" } else { "cpu" },
+        "device_note": serde_json::Value::Null,
+        "gpu_delegation": serde_json::Value::Null,
         "truncated_hours": serde_json::Value::Null,
         "timings": timing::benchmark_report(&timing::BenchmarkTimings {
             read_s: Some(read_s),
@@ -338,6 +341,9 @@ fn drive(
         "execution_target": engine,
         "threads": (!gpu).then_some(args.threads),
         "device": device,
+        "execution_backend": if gpu { "gpu" } else { "cpu" },
+        "device_note": serde_json::Value::Null,
+        "gpu_delegation": serde_json::Value::Null,
         "truncated_hours": serde_json::Value::Null,
         "timings": timing::benchmark_report(&timing::BenchmarkTimings {
             read_s: Some(read_s),

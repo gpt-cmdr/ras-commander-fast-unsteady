@@ -8,10 +8,11 @@
 //! not by the number of output rows.
 use crate::{
     Error, File, Result,
+    slim::{FimSlimPolicy, SlimStats, direct_mesh_series},
     writer::{self, Chunk, Index},
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::{BufWriter, Seek, Write},
     path::{Path, PathBuf},
     sync::{
@@ -23,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The narrowest series that is streamed. Native result storage
+/// The narrowest native series that is streamed. Slim stages accept all positive widths. Native result storage
 /// ([`crate::build::result_chunks`]) gives a series at least this many `f32` values wide one row
 /// per chunk, so a row can be compressed and written on its own, exactly as the final encoder
 /// would write it.
@@ -45,16 +46,20 @@ impl Row {
         if values.len() < STREAM_MIN_WIDTH {
             return None;
         }
+        Some(Self::from_values(path, number, values, None))
+    }
+
+    fn from_values(path: String, number: usize, values: &[f32], factor: Option<f32>) -> Self {
         let mut bytes = Vec::with_capacity(values.len() * 4);
-        for v in values {
-            bytes.extend_from_slice(&v.to_le_bytes());
+        for &v in values {
+            bytes.extend_from_slice(&factor.map_or(v, |f| v * f).to_le_bytes());
         }
-        Some(Self {
+        Self {
             path,
             number,
             generation: 0,
             bytes,
-        })
+        }
     }
 }
 
@@ -63,6 +68,7 @@ impl Row {
 struct Sender {
     rows: mpsc::SyncSender<Vec<Row>>,
     stopped: Arc<OnceLock<String>>,
+    slim: Option<Arc<SlimStage>>,
 }
 
 thread_local! {
@@ -95,6 +101,27 @@ pub fn is_active() -> bool {
     ACTIVE.with_borrow(Option::is_some)
 }
 
+/// A slim stage uses the same policy and plan beds as the final summary pass.
+#[derive(Debug, Clone)]
+pub struct SlimStage {
+    pub policy: FimSlimPolicy,
+    pub beds: Option<Arc<BTreeMap<String, Vec<f32>>>>,
+}
+
+/// Whether even narrow series should reserve just one row on the solver thread.
+pub fn is_slim() -> bool {
+    ACTIVE.with_borrow(|tx| tx.as_ref().is_some_and(|tx| tx.slim.is_some()))
+}
+
+/// Check a series before allocating device output buffers on the solver thread.
+pub fn keeps_series(leaf: &str, has_face_flow: bool) -> bool {
+    ACTIVE.with_borrow(|tx| {
+        tx.as_ref()
+            .and_then(|tx| tx.slim.as_ref())
+            .is_none_or(|config| config.policy.keeps_series(leaf, has_face_flow))
+    })
+}
+
 /// A writer of rows into the stage that was active on the thread that took it.
 ///
 /// Each sink has its own generation. Rows are matched to their series by path and generation, so
@@ -122,6 +149,11 @@ impl Sink {
         })
     }
 
+    /// Carried with the sink when a recorder moves to a different thread.
+    pub fn slim_policy(&self) -> Option<&FimSlimPolicy> {
+        self.tx.slim.as_ref().map(|slim| &slim.policy)
+    }
+
     /// Row `number` of the series at `path` as this sink stores it: [`Row::new`], each value
     /// first multiplied by the factor of the series when the sink converts its rows
     /// ([`converting_rows`]). A series without a factor is an error.
@@ -131,24 +163,17 @@ impl Sink {
         number: usize,
         values: &[f32],
     ) -> std::result::Result<Option<Row>, String> {
-        let Some(factor) = self.factor else {
-            return Ok(Row::new(path, number, values));
-        };
-        if values.len() < STREAM_MIN_WIDTH {
+        if values.is_empty() || (self.tx.slim.is_none() && values.len() < STREAM_MIN_WIDTH) {
             return Ok(None);
         }
-        let factor = factor(&path)
-            .ok_or_else(|| format!("{path}: no unit conversion for this streamed series"))?;
-        let mut bytes = Vec::with_capacity(values.len() * 4);
-        for v in values {
-            bytes.extend_from_slice(&(v * factor).to_le_bytes());
-        }
-        Ok(Some(Row {
-            path,
-            number,
-            generation: 0,
-            bytes,
-        }))
+        let factor = self
+            .factor
+            .map(|get| {
+                get(&path)
+                    .ok_or_else(|| format!("{path}: no unit conversion for this streamed series"))
+            })
+            .transpose()?;
+        Ok(Some(Row::from_values(path, number, values, factor)))
     }
 
     pub fn generation(&self) -> u64 {
@@ -190,14 +215,123 @@ struct Rows {
     /// False after a gap, a repeated row or a change of width.
     in_order: bool,
     index: Index,
+    count: usize,
+    stats: SlimStats,
+}
+
+/// A single reusable row-major band. The local dataset lets both encoders use the same
+/// edge padding, byte shuffle and deflater. Only offsets survive a flush.
+struct Band {
+    dataset: crate::Dataset,
+    rows: Rows,
+}
+
+impl Band {
+    fn new(path: &str, width: usize, steps: u64) -> Result<Self> {
+        let bytes = usize::try_from(steps)
+            .ok()
+            .and_then(|steps| steps.checked_mul(width))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| Error::new("slim band size overflow"))?;
+        let mut dataset = crate::build::f32_streamed_dataset(path, &[0, width as u64], vec![]);
+        dataset
+            .data
+            .try_reserve_exact(bytes)
+            .map_err(|e| Error::new(format!("{path}: {e}")))?;
+        Ok(Self {
+            dataset,
+            rows: Rows {
+                width,
+                in_order: true,
+                count: 0,
+                index: Vec::new(),
+                stats: SlimStats::default(),
+            },
+        })
+    }
+
+    fn flush(
+        &mut self,
+        prefix: &mut Prefix,
+        slim: &SlimStage,
+        pool: Option<&crate::CodecPool>,
+    ) -> Result<()> {
+        let d = &mut self.dataset;
+        if d.data.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let (mesh, leaf) = direct_mesh_series(&d.name)
+            .ok_or_else(|| Error::new(format!("{}: expected a mesh time series", d.name)))?;
+        let beds = slim
+            .beds
+            .as_ref()
+            .and_then(|m| m.get(mesh))
+            .map(Vec::as_slice);
+        let width = self.rows.width;
+        let height = d.data.len() / 4 / width;
+        let first = self.rows.count - height;
+        self.rows
+            .stats
+            .process_series(leaf, &mut d.data, width, beds, slim.policy.quantize_ft);
+        // Clip the time chunk only when the entire run was shorter than one band.
+        d.shape = Some(vec![height as u64, width as u64]);
+        d.storage = slim
+            .policy
+            .series_storage(&[self.rows.count as u64, width as u64]);
+        let chunks = d.storage.chunks.as_deref().unwrap();
+        let tiles = width.div_ceil(chunks[1] as usize);
+        prefix.metrics.compress_time += started.elapsed();
+        // Bound encoded scratch independently of the number of spatial tiles.
+        #[cfg(feature = "parallel")]
+        let batch = pool.map_or(1, |p| p.current_num_threads().min(8));
+        #[cfg(not(feature = "parallel"))]
+        let batch = {
+            let _ = pool;
+            1
+        };
+        let encode = |k| writer::chunk_at(d, chunks, k);
+        for start in (0..tiles).step_by(batch) {
+            let started = Instant::now();
+            let range = start..(start + batch).min(tiles);
+            #[cfg(feature = "parallel")]
+            let encoded: Vec<_> = if let Some(pool) = pool.filter(|_| range.len() > 1) {
+                use rayon::prelude::*;
+                pool.install(|| range.into_par_iter().map(encode).collect())
+            } else {
+                range.map(encode).collect()
+            };
+            #[cfg(not(feature = "parallel"))]
+            let encoded: Vec<_> = range.map(encode).collect();
+            prefix.metrics.compress_time += started.elapsed();
+            let write = Instant::now();
+            for (mut origin, bytes) in encoded {
+                origin[0] += first as u64;
+                let size =
+                    u32::try_from(bytes.len()).map_err(|_| Error::new("oversized slim chunk"))?;
+                self.rows.index.push((origin, size, prefix.append(&bytes)?));
+                prefix.metrics.row_bytes += bytes.len() as u64;
+                prefix.metrics.row_chunks += 1;
+            }
+            prefix.metrics.row_write_time += write.elapsed();
+        }
+        d.data.clear();
+        Ok(())
+    }
 }
 
 /// Time spent by a single staging worker, overlapping the hydraulic loop.
 #[derive(Debug, Default, Clone)]
 pub struct Metrics {
+    /// Only value counts for the selected generations. Metadata and summaries come from
+    /// `apply_fim_slim_with_beds` on the final image.
+    pub slim_values: SlimStats,
+    #[cfg(test)]
+    peak_band_bytes: usize,
     pub template_bytes: u64,
     pub row_bytes: u64,
     pub rows: usize,
+    pub row_chunks: usize,
     pub template_time: Duration,
     pub compress_time: Duration,
     pub row_write_time: Duration,
@@ -277,6 +411,7 @@ impl Prefix {
         lanes: usize,
         pool: Option<Arc<crate::CodecPool>>,
         already_cloned: Option<&'static str>,
+        slim: Option<&SlimStage>,
     ) -> Result<Self> {
         if let Some(method) = already_cloned {
             self.metrics.clone_method = method;
@@ -305,6 +440,9 @@ impl Prefix {
             self.metrics.clone_method = "overlapped-stream";
             drop(template);
         }
+        if let Some(slim) = slim {
+            return self.fill_slim(rx, pool.as_deref(), slim);
+        }
         for batch in rx {
             // The stage's own end marker ([`Stage::end_rows`]): sinks never send an empty batch,
             // and outputs may still hold theirs.
@@ -332,6 +470,7 @@ impl Prefix {
             self.metrics.compress_time += started.elapsed();
             let write = Instant::now();
             self.metrics.rows += encoded.len();
+            self.metrics.row_chunks += encoded.len();
             for (path, generation, number, width, bytes) in encoded {
                 self.metrics.row_bytes += bytes.len() as u64;
                 let at = self.append(&bytes)?;
@@ -339,7 +478,10 @@ impl Prefix {
                     width,
                     in_order: true,
                     index: Vec::new(),
+                    count: 0,
+                    stats: SlimStats::default(),
                 });
+                rows.count += 1;
                 if rows.index.len() != number || rows.width != width {
                     // A replay or a gap invalidates the entire series.
                     rows.in_order = false;
@@ -352,6 +494,54 @@ impl Prefix {
         Ok(self)
     }
 
+    fn fill_slim(
+        mut self,
+        rx: &mpsc::Receiver<Vec<Row>>,
+        pool: Option<&crate::CodecPool>,
+        slim: &SlimStage,
+    ) -> Result<Self> {
+        use std::collections::hash_map::Entry;
+        let mut bands = HashMap::new();
+        let steps = slim.policy.time_chunk_steps;
+        for batch in rx {
+            if batch.is_empty() {
+                break;
+            }
+            for row in batch {
+                let width = row.bytes.len() / 4;
+                let band = match bands.entry((row.path, row.generation)) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let band = Band::new(&e.key().0, width, steps)?;
+                        e.insert(band)
+                    }
+                };
+                if band.rows.count != row.number || band.rows.width != width {
+                    band.rows.in_order = false;
+                    continue;
+                }
+                band.dataset.data.extend_from_slice(&row.bytes);
+                #[cfg(test)]
+                {
+                    self.metrics.peak_band_bytes = self
+                        .metrics
+                        .peak_band_bytes
+                        .max(band.dataset.data.capacity());
+                }
+                band.rows.count += 1;
+                self.metrics.rows += 1;
+                if (band.rows.count as u64).is_multiple_of(steps) {
+                    band.flush(&mut self, slim, pool)?;
+                }
+            }
+        }
+        for (key, mut band) in bands {
+            band.flush(&mut self, slim, pool)?;
+            self.rows.insert(key, band.rows);
+        }
+        Ok(self)
+    }
+
     fn finish(
         mut self,
         image: &File,
@@ -359,6 +549,7 @@ impl Prefix {
         destination: &Path,
         overwrite_dest: bool,
         progress: Option<&crate::WriteProgress>,
+        slim: Option<&SlimStage>,
     ) -> Result<Metrics> {
         let mut expected: HashMap<&str, &Streamed> = HashMap::with_capacity(streamed.len());
         for s in streamed {
@@ -382,26 +573,42 @@ impl Prefix {
                 continue;
             };
             let rows = self.rows.remove(&(s.path.clone(), s.generation));
-            let complete = rows.as_ref().is_some_and(|r| {
-                r.in_order && r.width == s.width && r.index.len() == s.rows && s.rows > 0
-            });
             let shape = [s.rows as u64, s.width as u64];
+            let storage = match slim {
+                Some(slim) => slim.policy.series_storage(&shape),
+                None => writer::Storage {
+                    chunks: Some(vec![1, shape[1]]),
+                    deflate: Some(1),
+                    shuffle: false,
+                },
+            };
+            let complete = rows.as_ref().is_some_and(|r| {
+                r.in_order
+                    && r.width == s.width
+                    && r.count == s.rows
+                    && s.rows > 0
+                    && s.width > 0
+                    && storage.chunks.as_ref().is_some_and(|c| {
+                        shape[0].div_ceil(c[0]) * shape[1].div_ceil(c[1]) == r.index.len() as u64
+                    })
+            });
             let layout = d.dtype == crate::build::F32
                 && d.shape.as_deref() == Some(&shape[..])
-                && d.storage.chunks.as_deref() == Some(&[1, shape[1]][..])
-                && d.storage.deflate == Some(1)
-                && !d.storage.shuffle
+                && d.storage == storage
                 && d.data.is_empty();
             if !complete || !layout {
                 return Err(Error::new(format!(
                     "{}: the streamed series is incomplete or does not match its dataset \
                      ({} of {} rows staged)",
                     d.name,
-                    rows.map_or(0, |r| r.index.len()),
+                    rows.map_or(0, |r| r.count),
                     s.rows
                 )));
             }
-            placed.push(rows.map(|r| r.index));
+            placed.push(rows.map(|r| {
+                self.metrics.slim_values.add_values(&r.stats);
+                r.index
+            }));
         }
         if let Some(path) = expected.keys().next() {
             return Err(Error::new(format!(
@@ -481,6 +688,26 @@ impl Stage {
         path: &Path,
         opts: StageOptions,
     ) -> Result<Self> {
+        Self::start_inner(template, path, opts, None)
+    }
+
+    /// Stream every kept mesh series in horizontal tiles, including narrow meshes.
+    pub fn start_slim(
+        template: Arc<File>,
+        path: &Path,
+        opts: StageOptions,
+        slim: SlimStage,
+    ) -> Result<Self> {
+        slim.policy.validate().map_err(Error::new)?;
+        Self::start_inner(template, path, opts, Some(Arc::new(slim)))
+    }
+
+    fn start_inner(
+        template: Arc<File>,
+        path: &Path,
+        opts: StageOptions,
+        slim: Option<Arc<SlimStage>>,
+    ) -> Result<Self> {
         if !opts.overwrite_dest && path.try_exists()? {
             return Err(Error::new(format!(
                 "refusing to overwrite existing file {}",
@@ -555,12 +782,14 @@ impl Stage {
         let tx = Sender {
             rows: tx,
             stopped: stopped.clone(),
+            slim: slim.clone(),
         };
         let (lanes, pool) = (crate::writer_count(), crate::staging_pool());
         let worker = std::thread::Builder::new()
             .name("hdf-stage".into())
             .spawn(move || {
-                let filled = prefix.fill(template, &rx, lanes, pool, already_cloned);
+                let filled =
+                    prefix.fill(template, &rx, lanes, pool, already_cloned, slim.as_deref());
                 if let Err(error) = &filled {
                     // Before `rx` goes, which is what a sink notices.
                     let _ = stopped.set(error.to_string());
@@ -590,7 +819,7 @@ impl Stage {
 
     /// Add the metadata, indexes and remaining results, then publish. Every series of
     /// `streamed` must be complete in the staging file and name a valueless dataset of `image`
-    /// with the native one-row chunks; otherwise nothing is published.
+    /// with the selected layout. Otherwise nothing is published.
     pub fn finish(self, image: &File, streamed: &[Streamed]) -> Result<Metrics> {
         self.finish_with_progress(image, streamed, None)
     }
@@ -603,6 +832,7 @@ impl Stage {
         progress: Option<&crate::WriteProgress>,
     ) -> Result<Metrics> {
         let started = Instant::now();
+        let slim = self.sender.as_ref().and_then(|tx| tx.slim.clone());
         self.end_rows();
         let mut prefix = self
             .worker
@@ -617,6 +847,7 @@ impl Stage {
             &self.destination,
             self.overwrite_dest,
             progress,
+            slim.as_deref(),
         )
     }
 }
@@ -646,6 +877,8 @@ impl Drop for Stage {
 mod tests {
     use super::*;
 
+    mod slim;
+
     #[test]
     fn a_row_sent_after_the_stage_stopped_reports_what_stopped_it() {
         let (rows, received) = mpsc::sync_channel(1);
@@ -654,6 +887,7 @@ mod tests {
             tx: Sender {
                 rows,
                 stopped: stopped.clone(),
+                slim: None,
             },
             generation: 1,
             factor: None,

@@ -456,12 +456,18 @@ pub struct AreaOutput {
     pub cumulative_evapotranspiration_inches: Vec<f32>,
     /// Mode-32 bridge series of the opt-in bridge trial (empty otherwise).
     pub bridges: Vec<fast_unsteady_results::twod::BridgeSeries>,
-    /// Keep every row in memory also inside a staged solve: warm-up rows go in front of them.
+    /// Native output prepends warm-up rows in memory after the solve.
     pub(crate) in_memory: bool,
+    /// Slim runs write warm-up rows on this same sink before the main time axis.
+    preceding_rows: usize,
+    /// Zero rows only for explicitly retained viscosity components.
+    eddy: [Vec<f32>; 3],
     /// The HDF stage sink the base rows are streamed to ([`Self::stream_row`]).
     pub(crate) sink: Option<fast_unsteady_h5::stage::Sink>,
     /// Per [`BaseSeries`]: the rows streamed to the stage, no longer in memory.
     pub(crate) streamed: [Option<StreamedRows>; BaseSeries::ALL.len()],
+    /// Requested series suppressed by the slim policy. Keep their names for the receipt.
+    pub(crate) dropped: [bool; BaseSeries::ALL.len()],
     /// The steps that did not converge at first ([`crate::pieces`]).
     pub redone: crate::pieces::RedoneSteps,
     /// The state being recorded ends a later piece of its interval than the first.
@@ -477,6 +483,11 @@ pub enum BaseSeries {
     FaceFlow,
     FaceWaterSurface,
     FaceShearStress,
+    CellVelocityX,
+    CellVelocityY,
+    FaceEddy,
+    CellEddyX,
+    CellEddyY,
     CellWaterSurfaceError,
     FaceCourant,
     CumulativePrecipitation,
@@ -487,12 +498,17 @@ pub enum BaseSeries {
 }
 
 impl BaseSeries {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 17] = [
         Self::WaterSurface,
         Self::FaceVelocity,
         Self::FaceFlow,
         Self::FaceWaterSurface,
         Self::FaceShearStress,
+        Self::CellVelocityX,
+        Self::CellVelocityY,
+        Self::FaceEddy,
+        Self::CellEddyX,
+        Self::CellEddyY,
         Self::CellWaterSurfaceError,
         Self::FaceCourant,
         Self::CumulativePrecipitation,
@@ -510,6 +526,11 @@ impl BaseSeries {
             Self::FaceFlow => "Face Flow",
             Self::FaceWaterSurface => "Face Water Surface",
             Self::FaceShearStress => "Face Shear Stress",
+            Self::CellVelocityX => "Cell Velocity - Velocity X",
+            Self::CellVelocityY => "Cell Velocity - Velocity Y",
+            Self::FaceEddy => "Face Eddy Viscosity",
+            Self::CellEddyX => "Cell Eddy Viscosity - Eddy Viscosity X",
+            Self::CellEddyY => "Cell Eddy Viscosity - Eddy Viscosity Y",
             Self::CellWaterSurfaceError => "Cell Water Surface Error",
             Self::FaceCourant => "Face Courant",
             Self::CumulativePrecipitation => "Cell Cumulative Precipitation Depth",
@@ -525,6 +546,7 @@ impl BaseSeries {
             self,
             Self::FaceVelocity
                 | Self::FaceFlow
+                | Self::FaceEddy
                 | Self::FaceWaterSurface
                 | Self::FaceShearStress
                 | Self::FaceCourant
@@ -540,6 +562,11 @@ impl AreaOutput {
             BaseSeries::FaceFlow => &self.face_flow,
             BaseSeries::FaceWaterSurface => &self.face_water_surface,
             BaseSeries::FaceShearStress => &self.face_shear_stress,
+            BaseSeries::CellVelocityX => &self.cell_velocity_x,
+            BaseSeries::CellVelocityY => &self.cell_velocity_y,
+            BaseSeries::FaceEddy => &self.eddy[0],
+            BaseSeries::CellEddyX => &self.eddy[1],
+            BaseSeries::CellEddyY => &self.eddy[2],
             BaseSeries::CellWaterSurfaceError => &self.cell_water_surface_error,
             BaseSeries::FaceCourant => &self.face_courant,
             BaseSeries::CumulativePrecipitation => &self.cumulative_precipitation_inches,
@@ -557,6 +584,11 @@ impl AreaOutput {
             BaseSeries::FaceFlow => &mut self.face_flow,
             BaseSeries::FaceWaterSurface => &mut self.face_water_surface,
             BaseSeries::FaceShearStress => &mut self.face_shear_stress,
+            BaseSeries::CellVelocityX => &mut self.cell_velocity_x,
+            BaseSeries::CellVelocityY => &mut self.cell_velocity_y,
+            BaseSeries::FaceEddy => &mut self.eddy[0],
+            BaseSeries::CellEddyX => &mut self.eddy[1],
+            BaseSeries::CellEddyY => &mut self.eddy[2],
             BaseSeries::CellWaterSurfaceError => &mut self.cell_water_surface_error,
             BaseSeries::FaceCourant => &mut self.face_courant,
             BaseSeries::CumulativePrecipitation => &mut self.cumulative_precipitation_inches,
@@ -573,25 +605,135 @@ impl AreaOutput {
     /// The value field of a streamed series is empty (it holds no more than the row being
     /// recorded during the run).
     pub fn series(&self, series: BaseSeries) -> SeriesValues<'_> {
+        if self.dropped[series as usize] {
+            return SeriesValues::Dropped;
+        }
         match self.streamed[series as usize] {
             Some(rows) => SeriesValues::Streamed(rows),
             None => SeriesValues::Values(self.values(series)),
         }
     }
 
+    /// Decide before collecting output values. The solver still uses its original switches
+    /// for hydraulic state, diagnostics and summaries.
+    pub(crate) fn collect_series(&mut self, series: BaseSeries, has_flow: bool) -> bool {
+        if self.in_memory {
+            return true;
+        }
+        let keep = self
+            .sink
+            .as_ref()
+            .and_then(|s| s.slim_policy())
+            .is_none_or(|policy| policy.keeps_series(series.dataset(), has_flow));
+        self.dropped[series as usize] = !keep;
+        keep
+    }
+
+    pub(crate) fn select_outputs(
+        &mut self,
+        mut requested: crate::additional_outputs::AdditionalOutputs,
+    ) -> crate::additional_outputs::AdditionalOutputs {
+        use BaseSeries::*;
+        if !self.slim() {
+            return requested;
+        }
+        let has_flow = requested.face_flow;
+        if requested.face_eddy_viscosity {
+            for series in [FaceEddy, CellEddyX, CellEddyY] {
+                if self.collect_series(series, has_flow) {
+                    let width = if series.per_cell() {
+                        self.cell_count
+                    } else {
+                        self.face_count
+                    };
+                    self.values_mut(series).resize(width, 0.0);
+                }
+            }
+        }
+        self.collect_series(FaceVelocity, has_flow);
+        requested.face_water_surface =
+            requested.face_water_surface && self.collect_series(FaceWaterSurface, has_flow);
+        requested.summary_face_shear =
+            requested.summary_face_shear && self.collect_series(FaceShearStress, has_flow);
+        requested.cell_water_surface_error = requested.cell_water_surface_error
+            && self.collect_series(CellWaterSurfaceError, has_flow);
+        requested.face_courant =
+            requested.face_courant && self.collect_series(FaceCourant, has_flow);
+        if requested.cell_velocity {
+            let x = self.collect_series(CellVelocityX, has_flow);
+            let y = self.collect_series(CellVelocityY, has_flow);
+            requested.cell_velocity = x || y;
+        }
+        requested
+    }
+
+    fn slim(&self) -> bool {
+        self.sink
+            .as_ref()
+            .is_some_and(|s| s.slim_policy().is_some())
+    }
+
+    fn add_eddy(&self, tree: &mut ResultsTree, area: &str, rows: usize) -> Result<(), String> {
+        use fast_unsteady_results::twod;
+        if self.slim() {
+            let values = [
+                BaseSeries::FaceEddy,
+                BaseSeries::CellEddyX,
+                BaseSeries::CellEddyY,
+            ]
+            .map(|series| self.series(series));
+            twod::add_eddy_viscosity_series(
+                tree,
+                area,
+                rows,
+                self.cell_count,
+                self.face_count,
+                values,
+            )
+        } else {
+            twod::add_eddy_viscosity_zeros(tree, area, rows, self.cell_count, self.face_count)
+        }
+    }
+
+    /// SWE drivers historically buffer native rows. Stream only in a slim stage.
+    pub(crate) fn stream_slim(&mut self, area: &str) -> Result<(), String> {
+        if self.slim() {
+            self.stream_row(area)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append_velocities(&mut self, mesh: &Mesh, velocity: &[f64], weights: &[f64]) {
+        crate::cell_velocity::append_selected(
+            mesh,
+            velocity,
+            weights,
+            (!self.dropped[BaseSeries::CellVelocityX as usize])
+                .then_some(&mut self.cell_velocity_x),
+            (!self.dropped[BaseSeries::CellVelocityY as usize])
+                .then_some(&mut self.cell_velocity_y),
+        );
+    }
+
     /// After base row `computations.len() - 1` is recorded, hand the rows of the wide series to
     /// the HDF stage and drop them from memory. At this point the ghost corrections and velocity
     /// signs are final, and the series are append-only.
     ///
-    /// An output takes the stage's sink when it records its first base row inside a staged
-    /// solve ([`fast_unsteady_h5::stage::Sink::current`]). From then on each series that was one
-    /// row of at least [`fast_unsteady_h5::stage::STREAM_MIN_WIDTH`] values on that row is
-    /// streamed, whatever thread records the later rows; every other series stays in memory.
-    fn stream_row(&mut self, area: &str) -> Result<(), String> {
-        use fast_unsteady_h5::stage::Sink;
+    /// A slim sink travels with the output, including on an asynchronous recorder thread.
+    pub(crate) fn stream_row(&mut self, area: &str) -> Result<(), String> {
+        if self.in_memory {
+            return Ok(());
+        }
         let Some(number) = self.computations.len().checked_sub(1) else {
             return Ok(());
         };
+        self.stream_row_at(area, number)
+    }
+
+    /// SWE records precipitation on the solver thread while a resident device writer
+    /// owns the base computations and their row count.
+    pub(crate) fn stream_row_at(&mut self, area: &str, number: usize) -> Result<(), String> {
+        use fast_unsteady_h5::stage::Sink;
         if number == 0 && self.sink.is_none() && !self.in_memory {
             self.sink = Sink::current();
         }
@@ -602,6 +744,15 @@ impl AreaOutput {
         let mut rows = Vec::new();
         let mut sent = Vec::new();
         for series in BaseSeries::ALL {
+            if self.dropped[series as usize]
+                || (sink.slim_policy().is_none()
+                    && matches!(
+                        series,
+                        BaseSeries::CellVelocityX | BaseSeries::CellVelocityY
+                    ))
+            {
+                continue;
+            }
             let width = if series.per_cell() {
                 self.cell_count
             } else {
@@ -611,7 +762,7 @@ impl AreaOutput {
             let path = || format!("{root}/{}", series.dataset());
             match self.streamed[series as usize] {
                 None if number == 0 && values.len() == width => {
-                    if let Some(row) = sink.row(path(), 0, values)? {
+                    if let Some(row) = sink.row(path(), self.preceding_rows, values)? {
                         rows.push(row);
                         sent.push(series);
                     }
@@ -620,7 +771,7 @@ impl AreaOutput {
                 None => {}
                 Some(streamed) if streamed.rows == number && values.len() == width => {
                     rows.push(
-                        sink.row(path(), number, values)?
+                        sink.row(path(), self.preceding_rows + number, values)?
                             .ok_or_else(|| format!("{}: a streamed row is too narrow", path()))?,
                     );
                     sent.push(series);
@@ -681,8 +832,9 @@ impl AreaOutput {
         // Inside a staged solve a series this wide is streamed row by row and holds one row at a
         // time: reserving every row of the run would commit that memory before row 0.
         let staged = is_active();
+        let slim = fast_unsteady_h5::stage::is_slim();
         let reserve = |width: usize| {
-            let rows = if staged && width >= STREAM_MIN_WIDTH {
+            let rows = if slim || (staged && width >= STREAM_MIN_WIDTH) {
                 rows.min(1)
             } else {
                 rows
@@ -694,7 +846,11 @@ impl AreaOutput {
             water_surface: reserve(mesh.cells.len()),
             restart_checkpoints: Vec::new(),
             reference: None,
-            face_velocity: reserve(mesh.faces.len()),
+            face_velocity: if slim {
+                Vec::new()
+            } else {
+                reserve(mesh.faces.len())
+            },
             face_flow: Vec::new(),
             face_water_surface: Vec::new(),
             face_shear_stress: Vec::new(),
@@ -725,8 +881,15 @@ impl AreaOutput {
             cumulative_evapotranspiration_inches: Vec::new(),
             bridges: Vec::new(),
             in_memory: false,
-            sink: None,
+            preceding_rows: 0,
+            eddy: Default::default(),
+            sink: if slim {
+                fast_unsteady_h5::stage::Sink::current()
+            } else {
+                None
+            },
             streamed: [None; BaseSeries::ALL.len()],
+            dropped: [false; BaseSeries::ALL.len()],
             redone: Default::default(),
             later_piece: false,
         }
@@ -1065,22 +1228,16 @@ impl Model {
             )?;
         }
         if self.additional.face_eddy_viscosity {
-            fast_unsteady_results::twod::add_eddy_viscosity_zeros(
-                tree,
-                area,
-                rows,
-                values.cell_count,
-                values.face_count,
-            )?;
+            values.add_eddy(tree, area, rows)?;
         }
-        if !values.cell_velocity_x.is_empty() {
+        if !values.series(BaseSeries::CellVelocityX).is_empty() {
             fast_unsteady_results::twod::add_cell_velocity(
                 tree,
                 area,
                 rows,
                 values.cell_count,
-                &values.cell_velocity_x,
-                &values.cell_velocity_y,
+                values.series(BaseSeries::CellVelocityX),
+                values.series(BaseSeries::CellVelocityY),
             )?;
         }
         fast_unsteady_results::twod::add_cumulative_losses(
@@ -1415,7 +1572,9 @@ impl Model {
         Self::read_bridges_admitting(bundle, equation, with_drag, Admissions::default())
     }
 
-    /// [`Self::read_bridges`] with the caller's admissions for the same-mesh connections.
+    /// [`Self::read_bridges`] with the same input admissions as a standalone computed start.
+    /// Bridge mode skips pool and two-mesh readers. Same-mesh links still use their own
+    /// precheck and crest policy. The same-mesh precipitation exception excludes bridges.
     pub(crate) fn read_bridges_admitting(
         bundle: &Bundle,
         equation: &str,
@@ -1423,6 +1582,10 @@ impl Model {
         inputs: Admissions,
     ) -> Result<Self, String> {
         let bridges = crate::bridge::Bridge::read_all(bundle)?;
+        // Also check direct reads and controls without drag, before placing any outlets.
+        if let Some(detail) = crate::bridge::collision::check(bundle, &bridges)? {
+            return Err(format!("{}: {detail}", crate::bridge::KEY));
+        }
         let rows = bundle
             .h5
             .compound_strings("Geometry/Structures/Attributes", &["Type"])?;
@@ -2957,7 +3120,7 @@ impl Model {
             .get(i)
             .filter(|area| !area.is_empty());
         let mut output = AreaOutput::new(mesh, bc, rows, summaries);
-        output.in_memory = self.write_warmup;
+        let warmup = self.warmup_recorder(i, &mut output);
         let internal = self.internal_lines.get(i).map_or(&[][..], Vec::as_slice);
         output
             .boundaries
@@ -2968,7 +3131,7 @@ impl Model {
         });
         let mut run = AreaRun {
             geometry: area,
-            warmup: self.warmup_recorder(i),
+            warmup,
             restart,
             reference,
             last_step_seconds: setup.step.seconds,
@@ -4235,9 +4398,8 @@ impl AreaRun<'_> {
                     .filter(|t| t.group == group)
                     .copied()
                     .collect();
-                // A connection without a gate reports the stage its last step started from, unless
-                // that step moved water through a breach pipe; with no step at all (no warmup),
-                // the first row reports the initial state.
+                // A mesh crest without gates or culverts reports the step start unless a
+                // breach pipe moved water. With no step yet, use the initial state.
                 let report = if link.reports_step_start()
                     && !self.breaches[group].piping()
                     && !self.step_start_stage.is_empty()
@@ -4653,6 +4815,11 @@ impl AreaRun<'_> {
                 block.flows.extend_from_slice(&flows);
             }
         }
+        let additional = if base {
+            self.output.select_outputs(self.additional)
+        } else {
+            self.additional
+        };
         if base {
             self.output.water_surface.extend(
                 saved
@@ -4663,7 +4830,7 @@ impl AreaRun<'_> {
             self.output
                 .water_surface
                 .resize(start + mesh.cells.len(), 0.0);
-            if self.additional.cell_water_surface_error {
+            if additional.cell_water_surface_error {
                 let err_start = self.output.cell_water_surface_error.len();
                 if initial || saved.is_some() {
                     self.output
@@ -4703,7 +4870,11 @@ impl AreaRun<'_> {
                     .cumulative_precipitation_inches
                     .resize(start + mesh.cells.len(), 0.0);
             }
-            if let Some(depths) = &self.evapotranspiration {
+            if let Some(depths) = &self.evapotranspiration
+                && self
+                    .output
+                    .collect_series(BaseSeries::CumulativeEvapotranspiration, false)
+            {
                 let inches = &mut self.output.cumulative_evapotranspiration_inches;
                 inches.extend(depths.total.iter().map(|&depth| (12.0 * depth) as f32));
                 inches.resize(start + mesh.cells.len(), 0.0);
@@ -4711,12 +4882,17 @@ impl AreaRun<'_> {
             if let Some(loss) = &self.loss {
                 // (pervious fraction x 12) x depth, rounded to binary32; with no impervious
                 // part this is 12 x depth.
-                self.output
-                    .cumulative_infiltration_inches
-                    .extend(loss.cumulative_infiltration_inches());
-                self.output
-                    .cumulative_infiltration_inches
-                    .resize(start + mesh.cells.len(), 0.0);
+                if self
+                    .output
+                    .collect_series(BaseSeries::CumulativeInfiltration, false)
+                {
+                    self.output
+                        .cumulative_infiltration_inches
+                        .extend(loss.cumulative_infiltration_inches());
+                    self.output
+                        .cumulative_infiltration_inches
+                        .resize(start + mesh.cells.len(), 0.0);
+                }
                 self.output.cumulative_excess_inches.extend(
                     loss.cumulative_excess_ft()
                         .map(|depth| (12.0 * depth) as f32),
@@ -4724,7 +4900,11 @@ impl AreaRun<'_> {
                 self.output
                     .cumulative_excess_inches
                     .resize(start + mesh.cells.len(), 0.0);
-                if let Some(percolation) = loss.cumulative_percolation_inches() {
+                if let Some(percolation) = loss.cumulative_percolation_inches()
+                    && self
+                        .output
+                        .collect_series(BaseSeries::CumulativePercolation, false)
+                {
                     self.output
                         .cumulative_percolation_inches
                         .extend(percolation);
@@ -4782,8 +4962,10 @@ impl AreaRun<'_> {
             );
             let velocity = exact as f32;
             if base {
-                self.output.face_velocity.push(velocity);
-                if self.additional.cell_velocity || self.additional.face_flow {
+                if !self.output.dropped[BaseSeries::FaceVelocity as usize] {
+                    self.output.face_velocity.push(velocity);
+                }
+                if additional.cell_velocity || additional.face_flow {
                     let flow = self.forcing.output_flow(
                         face,
                         self.state.discharge[face],
@@ -4791,7 +4973,7 @@ impl AreaRun<'_> {
                         initial,
                         velocity,
                     );
-                    if self.additional.cell_velocity {
+                    if additional.cell_velocity {
                         // The fit weighs each face by the area its flow and velocity imply.
                         let area = if exact == 0.0 {
                             0.0
@@ -4801,11 +4983,11 @@ impl AreaRun<'_> {
                         self.cell_velocity_input.0.push(exact);
                         self.cell_velocity_input.1.push(area);
                     }
-                    if self.additional.face_flow {
+                    if additional.face_flow {
                         self.output.face_flow.push(flow);
                     }
                 }
-                if self.additional.face_water_surface {
+                if additional.face_water_surface {
                     // The starting row has its own section for a perimeter face. A stage line
                     // that is not applied yet still leaves its faces at their own cells.
                     let starting = if !initial {
@@ -4825,10 +5007,10 @@ impl AreaRun<'_> {
                     };
                     self.output.face_water_surface.push(stage);
                 }
-                if self.additional.summary_face_shear {
+                if additional.summary_face_shear {
                     shear_velocity.push(exact);
                 }
-                if self.additional.face_courant {
+                if additional.face_courant {
                     let courant = if initial {
                         0.0_f32
                     } else {
@@ -4842,7 +5024,7 @@ impl AreaRun<'_> {
                 maximum_velocity = (velocity.abs(), face as i32);
             }
         }
-        if base && self.additional.summary_face_shear {
+        if base && additional.summary_face_shear {
             let shear = self.forcing.shear_stresses(
                 &shear_velocity,
                 self.gravity,
@@ -4850,13 +5032,11 @@ impl AreaRun<'_> {
             );
             self.output.face_shear_stress.extend(shear);
         }
-        if base && self.additional.cell_velocity {
-            crate::cell_velocity::append_cell_velocities(
+        if base && additional.cell_velocity {
+            self.output.append_velocities(
                 mesh,
                 &self.cell_velocity_input.0,
                 &self.cell_velocity_input.1,
-                &mut self.output.cell_velocity_x,
-                &mut self.output.cell_velocity_y,
             );
             self.cell_velocity_input.0.clear();
             self.cell_velocity_input.1.clear();

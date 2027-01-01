@@ -1025,23 +1025,44 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
     }
     // The dispatcher can admit the experimental form by `same_mesh::UNQUALIFIED_KEY`.
     // All other same-mesh forms are refused before model construction.
-    for connection in crate::same_mesh::classify(bundle)? {
-        out.push(refusal(connection.key(), connection.detail(), "P4"));
+    for (key, detail) in crate::same_mesh::precheck(bundle)? {
+        out.push(refusal(key, detail, "P4"));
     }
     // Mode-32 bridges inside one area: waived only by their own gate.
-    for detail in crate::bridge::refusal_details(bundle)? {
-        out.push(refusal_gated(
-            crate::bridge::KEY,
-            detail,
-            "P4",
-            Gate::Bridges2d,
-        ));
+    let bridges = crate::bridge::refusal_details(bundle)?;
+    let lines_supported =
+        two_d_only && (equations == ["Diffusion Wave"] || equations == ["SWE-ELM"]);
+    let conditions = if lines_supported || !bridges.is_empty() {
+        crate::boundary::internal_conditions(bundle)?
+    } else {
+        Vec::new()
+    };
+    let collision = if bridges.is_empty() {
+        None
+    } else {
+        crate::bridge::collision::precheck(bundle, &conditions)?
+    };
+    let blocked = collision.is_some();
+    if let Some(detail) = collision {
+        // No grant changes cell membership. Keep independent hard refusals,
+        // but don't suggest opting in to a combination that cannot run.
+        out.retain(|r| r.key != crate::same_mesh::UNQUALIFIED_KEY);
+        out.insert(0, refusal(crate::bridge::KEY, detail, "P4"));
+    } else {
+        for detail in bridges {
+            out.push(refusal_gated(
+                crate::bridge::KEY,
+                detail,
+                "P4",
+                Gate::Bridges2d,
+            ));
+        }
     }
     // Flow hydrographs on internal boundary-condition lines: waived only by their own gate, on
     // the standalone diffusion-wave and SWE-ELM routes. Any other condition on such a line, and
     // every other route, is refused by the model read.
-    if two_d_only && (equations == ["Diffusion Wave"] || equations == ["SWE-ELM"]) {
-        let lines: Vec<String> = crate::boundary::internal_conditions(bundle)?
+    if lines_supported && !blocked {
+        let lines: Vec<String> = conditions
             .into_iter()
             .filter(|[group, _, _]| group == "Flow Hydrographs")
             .map(|[_, area, line]| format!("{line:?} of {area:?}"))
@@ -1315,6 +1336,7 @@ fn model_rejection(engine: Engine, error: String) -> Refusal {
         (INITIAL_CONDITIONS, "P5"),
         (CREST_BELOW_CELLS_KEY, "P4"),
         (crate::boundary::INTERNAL_LINE_KEY, "P4"),
+        (crate::bridge::KEY, "P4"),
     ] {
         if let Some(rest) = error.strip_prefix(&format!("{key}: ")) {
             return refusal(key, format!("{}: {rest}", engine.name()), priority);
@@ -3159,11 +3181,8 @@ fn build_with_startup(
             if local_inertia || allow_dw_restart {
                 Err("2D bridges need diffusion wave or SWE-ELM from a computed start".into())
             } else {
-                let connections = Admissions {
-                    same_mesh_above_last_knot: admit.same_mesh_above_last_knot,
-                    ..Admissions::default()
-                };
-                Model::read_bridges_admitting(bundle, equation, true, connections)
+                // Bridge mode changes the structure reader, not the independent input gates.
+                Model::read_bridges_admitting(bundle, equation, true, admit)
             }
         } else {
             Model::read_admitting(
@@ -4581,6 +4600,12 @@ fn run_engine(
             if truncated_hours.is_some() {
                 unqualified_used.push(crate::bench_window::TRUNCATED_WINDOW_KEY);
             }
+            warnings.extend(
+                model
+                    .same_mesh_links
+                    .iter()
+                    .flat_map(|link| link.culvert_warnings()),
+            );
             let drowned = model.drowned_weir_warnings();
             if !drowned.is_empty() {
                 unqualified_used.push(crate::same_mesh::UNQUALIFIED_KEY);

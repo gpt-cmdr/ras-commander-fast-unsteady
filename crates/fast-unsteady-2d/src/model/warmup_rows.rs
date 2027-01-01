@@ -176,13 +176,19 @@ impl Model {
     }
 
     /// The recorder of area `i`, when this run writes its warm-up rows.
-    pub(crate) fn warmup_recorder(&self, i: usize) -> Option<Recorder> {
+    pub(crate) fn warmup_recorder(&self, i: usize, main: &mut AreaOutput) -> Option<Recorder> {
         if !self.write_warmup {
             return None;
         }
         let mesh = &self.geometry.areas[i].mesh;
         let mut output = AreaOutput::new(mesh, &self.boundaries[i], self.plan_warmup_count, false);
-        output.in_memory = true;
+        if main.slim() {
+            output.sink.clone_from(&main.sink);
+            main.preceding_rows = self.plan_warmup_count;
+        } else {
+            main.in_memory = true;
+            output.in_memory = true;
+        }
         output.reference = self
             .reference_locations
             .get(i)

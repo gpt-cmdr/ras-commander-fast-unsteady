@@ -717,7 +717,14 @@ pub(crate) fn crest_extension_by_default(b: &Bundle) -> bool {
 }
 
 /// The capability report the CLI acts on, and the route when the plan is supported.
-pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<Route>), String> {
+pub struct Assessment {
+    pub report: CapabilityReport,
+    pub route: Option<Route>,
+    /// A gate and the reader behind it can refuse with the very same key.
+    pub model_rejection: Option<Feature>,
+}
+
+pub fn assess(b: &Bundle, options: Options) -> Result<Assessment, String> {
     let areas_2d = has_2d(b)?;
     let overflow = areas_2d && !same_mesh::overflow_by_default(b)?.is_empty();
     let default_crest_extension = areas_2d && crest_extension_by_default(b);
@@ -755,13 +762,13 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
     };
     let mut report =
         fast_unsteady_bundle::capability::assess_admitting(b, options.forms, options.admissions)?;
-    let route = if areas_2d {
+    let (route, model_rejection) = if areas_2d {
         two_d(b, options, &mut report.features)?
     } else if is_fv(b) {
-        Some(fv(b, options, &mut report.features)?)
+        (Some(fv(b, options, &mut report.features)?), None)
     } else {
         fd(b, options, &mut report.features)?;
-        Some(Route::Fd1d)
+        (Some(Route::Fd1d), None)
     };
     if options.dw.iteration_cap && has_2d(b)? {
         let gated = same_mesh::has_gated_connection(b)?;
@@ -871,7 +878,11 @@ pub fn assess(b: &Bundle, options: Options) -> Result<(CapabilityReport, Option<
             }
         }
     }
-    Ok((report, route))
+    Ok(Assessment {
+        report,
+        route,
+        model_rejection,
+    })
 }
 
 /// The refused feature `capabilities` reports for a refusal the FD model raised while it was
@@ -1196,7 +1207,7 @@ fn two_d(
     b: &Bundle,
     options: Options,
     features: &mut Vec<Feature>,
-) -> Result<Option<Route>, String> {
+) -> Result<(Option<Route>, Option<Feature>), String> {
     let two_d_only = b
         .summary
         .plan_parameters
@@ -1221,6 +1232,11 @@ fn two_d(
     let mut admitted = Vec::new();
     let mut pre: Vec<Feature> = Vec::new();
     for r in route::precheck_with(b, options.admissions)? {
+        if r.key == Gate::Bridges2d.name() && r.gate.is_none() {
+            // A deck collision prevents construction regardless of the bridge
+            // opt-in. The unbuilt route cannot settle generic bundle markers.
+            features.retain(|f| !is_refused(f) || !provisional_2d_key(&f.key));
+        }
         if r.key == route::UNQUALIFIED_BREACH && options.default_breach {
             admitted.push(ok(
                 r.key,
@@ -1374,6 +1390,7 @@ fn two_d(
         None
     };
     let mut result = None;
+    let mut rejection = None;
     match built {
         Some(Ok(r)) => {
             let path = r.engine.name();
@@ -1622,12 +1639,12 @@ fn two_d(
             result = Some(Route::TwoD(r.engine));
         }
         Some(Err(r)) => {
-            if r.key == route::MODEL_REJECTED {
-                // Only a built route can settle these provisional bundle refusals.
-                // Omit them without claiming support or hiding independent refusals.
-                features.retain(|f| !is_refused(f) || !provisional_2d_key(&f.key));
-            }
-            features.push(refuse(r.key, r.detail, r.planned));
+            // Only a built route can settle these provisional bundle refusals.
+            // Keep independent refusals and the exact reason the reader stopped.
+            features.retain(|f| !is_refused(f) || !provisional_2d_key(&f.key));
+            let feature = refuse(r.key, r.detail, r.planned);
+            rejection = Some(feature.clone());
+            features.push(feature);
         }
         None => {}
     }
@@ -1653,7 +1670,7 @@ fn two_d(
     if result.is_some() && b.summary.units_system == fast_unsteady_bundle::units::SI {
         deny_unqualified(features, SI_OK, "SI Units");
     }
-    Ok(result)
+    Ok((result, rejection))
 }
 
 /// Take back an admitted breach that the built route does not model.
@@ -1820,7 +1837,11 @@ mod tests {
     fn verified_p7_bundle_builds_only_with_the_coupled_swe_gate() {
         let path = std::path::PathBuf::from(std::env::var_os("FAST_UNSTEADY_P7_PLAN").unwrap());
         let bundle = Bundle::open(&path, None).unwrap();
-        let (refused, engine) = assess(&bundle, Options::default()).unwrap();
+        let super::Assessment {
+            report: refused,
+            route: engine,
+            ..
+        } = assess(&bundle, Options::default()).unwrap();
         assert_eq!(engine, None);
         let gate = Gate::CoupledSweElm;
         assert!(refused.refusals().any(|feature| feature.key == gate.name()));
@@ -1828,7 +1849,11 @@ mod tests {
             gates: GateSet::default().with(gate),
             ..Options::default()
         };
-        let (report, engine) = assess(&bundle, options).unwrap();
+        let super::Assessment {
+            report,
+            route: engine,
+            ..
+        } = assess(&bundle, options).unwrap();
         assert_eq!(
             engine,
             Some(Route::TwoD(route::Engine::CoupledSweElm)),

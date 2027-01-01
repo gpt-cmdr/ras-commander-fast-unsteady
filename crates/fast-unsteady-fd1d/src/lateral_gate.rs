@@ -226,8 +226,29 @@ impl Group {
     }
 }
 
+/// The 6.6 weight raises *integer step counts* to the binary32 power 0.3.
+/// A sweep of 0..=4096 through the 6.6 math runtime vs binary64 pow rounded
+/// to binary32 gives six one-ulp differences. Keep these results local to
+/// this ramp. Other exponents, releases and explicitly selected math
+/// libraries retain their own rounding. See docs/libm.md.
+fn ramp_power(count: u32, hecras_6_6: bool) -> f32 {
+    if hecras_6_6 && matches!(crate::libm::source(), crate::libm::PowfSource::Rust) {
+        let bits = match count {
+            25 => 0x4028_1909,
+            650 => 0x40df_5e9d,
+            782 => 0x40ec_1bd6,
+            1220 => 0x4106_e7ad,
+            1903 => 0x411a_2724,
+            3848 => 0x413e_690d,
+            _ => return powf(count as f32, 0.3),
+        };
+        return f32::from_bits(bits);
+    }
+    powf(count as f32, 0.3)
+}
+
 /// Weight of the initial flow during the warm-up period.
-pub(crate) fn warmup_initial_ratio(steps: u32, elapsed: u32) -> f32 {
+pub(crate) fn warmup_initial_ratio(steps: u32, elapsed: u32, hecras_6_6: bool) -> f32 {
     if steps < 10 {
         return 0.0;
     }
@@ -236,12 +257,31 @@ pub(crate) fn warmup_initial_ratio(steps: u32, elapsed: u32) -> f32 {
     if remaining < split {
         return 0.0;
     }
-    let ratio = powf((remaining - split) as f32, 0.3) / powf((steps - split) as f32, 0.3);
+    let ratio = ramp_power(remaining - split, hecras_6_6) / ramp_power(steps - split, hecras_6_6);
     if ratio >= 0.9 {
         let excess = ratio - 0.9;
         (powf(ratio, 0.5) * excess) / 0.1 + (1.0 - excess / 0.1) * ratio
     } else {
         ratio * (((remaining - split) as f32) / split as f32).min(1.0)
+    }
+}
+
+#[cfg(test)]
+mod warmup_tests {
+    use super::*;
+
+    #[test]
+    fn native_integer_powers_enter_both_sides_of_the_warmup_ratio() {
+        // Synthetic schedules. The first exercises the denominator, the
+        // second the numerator. No hydraulic fixture is needed.
+        if matches!(crate::libm::source(), crate::libm::PowfSource::Rust) {
+            assert_eq!(warmup_initial_ratio(37, 9, true).to_bits(), 0x3f5b_a075);
+            assert_eq!(warmup_initial_ratio(57, 12, true).to_bits(), 0x3f61_c7df);
+            assert_eq!(warmup_initial_ratio(37, 9, false).to_bits(), 0x3f5b_a076);
+            assert_eq!(warmup_initial_ratio(57, 12, false).to_bits(), 0x3f61_c7dd);
+        }
+        assert_eq!(warmup_initial_ratio(9, 0, true), 0.0);
+        assert_eq!(warmup_initial_ratio(37, 36, true), 0.0);
     }
 }
 

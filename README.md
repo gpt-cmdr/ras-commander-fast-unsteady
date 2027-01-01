@@ -92,6 +92,9 @@ Download the archive for your platform from the GitHub Release. Each archive hol
 `fast-unsteady` executable, the oneMKL runtime it needs, `LICENSE`, `THIRD_PARTY_NOTICES.md` and
 the Intel license texts. Keep the files together in one folder.
 
+From the release after 0.7.1, `fast-unsteady.exe` is signed. Windows names the publisher **CLB Engineering Corporation**, and
+can still warn about a new version until enough people have used it.
+
 Release archives are large (several hundred MB unpacked) because they include the oneMKL runtime.
 
 The L1 qualification evidence comes from the Windows build. The Linux archives are experimental and

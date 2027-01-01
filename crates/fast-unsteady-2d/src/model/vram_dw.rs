@@ -2624,7 +2624,12 @@ impl Model {
         select_breach_tol(&mut opts, &self.same_mesh_links);
         let (mut session, mut device_rain, gridded) =
             self.rain_session(area, &initial_stage, opts)?;
-        if self.additional.cell_water_surface_error && !session.has_outer_stage() {
+        let write_error = self.additional.cell_water_surface_error
+            && fast_unsteady_h5::stage::keeps_series(
+                "Cell Water Surface Error",
+                self.additional.face_flow,
+            );
+        if write_error && !session.has_outer_stage() {
             return Err(vram_unavailable(
                 "Cell Water Surface Error needs fu_gpu_dw_read_outer_stage, which the loaded \
                  CUDA plugin does not have",
@@ -2662,7 +2667,7 @@ impl Model {
         let mut last_line_stages_before: Vec<Option<f32>> = vec![None; bc.len()];
         let mut last_face_stages_before: Vec<f32> = flow_face_stages.clone();
         let mut prev_stage_buf = vec![0.0; mesh.physical_cell_count];
-        let mut outer_stage_buf = if self.additional.cell_water_surface_error {
+        let mut outer_stage_buf = if write_error {
             vec![0.0; mesh.physical_cell_count]
         } else {
             Vec::new()
@@ -3498,11 +3503,7 @@ impl Model {
                     &area.name,
                 )?;
             }
-            let outer_stage = if time > 0
-                && base_output
-                && !envelope_only
-                && self.additional.cell_water_surface_error
-            {
+            let outer_stage = if time > 0 && base_output && !envelope_only && write_error {
                 session
                     .read_outer_stage(&mut outer_stage_buf)
                     .map_err(|e| {
@@ -3686,7 +3687,12 @@ impl Model {
         select_breach_tol(&mut opts, &self.same_mesh_links);
         let (mut session, mut device_rain, gridded) =
             self.rain_session(area, &initial_stage, opts)?;
-        if self.additional.cell_water_surface_error && !session.has_outer_stage() {
+        let write_error = self.additional.cell_water_surface_error
+            && fast_unsteady_h5::stage::keeps_series(
+                "Cell Water Surface Error",
+                self.additional.face_flow,
+            );
+        if write_error && !session.has_outer_stage() {
             return Err(vram_unavailable(
                 "Cell Water Surface Error needs fu_gpu_dw_read_outer_stage, which the loaded \
                  CUDA plugin does not have",
@@ -3765,7 +3771,7 @@ impl Model {
         let mut last_line_stages_before: Vec<Option<f32>> = vec![None; bc.len()];
         let mut last_face_stages_before: Vec<f32> = flow_face_stages.clone();
         let mut prev_stage_buf = vec![0.0; mesh.physical_cell_count];
-        let mut outer_stage_buf = if self.additional.cell_water_surface_error {
+        let mut outer_stage_buf = if write_error {
             vec![0.0; mesh.physical_cell_count]
         } else {
             Vec::new()
@@ -4724,17 +4730,16 @@ impl Model {
                     &area.name,
                 )?;
             }
-            let outer_stage =
-                if row > 0 && !envelope_only && self.additional.cell_water_surface_error {
-                    session
-                        .read_outer_stage(&mut outer_stage_buf)
-                        .map_err(|e| {
-                            format!("{:?} outer-stage readback at row {row}: {e}", area.name)
-                        })?;
-                    Some(outer_stage_buf.as_slice())
-                } else {
-                    None
-                };
+            let outer_stage = if row > 0 && !envelope_only && write_error {
+                session
+                    .read_outer_stage(&mut outer_stage_buf)
+                    .map_err(|e| {
+                        format!("{:?} outer-stage readback at row {row}: {e}", area.name)
+                    })?;
+                Some(outer_stage_buf.as_slice())
+            } else {
+                None
+            };
             if row > 0
                 && let Some(ring) = ring.take()
             {
@@ -4861,6 +4866,8 @@ fn swap_base_rows(left: &mut AreaOutput, right: &mut AreaOutput) {
     }
     swap(&mut left.sink, &mut right.sink);
     swap(&mut left.streamed, &mut right.streamed);
+    swap(&mut left.dropped, &mut right.dropped);
+    swap(&mut left.preceding_rows, &mut right.preceding_rows);
     swap(&mut left.in_memory, &mut right.in_memory);
     swap(&mut left.computations, &mut right.computations);
     for (a, b) in left.boundaries.iter_mut().zip(&mut right.boundaries) {
@@ -5259,6 +5266,11 @@ pub(super) fn record_output_row(
     let first = output.water_surface.len();
     let initial = output.computations.is_empty();
     let emit = base && !output.envelope_only;
+    let additional = if emit {
+        output.select_outputs(additional)
+    } else {
+        additional
+    };
     // The first row of a restart start reports the saved state (the host `AreaRun::record`).
     let saved = saved.filter(|_| initial);
     if let Some((locations, samples)) = reference.zip(output.reference.as_mut()) {
@@ -5389,19 +5401,23 @@ pub(super) fn record_output_row(
                 .resize(first + mesh.cells.len(), 0.0);
         }
         if let Some(loss) = loss {
-            output
-                .cumulative_infiltration_inches
-                .extend(loss.cumulative_infiltration_inches());
-            output
-                .cumulative_infiltration_inches
-                .resize(first + mesh.cells.len(), 0.0);
+            if output.collect_series(super::BaseSeries::CumulativeInfiltration, false) {
+                output
+                    .cumulative_infiltration_inches
+                    .extend(loss.cumulative_infiltration_inches());
+                output
+                    .cumulative_infiltration_inches
+                    .resize(first + mesh.cells.len(), 0.0);
+            }
             output
                 .cumulative_excess_inches
                 .extend(loss.cumulative_excess_ft().map(|d| (12.0 * d) as f32));
             output
                 .cumulative_excess_inches
                 .resize(first + mesh.cells.len(), 0.0);
-            if let Some(percolation) = loss.cumulative_percolation_inches() {
+            if let Some(percolation) = loss.cumulative_percolation_inches()
+                && output.collect_series(super::BaseSeries::CumulativePercolation, false)
+            {
                 output.cumulative_percolation_inches.extend(percolation);
                 output
                     .cumulative_percolation_inches
@@ -5470,7 +5486,9 @@ pub(super) fn record_output_row(
         let exact = memo.velocity[face];
         let velocity = exact as f32;
         if emit {
-            output.face_velocity.push(velocity);
+            if !output.dropped[super::BaseSeries::FaceVelocity as usize] {
+                output.face_velocity.push(velocity);
+            }
             if additional.cell_velocity || additional.face_flow {
                 let flow = forcing.output_flow(
                     face,
@@ -5531,13 +5549,7 @@ pub(super) fn record_output_row(
         output.face_shear_stress.extend(shear);
     }
     if emit && additional.cell_velocity {
-        crate::cell_velocity::append_cell_velocities(
-            mesh,
-            &cell_velocity_input.0,
-            &cell_velocity_input.1,
-            &mut output.cell_velocity_x,
-            &mut output.cell_velocity_y,
-        );
+        output.append_velocities(mesh, &cell_velocity_input.0, &cell_velocity_input.1);
     }
     let mut vol = 0.0;
     let mut maximum = (f64::NEG_INFINITY, -1);
@@ -5896,7 +5908,11 @@ mod tests {
                 },
                 InternalCell {
                     cell: 1,
-                    fraction: 0.75,
+                    fraction: 0.35,
+                },
+                InternalCell {
+                    cell: 0,
+                    fraction: 0.40,
                 },
             ],
         }]];
@@ -5932,7 +5948,9 @@ mod tests {
         model.evapotranspiration =
             Some(crate::evapotranspiration::Evapotranspiration::from_inches_per_hour(0.5));
         assert!(model.needs_device_areas());
-        assert!(internal_line_model().needs_device_areas());
+        let reentry = internal_line_model();
+        assert!(reentry.needs_device_areas());
+        assert_eq!(reentry.resident_plan_refusal(), None);
     }
 
     /// The plan form of stock BaldEagle p06: a same-mesh connection on the Courant clock with
@@ -6160,7 +6178,7 @@ mod tests {
         assert!(vram_dw_stats().vram_dw_steps >= before + 4);
         let (a, b) = (&host.areas[0], &gpu.areas[0]);
         assert_eq!(a.boundaries[0].base.flows, b.boundaries[0].base.flows);
-        assert!(b.boundaries[0].base.flows.ends_with(&[1.0, 3.0]));
+        assert!(b.boundaries[0].base.flows.ends_with(&[1.0, 1.4, 1.6]));
         for (left, right) in [
             (&a.water_surface, &b.water_surface),
             (&a.face_flow, &b.face_flow),

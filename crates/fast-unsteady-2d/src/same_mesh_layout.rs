@@ -95,6 +95,17 @@ impl SameMeshLayout {
 
     /// Read every same-mesh connection of the bundle, in structure-table order.
     pub fn read_all(bundle: &Bundle, geometry: &Geometry) -> Result<Vec<Self>, String> {
+        crate::same_mesh::collect_reads(
+            "same-mesh connections",
+            Self::read_each(bundle, geometry)?.into_iter(),
+        )
+    }
+
+    /// A bad layout must not hide placement errors on other connections.
+    pub(crate) fn read_each(
+        bundle: &Bundle,
+        geometry: &Geometry,
+    ) -> Result<Vec<Result<Self, String>>, String> {
         let h = &bundle.h5;
         let attributes = format!("{STRUCTURES}/Attributes");
         if !h.exists(&attributes)? {
@@ -154,8 +165,7 @@ impl SameMeshLayout {
         let text = String::from_utf8_lossy(&text);
         let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
 
-        let mut out = Vec::new();
-        for id in same {
+        let read = |id: usize| {
             let name = fields[id][5].clone();
             let area = geometry
                 .areas
@@ -231,9 +241,9 @@ impl SameMeshLayout {
                     openings,
                 });
             }
-            out.push(layout);
-        }
-        Ok(out)
+            Ok(layout)
+        };
+        Ok(same.into_iter().map(read).collect())
     }
 }
 
@@ -287,6 +297,16 @@ fn faces_and_sides(name: &str, area: &FlowArea, points: &[usize]) -> Result<Face
         left.push(l);
     }
     Ok((faces, right, left))
+}
+
+/// Read the very same side lists used to place a link, before hydraulic checks
+/// (for example, an unsupported remote outlet) can stop the model read.
+pub(crate) fn boundary_cells(
+    lines: &[&str],
+    name: &str,
+) -> Result<impl Iterator<Item = usize>, String> {
+    let record = Record::find(lines, name)?;
+    Ok(record.hw_cells.into_iter().chain(record.tw_cells))
 }
 
 /// One `Conn` record of the execution sidecar.

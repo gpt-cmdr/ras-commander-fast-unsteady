@@ -75,9 +75,36 @@ fn hybrid_cpu_delegation_reports_no_device_or_device_memory() {
     let engine = &receipt["engine_report"];
     assert_eq!(engine["solver_requested"], "gpu-amg");
     assert_eq!(engine["solver"], "amg");
+    let delegated = engine["gpu_amg"]["cpu_delegated_solves"].as_u64().unwrap();
+    let expected_cells = (channel::LONG * channel::WIDE) as u64;
     assert_eq!(engine["gpu_amg"]["gpu_solves"], 0);
-    assert!(engine["gpu_amg"]["cpu_delegated_solves"].as_u64().unwrap() > 0);
+    assert!(delegated > 0);
+    assert_eq!(engine["gpu_amg"]["execution_backend"], "cpu_delegated");
+    assert_eq!(engine["gpu_amg"]["delegated_to_cpu_reason"], "below_min_n");
+    assert_eq!(engine["gpu_amg"]["max_delegated_n"], expected_cells);
     assert_eq!(receipt.get("device"), Some(&Value::Null));
+    assert_eq!(receipt["execution_backend"], "cpu_delegated");
+    let note = receipt["device_note"]
+        .as_str()
+        .expect("device_note explains CPU delegation");
+    assert!(
+        note.contains("CPU AMG")
+            && note.contains(&delegated.to_string())
+            && note.contains(&expected_cells.to_string())
+            && note.contains("min_n=4096"),
+        "{note}"
+    );
+    assert_eq!(engine["gpu_amg"]["device_note"], note);
+    assert_eq!(
+        receipt["gpu_delegation"],
+        serde_json::json!({
+            "reason": "below_min_n",
+            "gpu_solves": 0,
+            "cpu_delegated_solves": delegated,
+            "min_n": 4096,
+            "max_delegated_n": expected_cells,
+        })
+    );
     assert_eq!(
         receipt["memory"].get("peak_device_bytes"),
         Some(&Value::Null)
@@ -155,6 +182,21 @@ fn assert_computed_benchmark_fields(receipt: &Value, label: &str) {
         receipt["device"].is_null(),
         "{label}: CPU run must report device: null, got {}",
         receipt["device"]
+    );
+    assert_eq!(
+        receipt["execution_backend"], "cpu",
+        "{label}: CPU-only solver must report execution_backend: \"cpu\", got {}",
+        receipt["execution_backend"]
+    );
+    assert!(
+        receipt["device_note"].is_null(),
+        "{label}: CPU-only solver must report device_note: null, got {}",
+        receipt["device_note"]
+    );
+    assert!(
+        receipt["gpu_delegation"].is_null(),
+        "{label}: CPU-only solver must report gpu_delegation: null, got {}",
+        receipt["gpu_delegation"]
     );
 }
 
@@ -477,6 +519,9 @@ fn one_d_placeholder_reports_null_unmeasured_phases_and_enforces_stop_after_hour
     );
     assert!(full_receipt["threads"].is_null());
     assert!(full_receipt["device"].is_null());
+    assert!(full_receipt["execution_backend"].is_null());
+    assert!(full_receipt["device_note"].is_null());
+    assert!(full_receipt["gpu_delegation"].is_null());
     assert!(full_receipt["truncated_hours"].is_null());
     let full_rows = base_output_rows(&full_out);
     assert_eq!(full_rows, 7); // 0, 10, 20, 30, 40, 50, 60 min
@@ -1732,4 +1777,173 @@ fn slab_run_emits_read_setup_solve_and_write_progress_lines() {
         (last["total_hours"].as_f64().unwrap() - 2.0).abs() < 1e-12,
         "{last}"
     );
+}
+
+#[cfg(feature = "faer")]
+#[test]
+fn capabilities_threading_matches_solve_threads_across_routes() {
+    use channel::{SWE_KEY, Scratch, plan, swe, text, wave, write_plan};
+
+    let scratch = Scratch::new("matrix-threading-consistency");
+
+    // 1. 1D FD plan: single-threaded (max_threads: 1) in capabilities --all-solvers.
+    let fd_plan = write_synthetic_1d_bundle(&scratch.path("fd1d"));
+    let (code, stdout, stderr) = run_cli(&["capabilities", text(&fd_plan), "--all-solvers"], &[]);
+    assert_eq!(code, Some(0), "fd1d matrix: {stdout}\n{stderr}");
+    let fd_matrix = parse_single_receipt(&stdout, &stderr);
+    for idx in 0..2 {
+        let row = &fd_matrix["solvers"][idx];
+        assert_eq!(row["status"], "supported", "{row}");
+        assert_eq!(row["route"], "fd1d", "{row}");
+        assert_eq!(row["threading"], "single", "{row}");
+        assert_eq!(row["max_threads"], 1, "{row}");
+    }
+    for idx in 2..5 {
+        let row = &fd_matrix["solvers"][idx];
+        assert_eq!(row["status"], "refused", "{row}");
+        assert!(row["threading"].is_null(), "{row}");
+        assert!(row["max_threads"].is_null(), "{row}");
+    }
+
+    // 2. 1D FV plan: single-threaded (max_threads: 1), and solve --threads 8 reports threads: 1.
+    let fv_plan = fv_channel::write(&scratch.path("fv1d"));
+    let (code, stdout, stderr) = run_cli(&["capabilities", text(&fv_plan), "--all-solvers"], &[]);
+    assert_eq!(code, Some(0), "fv1d matrix: {stdout}\n{stderr}");
+    let fv_matrix = parse_single_receipt(&stdout, &stderr);
+    let fv_faer = &fv_matrix["solvers"][1];
+    assert_eq!(fv_faer["route"], "fv1d", "{fv_faer}");
+    assert_eq!(fv_faer["threading"], "single", "{fv_faer}");
+    assert_eq!(fv_faer["max_threads"], 1, "{fv_faer}");
+    let fv_out = scratch.path("fv1d_out.hdf");
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "solve",
+            text(&fv_plan),
+            "--out",
+            text(&fv_out),
+            "--solver",
+            "faer",
+            "--allow-unqualified-feature",
+            "solver.faer_fv_stage",
+            "--threads",
+            "8",
+        ],
+        &[],
+    );
+    assert!(
+        matches!(code, Some(0 | 4)),
+        "fv1d solve: {stdout}\n{stderr}"
+    );
+    let fv_receipt = parse_single_receipt(&stdout, &stderr);
+    assert_eq!(fv_receipt["threads"], 1, "{fv_receipt}");
+    assert_eq!(fv_receipt["execution_backend"], "cpu");
+
+    // 3. Coupled 1D+2D DW plan: single-threaded (max_threads: 1), and solve --threads 8 reports 1.
+    let coupled_plan = write_synthetic_coupled_1d_2d(&scratch.path("coupled"));
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "capabilities",
+            text(&coupled_plan),
+            "--all-solvers",
+            "--allow-unqualified-feature",
+            "geometry.direct_1d_2d_interface",
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(0), "coupled matrix: {stdout}\n{stderr}");
+    let coupled_matrix = parse_single_receipt(&stdout, &stderr);
+    let coupled_faer = &coupled_matrix["solvers"][1];
+    assert_eq!(coupled_faer["status"], "supported", "{coupled_faer}");
+    assert_eq!(
+        coupled_faer["route"], "1d_2d_direct_diffusion_wave",
+        "{coupled_faer}"
+    );
+    assert_eq!(coupled_faer["threading"], "single", "{coupled_faer}");
+    assert_eq!(coupled_faer["max_threads"], 1, "{coupled_faer}");
+    let coupled_out = scratch.path("coupled_out.hdf");
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "solve",
+            text(&coupled_plan),
+            "--out",
+            text(&coupled_out),
+            "--solver",
+            "faer",
+            "--allow-unqualified-feature",
+            "geometry.direct_1d_2d_interface",
+            "--threads",
+            "8",
+        ],
+        &[],
+    );
+    assert!(
+        matches!(code, Some(0 | 4)),
+        "coupled solve: {stdout}\n{stderr}"
+    );
+    let coupled_receipt = parse_single_receipt(&stdout, &stderr);
+    assert_eq!(coupled_receipt["threads"], 1, "{coupled_receipt}");
+    assert_eq!(coupled_receipt["execution_backend"], "cpu");
+
+    // 4. Standalone 2D DW (20 cells < 10,000): multi-threaded capped at max_threads: 4, and
+    //    solve --threads 8 reports threads: 4.
+    let dw_plan = write_plan(&scratch.path("dw"), &plan(&wave(500.0)));
+    let (code, stdout, stderr) = run_cli(&["capabilities", text(&dw_plan), "--all-solvers"], &[]);
+    assert_eq!(code, Some(0), "dw matrix: {stdout}\n{stderr}");
+    let dw_matrix = parse_single_receipt(&stdout, &stderr);
+    let dw_faer = &dw_matrix["solvers"][1];
+    assert_eq!(dw_faer["route"], "2d_diffusion_wave", "{dw_faer}");
+    assert_eq!(dw_faer["threading"], "multi", "{dw_faer}");
+    assert_eq!(dw_faer["max_threads"], 4, "{dw_faer}");
+    let dw_vram = &dw_matrix["solvers"][4];
+    assert_eq!(dw_vram["threading"], "device", "{dw_vram}");
+    assert!(dw_vram["max_threads"].is_null(), "{dw_vram}");
+    let dw_out = scratch.path("dw_out.hdf");
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "solve",
+            text(&dw_plan),
+            "--out",
+            text(&dw_out),
+            "--solver",
+            "faer",
+            "--threads",
+            "8",
+        ],
+        &[],
+    );
+    assert!(matches!(code, Some(0 | 4)), "dw solve: {stdout}\n{stderr}");
+    let dw_receipt = parse_single_receipt(&stdout, &stderr);
+    assert_eq!(dw_receipt["threads"], 4, "{dw_receipt}");
+
+    // 5. Standalone 2D SWE-ELM: multi-threaded without route cap (max_threads: null), and
+    //    solve --threads 6 reports threads: 6.
+    let mut swe_file = plan(&wave(500.0));
+    swe(&mut swe_file);
+    let swe_plan = write_plan(&scratch.path("swe"), &swe_file);
+    let (code, stdout, stderr) = run_cli(&["capabilities", text(&swe_plan), "--all-solvers"], &[]);
+    assert_eq!(code, Some(0), "swe matrix: {stdout}\n{stderr}");
+    let swe_matrix = parse_single_receipt(&stdout, &stderr);
+    let swe_faer = &swe_matrix["solvers"][1];
+    assert_eq!(swe_faer["route"], "2d_swe_elm", "{swe_faer}");
+    assert_eq!(swe_faer["threading"], "multi", "{swe_faer}");
+    assert!(swe_faer["max_threads"].is_null(), "{swe_faer}");
+    let swe_out = scratch.path("swe_out.hdf");
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "solve",
+            text(&swe_plan),
+            "--out",
+            text(&swe_out),
+            "--solver",
+            "faer",
+            "--allow-unqualified-feature",
+            SWE_KEY,
+            "--threads",
+            "6",
+        ],
+        &[],
+    );
+    assert!(matches!(code, Some(0 | 4)), "swe solve: {stdout}\n{stderr}");
+    let swe_receipt = parse_single_receipt(&stdout, &stderr);
+    assert_eq!(swe_receipt["threads"], 6, "{swe_receipt}");
 }

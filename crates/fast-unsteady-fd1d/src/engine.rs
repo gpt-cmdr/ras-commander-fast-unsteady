@@ -22,12 +22,25 @@ use crate::structure_pump::Source;
 use fast_unsteady_linalg::hec_skyline::SkylineSystem;
 use serde::Serialize;
 
+pub use crate::structure_bridge::RatingCounts;
+
+/// One rated river crossing whose HTAB limits were exceeded during a solve.
+#[derive(Debug, Clone, Serialize)]
+pub struct RatingExtrapolation {
+    pub structure: String,
+    pub kind: fast_unsteady_results::CrossingKind,
+    pub counts: RatingCounts,
+}
+
 /// Relaxation factor for iterations >= 1 (P1-01 section 2.3).
 pub const RELAX: f32 = 0.7;
 
 /// Everything the results writer needs.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Output {
+    /// Extrapolations in Newton trials and accepted states, including initialization.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub htab_extrapolations: Vec<RatingExtrapolation>,
     #[serde(skip)]
     pub(crate) lateral_weirs: Vec<[fast_unsteady_results::LateralWeirSeries; 3]>,
     /// Elapsed seconds at which each lateral weir's breach started.
@@ -1271,6 +1284,7 @@ impl<'m> Engine<'m> {
         crate::structure_bridge::check_accepted_crossings(
             &m.bridges,
             &self.crossing_stages,
+            &self.asm,
             |i| self.qold[i] + self.dqc[i],
             Some(t_bc),
         )?;
@@ -1464,6 +1478,7 @@ impl<'m> Engine<'m> {
         crate::structure_bridge::check_accepted_crossings(
             &m.bridges,
             &self.crossing_stages,
+            &self.asm,
             |i| self.qold[i],
             None,
         )?;
@@ -1523,9 +1538,8 @@ impl<'m> Engine<'m> {
                     "elevation-controlled opening changes during warm-up",
                 ));
             }
-            if m.lateral_weirs().any(|weir| weir.uses_initial_ratio()) {
-                self.lateral_initial_ratio =
-                    crate::lateral_gate::warmup_initial_ratio(p.warmup_steps, warmup);
+            if let Some(weir) = m.lateral_weirs().find(|weir| weir.uses_initial_ratio()) {
+                self.lateral_initial_ratio = weir.initial_ratio(p.warmup_steps, warmup);
             }
             // Warm-up: computation interval and the plan theta (P1-01 section 5.2, C:
             // "Theta Warmup" and DtIC do not act on a 1D-only plan).
@@ -1838,10 +1852,27 @@ impl<'m> Engine<'m> {
             out.sa_end = 0.0;
         }
         self.pools.finalize(&mut out.pools);
+        out.htab_extrapolations = self.htab_extrapolations();
         out.steps = m.steps;
         out.solves = self.solves;
         debug_assert_eq!(out.wse.len(), out.output_rows * n);
         Ok(out)
+    }
+
+    /// Also available on a stopped solve, when there is no completed output.
+    pub fn htab_extrapolations(&self) -> Vec<RatingExtrapolation> {
+        self.m
+            .bridges
+            .values()
+            .filter_map(|bridge| {
+                let counts = bridge.rating_counts(&self.asm);
+                (counts.trials != 0 || counts.accepted != 0).then(|| RatingExtrapolation {
+                    structure: bridge.label.clone(),
+                    kind: bridge.kind,
+                    counts,
+                })
+            })
+            .collect()
     }
 
     fn account_step(
@@ -2330,7 +2361,6 @@ mod nonfinite_tests {
                 q: vec![FLOW; NODES],
                 source: IcSource::Computed,
                 flows_match_oracle: None,
-                entered: None,
             },
             restart: None,
             restart_write: None,

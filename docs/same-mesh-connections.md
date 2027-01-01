@@ -592,12 +592,21 @@ Under `geometry.same_mesh_experimental`, on fixed steps, without gates, culverts
 
 ## Culvert groups
 
-An ungated connection may hold culvert groups beside either overflow method. Each barrel moves
-water between the headwater and tailwater cells of the face interval that holds its station, as
-an added transfer between the two cells, with the 1D engine's culvert hydraulics (HDS-5 form 1,
+An ungated connection may hold culvert groups beside either overflow method. The barrel's station
+locates its face interval. Its opening tables determine which cells exchange water. If a table is
+absent, the corresponding end uses the cell on that side of the interval. Each transfer uses
+the 1D engine's culvert hydraulics (HDS-5 form 1,
 inlet and outlet control, flap gates, flow either way through the barrel turned end for end). The
 flow is evaluated once per outer iteration and held, without a tangent, as HEC-RAS 7.0.2 does.
 
+- **Both ends in one cell.** Under both rule sets each opening can be in a cell on either
+  side of this connection. A short barrel can cross the surveyed connection line without
+  crossing the mesh face. When the two openings name the same single cell, both stages
+  come from it and the barrel carries zero flow. The solve prints the connection, group and
+  affected barrel numbers on stderr and includes the warning in the JSON `warnings` array.
+  Other barrels and overflow still operate. Reversed openings retain their table order.
+  The existing `--allow-unqualified-feature geometry.same_mesh_experimental` requirement
+  for culverts still applies.
 - **An opening over several cells.** The compiled geometry lists the cells each barrel's opening
   spans, with the station range over each (`Culvert Groups/Barrels/Upstream Cells` and
   `Downstream Cells`). The stage at the opening is the mean over those ranges of the cells that
@@ -605,7 +614,8 @@ flow is evaluated once per outer iteration and held, without a tangent, as HEC-R
   cells by the same widths. On derived BaldEagle the 5 ft pipe opens over two tailwater cells, 0.21
   ft of it over the first. With one cell only, the toe cell got its first water four minutes late
   and was 1.65 ft off on those rows. A plan whose opening reaches a cell that is not beside the
-  connection is refused.
+  connection is refused. Both `capabilities` and `solve` name failing connections and culvert
+  groups together in table order. A single failure keeps its original message.
 
 - Admitted: circular barrels (chart 1 or 2, span equal to rise) and box barrels (chart 8),
   entrance scales 1 to 3, a uniform lining, no blocked depth, no momentum option, and the same
@@ -620,11 +630,15 @@ flow is evaluated once per outer iteration and held, without a tangent, as HEC-R
   [known gaps](known-gaps.md)): each barrel moves water between the two perimeter cells at its
   station, evaluated once per step. Native books barrel flow in no `HW TW Segments` row there.
 - **Outputs.** Each same-mesh `Culvert Groups/<group>` dataset has Culvert Flow, Stage HW
-  and Stage TW. Under the 6.6 rules each `HW TW Segments/Flow` interval includes the
+  and Stage TW. The group sums all its barrels and reports the last barrel's opening stages
+  at the final hydraulic evaluation. The face cells in `HW TW Segments` and `Culvert CL Cell`
+  remain the connection's actual sides even when an opening lies across the face.
+  Under the 6.6 rules each `HW TW Segments/Flow` interval includes the
   signed discharge evaluated at each barrel in it. The group and structure totals use the
   flow taken by the step. See the [one-core mixed runs](2d-bridges.md#mixed-bridge-and-weir-records).
+  The [same-cell controls](#same-cell-barrels) show a limit of this 6.6 rule.
   The 7.0 rules leave the barrels out of segment flow and add Velocity HW and Velocity TW
-  to the group dataset. Both versions list the group's barrel cells under
+  to the group dataset. Both versions list the connection cells at each barrel station under
   `Geometric Info/Gates and Culverts/<group>/Culvert CL Cell HW` and `TW`. Under 7.0 a group of several
   barrels reports as its velocity the group flow over the flow area of one barrel (two 6 ft pipes: 60.36 ft/s for
   1706.6 cfs, twice the barrel velocity). `Structure Variables` adds Total Culvert Flow, and Total
@@ -632,9 +646,9 @@ flow is evaluated once per outer iteration and held, without a tangent, as HEC-R
 - **Reference group.** The group with the lowest invert, the first on a tie. `Weir Sta for WS
   HW/TW` is the middle of its barrel stations (derived BaldEagle Sayers Dam: 5115 ft for a
   two-pipe group at 592 ft; 5400 ft for a box at 594.9 ft once that group is raised to 615.2 ft).
-  Beside mesh overflow the `Structure Variables` stages are that group's stages (an assumption: the
-  earlier first-group rule came from Chippewa, and no mesh-overflow plan with several groups has
-  been compared).
+  The `Structure Variables` stages use the first barrel of that group at the accepted water
+  levels. A two-barrel group can therefore have different stages in the group and structure
+  rows. The lowest-invert choice among several groups remains untested for mesh overflow.
 - **Grades.** Derived BaldEagle p05/g03, diffusion wave, Sayers Dam ungated with weir-equation
   overflow and three groups (two 6 ft concrete pipes, chart 1 scale 1; one box 6 ft wide and 8 ft
   high, chart 8 scale 1;
@@ -667,6 +681,77 @@ flow is evaluated once per outer iteration and held, without a tangent, as HEC-R
   820 ft groups of a derived two-mesh BaldEagle p18 this gives the flow of every row within 0.0015 cfs.
   With the crown alone, two of them pass 16% too much. Culverts of 1D structures keep the crown alone:
   no 1D result was compared with either rule in that state.
+
+### Same-cell barrels
+
+The public BaldEagleCrkMulti2D test uses BaldEagleDamBrk p03/g09/u13 in feet
+(NAD83 Pennsylvania North, US survey feet). RAS Commander 0.123.0 ran HEC-RAS
+6.6 and 7.0.2 on one core on Windows. Both versions accepted both ends in one
+headwater cell, both ends in one tailwater cell, swapped ends, and a group
+with one crossing barrel and one same-cell barrel in either order.
+
+To reproduce the wet test, keep the mesh and remove the Sayers Dam gate, its
+schedule, the breach and the roughness region. Use a broad crest lowered to
+597 ft between stations 5,220 and 5,420 ft. Set the first three inflow ordinates
+to 45,000 cfs. Run the first 30 minutes of diffusion wave at 30 s with a six-hour
+initialization and face-flow output. Use a 4 ft circular pipe, chart 1, scale 1,
+length 30 ft, Manning's n 0.013, both inverts 593 ft. At station 5,300 ft place the
+ends 15 ft either way along the normal to the survey line. To place both ends
+in one cell, shift survey vertices 38 and 39 (one-based) 22 ft toward that side
+before placing the pipe. The barrel still intersects the survey line. Native
+geometry completion writes the same cell in both opening tables. For the
+reversed control, keep the line in place and exchange the two endpoints.
+For mixed groups use the headwater shift and stations 5,290 and 5,320 ft.
+Place the crossing barrel 1 ft upstream and 29 ft downstream of the shifted line.
+
+With mesh overflow, the one-cell cases have zero Culvert Flow at every saved
+step and equal HW and TW stages in both the group and Structure Variables.
+The two sides in HW TW Segments stay distinct. Weir Flow ranges from
+26,967.934 to 30,335.566 cfs on the one-minute rows. Exchanging the two barrels
+of a mixed group changes the reported stages while preserving the positive
+group flow. Swapping the two ends of a crossing pipe changes its sign.
+With weir-equation overflow the group's evaluated stages and the structure's
+accepted stages can differ even for one barrel.
+
+#### One-core comparisons
+
+These four runs save every step including time zero (61 rows). We stripped
+the native results, solved with one-thread release faer, Rust math,
+`--follow-ras-exactly`, the matching 6.6 or 7.0 rules and the same-mesh
+opt-in, then ran `harness/compare.py`. HW and TW identify which side
+contains both ends. Differences are maximum absolute values.
+
+| HEC-RAS | Ends | Bitwise datasets | Seconds, native / faer | Face Flow (cfs) | Group stages HW / TW (ft) | Structure stages HW / TW (ft) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 6.6 | HW | 111/145 | 74 / 5.1814955 | 0.001953125 | 0.00006103515625 / 0.00006103515625 | 0.00006103515625 / 0.00006103515625 |
+| 6.6 | TW | 112/145 | 73 / 5.439182 | 0.001953125 | 0 / 0 | 0 / 0 |
+| 7.0.2 | HW | 117/145 | 49 / 5.7110976 | 0.00048828125 | 0 / 0 | 0 / 0 |
+| 7.0.2 | TW | 117/145 | 55 / 4.5267732 | 0.00048828125 | 0 / 0 | 0 / 0 |
+
+All four passed L2. Culvert Flow and Total Culvert Flow were zero throughout.
+Maximum WSE and mesh Water Surface differences were 0.00006103515625 ft.
+Maximum flow, Weir Flow and segment flow differences were 0.001953125 cfs.
+The segment cell lists matched exactly. All 18,066 cells were within
+0.01 ft (100%, zero outliers), p99.99 was 0 ft and there were no wet/dry
+disagreements. The volume gap as a percentage of initial storage plus
+inflow was 1.44537e-10% for 6.6 and 1.32837e-11% for 7.0.2.
+
+The one-minute controls (31 rows) show why the opt-in remains. Rows
+336–353 in `equivalence/evidence.json` include the individual comparisons.
+
+- With mesh overflow and a crossing barrel, both orders of the mixed group
+  and the reversed crossing missed L2. Culvert Flow differed by at most
+  0.01959228515625 cfs. The maximum mesh WSE difference was 0.008056640625 ft,
+  and Face Flow differed by up to 49.810546875 cfs. The ordinary 6.6 crossing
+  gave the same differences. In these 6.6 runs the native segment reported
+  only weir flow, even with the crest raised to 637 ft. The engine includes
+  barrel flow as observed on the p05 bridge controls. This accounts for part
+  of the 246.369140625 cfs maximum segment difference.
+- With weir-equation overflow and both ends in the headwater cell, both
+  versions gave zero culvert discharge. Both comparisons missed L2 because
+  native Face Flow was zero on the weir face where the engine wrote weir
+  discharge (up to 36,055.3203125 cfs). Weir Flow itself differed by at most
+  0.15234375 cfs. The mixed weir-equation control also missed L2.
 
 ## Outlet rating curve
 

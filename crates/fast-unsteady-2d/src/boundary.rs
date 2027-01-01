@@ -44,8 +44,9 @@ pub fn internal_conditions(bundle: &Bundle) -> Result<Vec<[String; 3]>, String> 
         let base = format!("{ROOT}/{group}");
         let (_, datasets) = bundle.h5.members(&base)?;
         for dataset in datasets {
-            let attrs = bundle.h5.attrs(&format!("{base}/{dataset}"))?;
-            if attrs.contains_key("Face Indexes") {
+            let path = format!("{base}/{dataset}");
+            let attrs = bundle.h5.attrs(&path)?;
+            if attrs.contains_key("Face Indexes") || bundle.leaves_out(&path) {
                 continue;
             }
             if let (Some(area), Some(line)) = (
@@ -58,6 +59,39 @@ pub fn internal_conditions(bundle: &Bundle) -> Result<Vec<[String; 3]>, String> 
         }
     }
     Ok(out)
+}
+
+/// Join assigned internal flow lines to their physical cells without sampling
+/// the series. Repeated intervals in a cell are a single boundary for this test.
+pub(crate) fn internal_flow_cells(
+    bundle: &Bundle,
+    conditions: &[[String; 3]],
+    mut visit: impl FnMut(&str, usize, &str),
+) -> Result<(), String> {
+    let assigned: BTreeSet<_> = conditions
+        .iter()
+        .filter(|[group, _, _]| group == "Flow Hydrographs")
+        .map(|[_, area, name]| (area, name))
+        .collect();
+    if assigned.is_empty() {
+        return Ok(());
+    }
+    let h = &bundle.h5;
+    let lines = h.compound_strings(LINES, &["Name", "SA-2D", "Type"])?;
+    let ids = h.compound_number(INTERNAL_CELLS, "BC Line ID")?;
+    let cells = h.compound_number(INTERNAL_CELLS, "Cell Index")?;
+    for (id, cell) in ids.into_iter().zip(cells) {
+        if id < 0.0 || id.fract() != 0.0 || cell < 0.0 || cell.fract() != 0.0 {
+            continue; // The line reader diagnoses malformed intervals.
+        }
+        if let Some(line) = lines.get(id as usize)
+            && line[2] == "Internal"
+            && assigned.contains(&(&line[1], &line[0]))
+        {
+            visit(&line[1], cell as usize, &line[0]);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -196,7 +230,8 @@ impl InternalLine {
     }
 
     /// The cells of `line` of `area` from `Internal Cells`, whose `BC Line ID` is the row of the
-    /// line in the attributes table. The parts must cover the line.
+    /// line in the attributes table. A line can leave a cell and re-enter it. Keep each
+    /// interval in file order for the output columns. Both solvers add its share to the cell.
     fn cells(
         bundle: &Bundle,
         mesh: &Mesh,
@@ -223,7 +258,8 @@ impl InternalLine {
         if [indexes.len(), starts.len(), ends.len()] != [ids.len(); 3] {
             return Err(format!("{INTERNAL_CELLS}: mismatched columns"));
         }
-        let mut cells: Vec<InternalCell> = Vec::new();
+        let mut cells = Vec::new();
+        let mut invalid = Vec::new();
         for row in (0..ids.len()).filter(|&row| ids[row] == id as f64) {
             let index = indexes[row];
             let fraction = (ends[row] - starts[row]) / length;
@@ -231,23 +267,24 @@ impl InternalLine {
                 || index.fract() != 0.0
                 || index as usize >= mesh.physical_cell_count
                 || !(fraction > 0.0 && fraction <= 1.0)
-                || cells.iter().any(|cell| cell.cell == index as usize)
             {
-                return Err(format!(
-                    "{INTERNAL_CELLS}: invalid row {row} of line {line:?}"
-                ));
+                invalid.push(format!("invalid row {row}"));
+                continue;
             }
             cells.push(InternalCell {
                 cell: index as usize,
                 fraction,
             });
         }
+        if !invalid.is_empty() {
+            return Err(format!(
+                "{INTERNAL_CELLS}: {} of line {line:?}",
+                invalid.join(", ")
+            ));
+        }
         let covered: f32 = cells.iter().map(|cell| cell.fraction).sum();
         if cells.is_empty() || (covered - 1.0).abs() > 1e-4 {
-            return Err(format!(
-                "{INTERNAL_LINE_KEY}: internal line {line:?} of {area:?}: its cells cover \
-                 {covered} of its length"
-            ));
+            return Err(format!("its cells cover {covered} of its length"));
         }
         Ok(cells)
     }
@@ -341,6 +378,7 @@ pub(crate) fn read_with_reach(
     let mut assigned: Vec<BTreeSet<usize>> =
         geometry.areas.iter().map(|_| BTreeSet::new()).collect();
 
+    let mut internal_errors = Vec::new();
     let (groups, datasets) = bundle.h5.members(ROOT)?;
     if !datasets.is_empty() {
         return Err(format!("{ROOT}: unexpected datasets {datasets:?}"));
@@ -382,39 +420,48 @@ pub(crate) fn read_with_reach(
             if bundle.leaves_out(&path) {
                 continue;
             }
-            bundle.check_line_number(&path)?;
-            if text_attr(&attrs, "Check TW Stage").is_some_and(|v| v != "False") {
-                return Err(format!("{path}: tailwater check enabled"));
-            }
+            let check_line = || {
+                bundle.check_line_number(&path)?;
+                if text_attr(&attrs, "Check TW Stage").is_some_and(|v| v != "False") {
+                    return Err(format!("{path}: tailwater check enabled"));
+                }
+                Ok(())
+            };
             let (Some(Value::Ints(ids)), Some(Value::Floats(fractions))) =
                 (attrs.get("Face Indexes"), attrs.get("Face Fraction"))
             else {
                 if internal_line(bundle, area_name, line_name)? {
-                    if group == "Flow Hydrographs"
-                        && let Some(lines) = internal.as_deref_mut()
-                    {
-                        let mesh = &geometry.areas[index].mesh;
+                    // Keep checking the remaining lines even when this one cannot be read.
+                    let mut read = || {
+                        check_line()?;
+                        let Some(lines) = internal
+                            .as_deref_mut()
+                            .filter(|_| group == "Flow Hydrographs")
+                        else {
+                            return Err(format!("{group} (no perimeter faces)"));
+                        };
                         let series = read_hydrograph(bundle, &path, &attrs, start)?;
                         if series.has_negative_ordinate() {
-                            return Err(format!(
-                                "{INTERNAL_LINE_KEY}: a withdrawal on internal line \
-                                 {line_name:?} of {area_name:?} is not implemented"
-                            ));
+                            return Err("a withdrawal is not implemented".to_owned());
                         }
+                        let mesh = &geometry.areas[index].mesh;
                         lines[index].push(InternalLine {
                             name: line_name.to_owned(),
                             series,
                             cells: InternalLine::cells(bundle, mesh, area_name, line_name, &path)?,
                         });
-                        continue;
+                        Ok(())
+                    };
+                    if let Err(detail) = read() {
+                        internal_errors.push(format!(
+                            "internal line {line_name:?} of {area_name:?}: {detail}"
+                        ));
                     }
-                    return Err(format!(
-                        "{INTERNAL_LINE_KEY}: {group} on internal boundary-condition line \
-                         {line_name:?} of {area_name:?} (no perimeter faces)"
-                    ));
+                    continue;
                 }
                 return Err(format!("{path}: missing external face mapping"));
             };
+            check_line()?;
             if ids.is_empty() || ids.len() != fractions.len() {
                 return Err(format!("{path}: mismatched face indices and fractions"));
             }
@@ -469,6 +516,12 @@ pub(crate) fn read_with_reach(
                 faces,
             });
         }
+    }
+    if !internal_errors.is_empty() {
+        return Err(format!(
+            "{INTERNAL_LINE_KEY}: {}",
+            internal_errors.join("; ")
+        ));
     }
     constants::apply(&mut boundaries, internal)?;
     Ok(boundaries)

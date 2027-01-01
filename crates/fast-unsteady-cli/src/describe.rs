@@ -3,10 +3,14 @@
 //! The solvers, opt-in keys and version are read from the code that uses them, so the report
 //! cannot name a solver this build lacks or miss a key it accepts. It opens no plan.
 
+use crate::all_solvers;
 use crate::dispatch::{self, Route};
-use fast_unsteady_2d::route::{Backend, Engine, UNQUALIFIED_GPU_DW_VRAM, UNQUALIFIED_GPU_SWE};
+use fast_unsteady_2d::route::{
+    Backend, DW_SMALL_MESH_THREADS, DW_THREADS_MIN_CELLS, Engine, UNQUALIFIED_GPU_DW_VRAM,
+    UNQUALIFIED_GPU_SWE,
+};
 use fast_unsteady_bundle::omitted_outputs::WARNING_EXIT_CODE;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub const SCHEMA: &str = "fast-unsteady-describe/v1";
 
@@ -94,6 +98,34 @@ fn solver(backend: Backend) -> Value {
     })
 }
 
+fn route_threading_map() -> Value {
+    let mut map = Map::new();
+    for route in PROGRESS_ROUTES {
+        let (threading, max_threads) = all_solvers::route_threading(route, None, None);
+        let mut entry = json!({
+            "threading": threading,
+            "max_threads": max_threads,
+        });
+        if route == Route::TwoD(Engine::DiffusionWave) {
+            entry["small_mesh_max_threads"] = json!(DW_SMALL_MESH_THREADS);
+            entry["small_mesh_cell_limit"] = json!(DW_THREADS_MIN_CELLS);
+        }
+        map.insert(route.name().to_owned(), entry);
+    }
+    Value::Object(map)
+}
+
+fn hybrid_gpu_min_n_default() -> usize {
+    #[cfg(feature = "gpu-amg")]
+    {
+        fast_unsteady_gpu_dw_cuda::solver::DEFAULT_MIN_N
+    }
+    #[cfg(not(feature = "gpu-amg"))]
+    {
+        4096
+    }
+}
+
 pub fn report() -> Value {
     json!({
         "schema": SCHEMA,
@@ -109,6 +141,7 @@ pub fn report() -> Value {
             {"name": "6.6", "release": "HEC-RAS 6.6"},
         ],
         "gpu_plugin": gpu_plugin(),
+        "hybrid_gpu_min_n_default": hybrid_gpu_min_n_default(),
         "opt_in_keys": dispatch::UNQUALIFIED_FEATURE_KEYS,
         // Without it, a plan takes the keys it needs whose feature no comparison contradicts.
         "qualified_only_flag": crate::run_with_warning::QUALIFIED_ONLY_FLAG,
@@ -120,6 +153,7 @@ pub fn report() -> Value {
             (WARNING_EXIT_CODE.to_string()):
                 "completed; outputs the plan asks for were omitted",
         },
+        "route_threading": route_threading_map(),
         "progress_schema": fast_unsteady_2d::bench_window::PROGRESS_SCHEMA,
         "progress_routes": PROGRESS_ROUTES.map(Route::name),
         "progress_phases": fast_unsteady_2d::bench_window::PROGRESS_PHASES,
@@ -133,6 +167,10 @@ pub fn report() -> Value {
             "stop_after_hours_all_routes": true,
             "solve_timings": true,
             "solve_memory": true,
+            "solve_execution_backend": true,
+            "solve_device_note": true,
+            "solve_gpu_delegation": true,
+            "solver_matrix_threading": true,
         },
     })
 }
@@ -165,5 +203,41 @@ mod tests {
             let key = key.as_str().unwrap();
             assert!(dispatch::UNQUALIFIED_FEATURE_KEYS.contains(&key), "{key}");
         }
+    }
+
+    #[test]
+    fn route_threading_covers_every_progress_route() {
+        let report = report();
+        let map = report["route_threading"].as_object().unwrap();
+        assert_eq!(map.len(), PROGRESS_ROUTES.len());
+        for route in PROGRESS_ROUTES {
+            let name = route.name();
+            let entry = map
+                .get(name)
+                .unwrap_or_else(|| panic!("missing route_threading entry for {name}"));
+            let (expected_threading, expected_max) =
+                all_solvers::route_threading(route, None, None);
+            assert_eq!(
+                entry["threading"],
+                json!(expected_threading),
+                "{}",
+                route.name()
+            );
+            assert_eq!(
+                entry["max_threads"],
+                json!(expected_max),
+                "{}",
+                route.name()
+            );
+        }
+        assert_eq!(
+            map["2d_diffusion_wave"]["small_mesh_max_threads"],
+            DW_SMALL_MESH_THREADS
+        );
+        assert_eq!(
+            map["2d_diffusion_wave"]["small_mesh_cell_limit"],
+            DW_THREADS_MIN_CELLS
+        );
+        assert_eq!(report["hybrid_gpu_min_n_default"], 4096);
     }
 }

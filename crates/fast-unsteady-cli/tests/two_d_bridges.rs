@@ -6,22 +6,24 @@
 
 #[path = "common/channel.rs"]
 mod channel;
+#[path = "common/structures.rs"]
+mod structures;
+use structures::{Field, ROOT, attributes, table};
 mod common;
 
 use channel::{LONG, Scratch, WIDE, plan, text, wave, write_plan};
 use fast_unsteady_bundle::hdf::H5;
+use fast_unsteady_h5::File;
 use fast_unsteady_h5::build::{
-    F32, I32, attr_f32, attr_i32, attr_str, compound_type, contiguous, f32_dataset, f64_dataset,
-    i32_dataset,
+    attr_f32, attr_i32, attr_str, f32_dataset, f64_dataset, i32_dataset,
 };
-use fast_unsteady_h5::{Dataset, File, H5Type};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const NAME: &str = "Crossing";
 const KEY: &str = "geometry.2d_bridges";
 const ALLOW: [&str; 2] = ["--allow-unqualified-feature", KEY];
-const ROOT: &str = "Geometry/Structures";
+
 /// The bridge stands on the cell boundary 500 ft down the channel.
 const COLUMN: usize = 5;
 
@@ -52,111 +54,6 @@ fn point(column: usize, row: usize) -> i32 {
 /// The faces along the channel between the two rows of cells, at `column`.
 fn along(column: usize) -> i32 {
     ((LONG + 1) * WIDE + LONG + column) as i32
-}
-
-enum Field<'a> {
-    Text(&'a str),
-    Int(i32),
-    Float(f32),
-}
-
-fn table(name: &str, columns: &[&str], rows: &[Vec<Field>]) -> Dataset {
-    const TEXT_WIDTH: u32 = 24; // Includes "Weir/Gate/Culverts".
-    let mut types = Vec::new();
-    for (column, field) in columns.iter().zip(&rows[0]) {
-        types.push((
-            *column,
-            match field {
-                Field::Text(_) => H5Type::Str { len: TEXT_WIDTH },
-                Field::Int(_) => I32,
-                Field::Float(_) => F32,
-            },
-        ));
-    }
-    let mut data = Vec::new();
-    for field in rows.iter().flatten() {
-        match field {
-            Field::Text(text) => {
-                data.extend(text.as_bytes());
-                data.resize(data.len() + TEXT_WIDTH as usize - text.len(), 0);
-            }
-            Field::Int(value) => data.extend(value.to_le_bytes()),
-            Field::Float(value) => data.extend(value.to_le_bytes()),
-        }
-    }
-    let shape = [rows.len() as u64];
-    contiguous(
-        &format!("{ROOT}/{name}"),
-        compound_type(&types),
-        &shape,
-        data,
-    )
-}
-
-/// The row of the bridge in the structure table, with what HEC-RAS writes for a plain one.
-fn attributes(name: &'static str, node: i32) -> Vec<(&'static str, Field<'static>)> {
-    use Field::{Float, Int, Text};
-    let mut row = vec![
-        ("Type", Text("Connection")),
-        ("Mode", Text("Bridge Opening")),
-        ("Connection", Text(name)),
-        ("US Type", Text("2D")),
-        ("US SA/2D", Text("Mesh")),
-        ("DS Type", Text("2D")),
-        ("DS SA/2D", Text("Mesh")),
-        ("Weir Shape", Text("Broad Crested")),
-        ("SNN ID", Int(node)),
-        ("Weir Width", Float(20.0)),
-        ("Upstream Distance", Float(100.0)),
-        ("Weir Max Submergence", Float(0.98)),
-        ("Weir Coef", Float(2.6)),
-        ("Linear Routing Positive Coef", Float(0.05)),
-        ("Linear Routing Negative Coef", Float(0.05)),
-    ];
-    let texts = [
-        "River", "Reach", "RS", "US River", "US Reach", "US RS", "DS River", "DS Reach",
-    ];
-    row.extend(
-        texts
-            .iter()
-            .chain(&["DS RS", "Node Name"])
-            .map(|&name| (name, Text(""))),
-    );
-    let counts = [
-        "LW HW Position",
-        "LW TW Position",
-        "LW Span Multiple",
-        "Use 2D for Overflow",
-        "Use Velocity into 2D",
-        "Use WS for Weir Reference",
-        "Culvert Groups",
-        "Culverts Flap Gates",
-        "Gate Groups",
-        "Use Override HW Connectivity",
-        "Use Override TW Connectivity",
-        "Use RC Family",
-        "Use Override HTabIBCurves",
-        "Default Centerline",
-    ];
-    row.extend(counts.map(|name| (name, Int(0))));
-    let absent = [
-        "Weir Min Elevation",
-        "Weir Design EG Head",
-        "Weir Design Spillway HT",
-        "Weir US Slope",
-        "Weir DS Slope",
-        "Linear Routing Elevation",
-        "LW HW Distance",
-        "LW TW Distance",
-        "Hagers Weir Coef",
-        "Hagers Height",
-        "Hagers Slope",
-        "Hagers Angle",
-        "Hagers Radius",
-        "Pilot Flow",
-    ];
-    row.extend(absent.map(|name| (name, Float(f32::NAN))));
-    row
 }
 
 /// Writes the channel with a bridge whose approach sections cross the given cells, 100 ft each.
@@ -462,6 +359,174 @@ const UPSTREAM: [i32; 2] = [(3 + LONG) as i32, 3];
 const DOWNSTREAM: [i32; 2] = [(6 + LONG) as i32, 6];
 /// The first cell of the second row, upstream of the deck, on both sides.
 const SHARED: i32 = 4;
+
+fn bridge_with_lines(dir: &Path, written: Written, lines: &[(&str, f32, f32)]) -> PathBuf {
+    let bridge = Placed {
+        name: NAME,
+        column: COLUMN,
+        upstream: UPSTREAM,
+        downstream: DOWNSTREAM,
+        ends: [200.0, 0.0],
+        rows: &[1, 0],
+    };
+    bridges_with(dir, written, &[bridge], |file| {
+        channel::internal_lines(file, lines)
+    })
+}
+
+fn matrix(plan: &Path, rules: &str, flags: &[&str]) -> Value {
+    let run = common::cli()
+        .args([
+            "capabilities",
+            text(plan),
+            "--ruleset",
+            rules,
+            "--all-solvers",
+        ])
+        .args(flags)
+        .output()
+        .unwrap();
+    serde_json::from_slice(&run.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&run.stderr)))
+}
+
+#[test]
+fn bridges_and_internal_inflow_run_together_under_both_rules() {
+    let scratch = Scratch::new("bridge-inflow");
+    let line = channel::INTERNAL_LINE_KEY;
+    for (rules, written) in [("6.6", Written::Hecras66), ("7.0", Written::Hecras70)] {
+        let plan = bridge_with_lines(&scratch.path(rules), written, &[("Mid", 5.0, 200.0)]);
+        let out = scratch.path(&format!("{rules}.hdf"));
+        let done = solve(
+            &plan,
+            &out,
+            &["--ruleset", rules, ALLOW[0], KEY, ALLOW[0], line],
+        );
+        assert!(
+            matches!(done.code, Some(0 | 4)),
+            "{} {}",
+            done.report,
+            done.stderr
+        );
+        assert!(saved(&out).variables.iter().any(|row| row[4] > 1.0));
+        let h = H5::open(&out).unwrap();
+        let root = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series";
+        let (_, flow) = h
+            .f32_array(&format!(
+                "{root}/2D Flow Areas/Mesh/Boundary Conditions/Mid - Flow per Cell"
+            ))
+            .unwrap();
+        assert_eq!(&flow[flow.len() - 2..], &[2.5, 2.5]);
+        let report = matrix(&plan, rules, &["--qualified-only"]);
+        let row = &report["solvers"][1];
+        assert_eq!(row["solver"], "faer");
+        assert_eq!(row["status"], "supported_with_opt_in", "{row}");
+        assert_eq!(row["opt_in"]["verdict_with_keys"], "supported");
+        let keys = row["opt_in_keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2, "{row}");
+        for key in [KEY, line] {
+            assert!(keys.iter().any(|k| k == key), "{row}");
+            assert!(
+                done.report["unqualified_features_used"]
+                    .to_string()
+                    .contains(key)
+            );
+        }
+        assert_eq!(row["opt_in"]["keys"], row["opt_in_keys"]);
+        // Host-managed area steps carry the bridge drag and the internal sources.
+        // The device need not be installed for this plan-form check.
+        let gpu = report["solvers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["solver"] == "gpu-amg-vram")
+            .unwrap();
+        assert_eq!(gpu["status"], "supported_with_opt_in", "{gpu}");
+        assert!(
+            gpu["opt_in_keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k == "solver.gpu_dw_vram")
+        );
+        let normal = matrix(&plan, rules, &[]);
+        let row = &normal["solvers"][1];
+        assert_eq!(row["status"], "supported_with_opt_in", "{row}");
+        assert_eq!(row["opt_in_keys"], serde_json::json!([KEY]));
+        let with_bridge = matrix(&plan, rules, &ALLOW);
+        let row = &with_bridge["solvers"][1];
+        assert_eq!(row["status"], "supported", "{row}");
+        assert!(row["warnings"].to_string().contains(line));
+    }
+}
+
+#[test]
+fn every_bad_internal_line_survives_direct_and_warning_admission() {
+    let scratch = Scratch::new("bridge-line-refusals");
+    let plan = bridge_with_lines(
+        &scratch.path("lines"),
+        Written::Hecras70,
+        &[
+            ("Withdraw", -1.0, 200.0),
+            ("Short", 5.0, 400.0),
+            ("Invalid", 5.0, 50.0),
+        ],
+    );
+    let out = scratch.path("refused.hdf");
+    let line = channel::INTERNAL_LINE_KEY;
+    let both = [ALLOW[0], KEY, ALLOW[0], line];
+    let mut expected = None;
+    // Neither a direct rejection nor the warning trial should depend on opt-in hints.
+    for flags in [
+        &both[..],
+        &[
+            ALLOW[0],
+            KEY,
+            ALLOW[0],
+            line,
+            "--qualified-only",
+            "--no-opt-in-hints",
+        ],
+        &[ALLOW[0], KEY, "--no-opt-in-hints"],
+        &ALLOW,
+        &[],
+        &[ALLOW[0], line],
+    ] {
+        let done = solve(&plan, &out, flags);
+        assert_eq!(done.code, Some(3), "{} {}", done.report, done.stderr);
+        assert!(!out.exists());
+        let refusals = done.report["refusals"].as_array().unwrap();
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(refusals[0]["key"], line);
+        let detail = refusals[0]["detail"].as_str().unwrap();
+        for part in [
+            "Withdraw",
+            "withdrawal",
+            "Short",
+            "cover 0.5",
+            "Invalid",
+            "invalid row 4",
+            "invalid row 5",
+        ] {
+            assert!(detail.contains(part), "{detail}");
+        }
+        assert_eq!(expected.get_or_insert_with(|| detail.to_owned()), detail);
+    }
+    for flags in [&[][..], &both, &["--qualified-only"]] {
+        let report = matrix(&plan, "7.0", flags);
+        for row in report["solvers"].as_array().unwrap() {
+            assert_eq!(row["status"], "refused", "{row}");
+            assert_eq!(row["reason_key"], line, "{row}");
+            assert_eq!(
+                row["refusals"][0]["detail"],
+                expected.as_deref().unwrap(),
+                "{row}"
+            );
+            assert_eq!(row["refusals"].as_array().unwrap().len(), 1, "{row}");
+            assert!(!row.to_string().contains("this route was not built"));
+        }
+    }
+}
 
 #[test]
 fn an_aligned_bridge_runs_under_the_66_rules_with_the_opt_in() {
@@ -1058,6 +1123,7 @@ fn mixed_66_sidecar_routes_the_bridge_and_weir_in_either_order() {
         rows: &[1, 0],
     };
     let plan = bridges_with(&dir, Written::Hecras66, &[one], |file| {
+        channel::internal_line(file);
         file.group_attrs
             .iter_mut()
             .find(|(path, _)| path == channel::PARAMETERS)
@@ -1119,6 +1185,32 @@ Section - Gate Data
             "{prefix}Section - Storage Area Connection Data\n{first}{second}Section - Pump Station Data\n"
         );
         std::fs::write(&path, &section).unwrap();
+        if tag == "bridge" {
+            let report = matrix(&plan, "6.6", &["--qualified-only"]);
+            let row = &report["solvers"][1];
+            assert_eq!(row["status"], "supported_with_opt_in", "{row}");
+            assert_eq!(row["opt_in"]["verdict_with_keys"], "supported", "{row}");
+            let keys = row["opt_in"]["keys"].as_array().unwrap();
+            for key in [
+                KEY,
+                channel::INTERNAL_LINE_KEY,
+                "geometry.same_mesh_experimental",
+            ] {
+                assert!(keys.iter().any(|k| k == key), "{row}");
+            }
+            let gpu = report["solvers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["solver"] == "gpu-amg-vram")
+                .unwrap();
+            assert_eq!(gpu["status"], "refused", "{gpu}");
+            assert!(
+                gpu.to_string()
+                    .contains("same-mesh connection with host-managed area steps"),
+                "{gpu}"
+            );
+        }
         for rules in ["6.6", "7.0"] {
             let out = dir.join(format!("{tag}-{rules}.hdf"));
             let done = solve(&plan, &out, &flags(rules));
@@ -1153,3 +1245,6 @@ Section - Gate Data
         assert!(!out.exists());
     }
 }
+
+#[path = "two_d_bridges/collisions.rs"]
+mod collisions;

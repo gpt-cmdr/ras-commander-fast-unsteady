@@ -111,3 +111,28 @@ The CLB evidence record at
 `ras-commander/feature_dev_notes/fast_unsteady/evidence/2026-11-30-libm-accuracy.md`
 contains the engine timings, the full candidate comparison, the function
 inventory and reproduction details.
+
+## HEC-RAS 6.6 lateral warm-up
+
+The initial lateral-flow weight uses a quotient of two integer step counts raised separately
+to the binary32 power 0.3. Rounding the powers after division changes the weight. Even the
+usual binary64 power rounded to binary32 can differ from the 6.6 runtime by one unit in the
+last place, which changes the next Newton system.
+
+The Rust fallback uses the six exceptional binary32 values in `lateral_gate::ramp_power`.
+To reproduce the table, evaluate `powf(n, 0.3f)` with the 6.6 math runtime for integers
+from 0 through 4096 and compare the result bits with `(float)pow((double)n, (double)0.3f)`.
+For other inputs the usual power function applies. The correction is specific to the 6.6
+lateral ramp. Selecting an external math library still uses that library for both powers.
+
+## Circular lateral culverts in HEC-RAS 6.6
+
+The width of a partly full circular barrel depends on the cosine of its section angle.
+A sweep of synthetic angles shows a periodic rounding difference from a binary64 cosine
+rounded to binary32. This affects the discharge during warm-up and subsequent steps.
+
+For 6.6 lateral culverts the Rust fallback reduces the angle to the nearest multiple of
+pi/64. It evaluates the residual cosine and sinc with even quadratic Chebyshev approximations
+and combines them using the angle addition formula. This approximates native rounding.
+It does not guarantee identical bits at every angle. Other culverts retain the previous
+calculation. An explicitly selected math library still supplies its own cosine when available.
