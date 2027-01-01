@@ -158,7 +158,8 @@ USAGE:
       --all-solvers opens the bundle once. Its JSON schema is fast-unsteady-solver-matrix/v1
       with ruleset, prepared_by, plan_summary, solvers and recommended. Each solver row has
       status (supported, supported_with_opt_in or refused), opt_in_keys, plain_reason, reason_key,
-      available_on_host, unavailable_reason, qualified and the individual exit_code and diagnostics.
+      available_on_host, unavailable_reason, qualified, route, threading (single, multi or device),
+      max_threads and the individual exit_code and diagnostics.
       Exit 0 when any available solver can run the plan, including with the listed opt-ins.
       Exit 3 with the full matrix if none can. Input and bundle errors retain their usual codes.
       Do not combine with --solver. In matrix mode --allow-unqualified KEY and --allow-experimental KEY
@@ -384,7 +385,8 @@ USAGE:
       FAST_UNSTEADY_PROGRESS=1 prints steps, simulated hours and ms per step to stderr about
       once a minute. Every solve JSON report includes additive timings (read_s, setup_s, solve_s,
       write_s, total_s; null when a phase cannot be measured), memory (peak_rss_bytes,
-      peak_device_bytes), threads, device, and truncated_hours fields.
+      peak_device_bytes), threads, device, execution_backend (cpu, cpu_delegated, hybrid or gpu),
+      device_note, gpu_delegation and truncated_hours fields.
       --spd-cache-mb sets the per-thread byte budget of the SPD pattern cache (0: off).
       --ic-oracle applies to FD 1D only. --threads N gives SWE-ELM plans N workers for their
       face loops, and standalone 2D diffusion-wave plans N threads for their face, cell and
@@ -2066,9 +2068,20 @@ fn gpu_amg_report(backend: Backend) -> serde_json::Value {
         .as_deref()
         .and_then(|path| std::fs::metadata(path).ok())
         .map(|m| m.len());
+    let exec = classify_gpu_execution(
+        backend,
+        s.solves,
+        s.cpu_delegated_solves,
+        s.max_delegated_n,
+        o.min_n,
+    );
     json!({
+        "execution_backend": exec.execution_backend,
+        "delegated_to_cpu_reason": exec.gpu_delegation.as_ref().map(|d| d.reason),
+        "device_note": exec.device_note,
         "gpu_solves": s.solves,
         "cpu_delegated_solves": s.cpu_delegated_solves,
+        "max_delegated_n": (s.max_delegated_n > 0).then_some(s.max_delegated_n),
         "device_name": s.device_name,
         "device_vram_bytes": s.vram_bytes,
         "gpu_iterations": s.total_iters,
@@ -2223,6 +2236,146 @@ fn gpu_device_metrics(_backend: Backend) -> (Option<String>, Option<u64>) {
     (None, None)
 }
 
+/// Machine-readable CPU delegation summary for a hybrid `gpu-amg` solve that delegated some or
+/// all linear solves to CPU AMG (or made zero GPU solves). `None` for CPU-only solvers, resident
+/// GPU runs, `--placeholder`, and hybrid runs where every solve ran on the GPU.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct GpuDelegation {
+    /// `"below_min_n"`, `"partial_below_min_n"`, or `"no_linear_solves"`.
+    reason: &'static str,
+    gpu_solves: u64,
+    cpu_delegated_solves: u64,
+    min_n: usize,
+    max_delegated_n: Option<u64>,
+}
+
+/// Top-level execution backend and device-delegation telemetry for a `solve` JSON receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeviceExecution {
+    /// `"cpu"`, `"cpu_delegated"`, `"hybrid"`, or `"gpu"`.
+    execution_backend: &'static str,
+    /// Human-readable explanation when `gpu-amg` ran on CPU or split GPU/CPU; `None` otherwise.
+    device_note: Option<String>,
+    /// Machine-readable hybrid CPU delegation counts and threshold; `None` when not applicable.
+    gpu_delegation: Option<GpuDelegation>,
+}
+
+impl DeviceExecution {
+    const fn cpu() -> Self {
+        Self {
+            execution_backend: "cpu",
+            device_note: None,
+            gpu_delegation: None,
+        }
+    }
+
+    const fn gpu() -> Self {
+        Self {
+            execution_backend: "gpu",
+            device_note: None,
+            gpu_delegation: None,
+        }
+    }
+}
+
+/// Classify what executed a 2D solve (`cpu`, `cpu_delegated`, `hybrid`, or `gpu`) and explain why
+/// `device` is `null` (or why some solves delegated to CPU) on hybrid `gpu-amg` runs.
+fn classify_gpu_execution(
+    backend: Backend,
+    gpu_solves: u64,
+    cpu_delegated_solves: u64,
+    max_delegated_n: u64,
+    min_n: usize,
+) -> DeviceExecution {
+    if backend.is_resident() {
+        return DeviceExecution::gpu();
+    }
+    if backend != Backend::GpuAmg {
+        return DeviceExecution::cpu();
+    }
+    let max_n = (max_delegated_n > 0).then_some(max_delegated_n);
+    if gpu_solves == 0 {
+        let (reason, device_note) = if cpu_delegated_solves > 0 {
+            let note = match max_n {
+                Some(n) => format!(
+                    "Ran on CPU AMG: all {cpu_delegated_solves} linear solves had at most {n} \
+                     active unknowns, below the hybrid GPU threshold (min_n={min_n})."
+                ),
+                None => format!(
+                    "Ran on CPU AMG: all {cpu_delegated_solves} linear solves were below the \
+                     hybrid GPU threshold (min_n={min_n})."
+                ),
+            };
+            ("below_min_n", note)
+        } else {
+            (
+                "no_linear_solves",
+                format!(
+                    "No GPU linear solves ran (0 linear solves; hybrid GPU threshold min_n={min_n})."
+                ),
+            )
+        };
+        DeviceExecution {
+            execution_backend: "cpu_delegated",
+            device_note: Some(device_note),
+            gpu_delegation: Some(GpuDelegation {
+                reason,
+                gpu_solves: 0,
+                cpu_delegated_solves,
+                min_n,
+                max_delegated_n: max_n,
+            }),
+        }
+    } else if cpu_delegated_solves > 0 {
+        let note = match max_n {
+            Some(n) => format!(
+                "Hybrid GPU/CPU AMG: {gpu_solves} linear solves ran on GPU and \
+                 {cpu_delegated_solves} smaller systems (max n={n} < min_n={min_n}) ran on CPU AMG."
+            ),
+            None => format!(
+                "Hybrid GPU/CPU AMG: {gpu_solves} linear solves ran on GPU and \
+                 {cpu_delegated_solves} smaller systems (< min_n={min_n}) ran on CPU AMG."
+            ),
+        };
+        DeviceExecution {
+            execution_backend: "hybrid",
+            device_note: Some(note),
+            gpu_delegation: Some(GpuDelegation {
+                reason: "partial_below_min_n",
+                gpu_solves,
+                cpu_delegated_solves,
+                min_n,
+                max_delegated_n: max_n,
+            }),
+        }
+    } else {
+        DeviceExecution {
+            execution_backend: "hybrid",
+            device_note: None,
+            gpu_delegation: None,
+        }
+    }
+}
+
+/// Execution backend and CPU-delegation telemetry for a 2D solve from process GPU statistics.
+#[cfg(feature = "gpu-amg")]
+fn device_execution(backend: Backend) -> DeviceExecution {
+    let o = fast_unsteady_gpu_dw_cuda::options();
+    let s = fast_unsteady_gpu_dw_cuda::stats();
+    classify_gpu_execution(
+        backend,
+        s.solves,
+        s.cpu_delegated_solves,
+        s.max_delegated_n,
+        o.min_n,
+    )
+}
+
+#[cfg(not(feature = "gpu-amg"))]
+fn device_execution(backend: Backend) -> DeviceExecution {
+    classify_gpu_execution(backend, 0, 0, 0, 4096)
+}
+
 /// Actual CPU solver thread count used for a 2D/coupled solve, or `None` when stepping on a GPU.
 fn actual_2d_threads(
     engine: Engine2d,
@@ -2237,7 +2390,22 @@ fn actual_2d_threads(
         LinearMethod::Faer => {
             #[cfg(feature = "faer")]
             {
-                fast_unsteady_linalg::faer_spd::options().threads.max(1)
+                let opts = *fast_unsteady_linalg::faer_spd::options();
+                let is_dw = matches!(
+                    engine,
+                    Engine2d::DiffusionWave
+                        | Engine2d::CoupledDiffusionWave
+                        | Engine2d::CoupledFv1dDiffusionWave
+                        | Engine2d::DirectCoupledDiffusionWave
+                );
+                match cells {
+                    Some(n) => {
+                        let rows = usize::try_from(n).unwrap_or(usize::MAX);
+                        let effective = if is_dw { opts.for_mesh(rows) } else { opts };
+                        effective.factor_threads(rows).max(1)
+                    }
+                    None => opts.threads.max(1),
+                }
             }
             #[cfg(not(feature = "faer"))]
             {
@@ -2272,12 +2440,14 @@ fn htab_warning(entries: &[fast_unsteady_fd1d::engine::RatingExtrapolation]) -> 
 }
 
 /// Actual CPU solver thread count used for a 1D solve.
-fn actual_1d_threads(solver: &str) -> usize {
+fn actual_1d_threads(route: Route, solver: &str, rows: usize) -> usize {
     #[cfg(feature = "faer")]
-    if solver == "faer" {
-        return fast_unsteady_linalg::faer_spd::options().threads.max(1);
+    if matches!(route, Route::Fv1d { .. }) && solver == "faer" {
+        return fast_unsteady_linalg::faer_spd::options()
+            .factor_threads(rows)
+            .max(1);
     }
-    let _ = solver;
+    let _ = (route, solver, rows);
     1
 }
 
@@ -2820,7 +2990,9 @@ fn run_command(
                 };
             }
             let Assessment {
-                mut caps, restart, ..
+                mut caps,
+                route,
+                restart,
             } = match assess_capabilities(&b, &mut args) {
                 Ok(result) => result,
                 Err((code, e)) => return fail(code, e),
@@ -2839,6 +3011,21 @@ fn run_command(
                     None
                 };
                 let mut report = serde_json::to_value(&caps).unwrap();
+                if caps.is_supported()
+                    && let Some(r) = route
+                {
+                    let cells = matches!(r, Route::TwoD(_))
+                        .then(|| fast_unsteady_2d::route::physical_cells(&b).ok())
+                        .flatten();
+                    let (threading, max_threads) = all_solvers::route_threading(
+                        r,
+                        args.dispatch_options().solver.backend(),
+                        cells,
+                    );
+                    report["route"] = json!(r.name());
+                    report["threading"] = json!(threading);
+                    report["max_threads"] = json!(max_threads);
+                }
                 if !restart.is_null() {
                     report["restart_write"] = restart;
                 }
@@ -3183,6 +3370,7 @@ fn run_command(
             let mut truncated_hours: Option<f64> = None;
             let mut solve_threads: Option<usize> = None;
             let mut solve_device: Option<String> = None;
+            let mut solve_execution: Option<DeviceExecution> = None;
             let mut peak_device_bytes: Option<u64> = None;
             let mut xs_count = b.summary.cross_sections as usize;
             let mut restart_report = serde_json::Value::Null;
@@ -3269,7 +3457,8 @@ fn run_command(
                         Err(e) => return refused_at_solve(&libm, route, e),
                     };
                     let solver_name = solver_of(backend);
-                    solve_threads = Some(actual_1d_threads(solver_name));
+                    solve_threads = Some(actual_1d_threads(route, solver_name, xs_count));
+                    solve_execution = Some(DeviceExecution::cpu());
                     engine_report = json!({
                         "engine": "fv1d",
                         "route": route.name(),
@@ -3397,6 +3586,7 @@ fn run_command(
                         Ok(fast_unsteady_2d::route::Outcome::SlabState(path)) => {
                             let phases = fast_unsteady_2d::phases::take();
                             let (device_name, device_bytes) = gpu_device_metrics(backend);
+                            let slab_execution = device_execution(backend);
                             let loop_threads = match engine {
                                 Engine2d::DiffusionWave => cells.map_or(args.threads, |cells| {
                                     fast_unsteady_2d::route::dw_loop_threads(
@@ -3444,6 +3634,9 @@ fn run_command(
                                 "memory": memory::report(device_bytes),
                                 "threads": slab_threads,
                                 "device": device_name,
+                                "execution_backend": slab_execution.execution_backend,
+                                "device_note": slab_execution.device_note,
+                                "gpu_delegation": slab_execution.gpu_delegation,
                                 "truncated_hours": stop_after_hours,
                             });
                             run.record(&mut receipt);
@@ -3548,6 +3741,7 @@ fn run_command(
                     };
                     solve_threads = actual_2d_threads(engine, backend, cells, loop_threads);
                     (solve_device, peak_device_bytes) = gpu_device_metrics(backend);
+                    solve_execution = Some(device_execution(backend));
                     let reuse = fast_unsteady_linalg::spd_reuse::options();
                     let stats = solved.spd_reuse;
                     engine_report = json!({
@@ -3768,7 +3962,8 @@ fn run_command(
                         solve_warnings.extend(htab_warning(&out.htab_extrapolations));
                         let v = report::values(&model, &out, t_run);
                         let solver_name = solver_of(model.linear_solver());
-                        solve_threads = Some(actual_1d_threads(solver_name));
+                        solve_threads = Some(actual_1d_threads(route, solver_name, xs_count));
+                        solve_execution = Some(DeviceExecution::cpu());
                         engine_report = json!({"engine": "fd1d", "route": route.name(),
                             "solver": solver_name,
                             "solver_choice": if args.backend.is_some() { "--solver" } else { "default" },
@@ -3977,6 +4172,9 @@ fn run_command(
                             "memory": memory::report(peak_device_bytes),
                             "threads": solve_threads,
                             "device": solve_device,
+                            "execution_backend": solve_execution.as_ref().map(|e| e.execution_backend),
+                            "device_note": solve_execution.as_ref().and_then(|e| e.device_note.as_deref()),
+                            "gpu_delegation": solve_execution.as_ref().and_then(|e| e.gpu_delegation.as_ref()),
                             "truncated_hours": truncated_hours,
                             "omitted_outputs": caps.omitted_outputs,
                             "exit_code": caps.omitted_outputs.exit_code(),
@@ -4286,6 +4484,9 @@ fn run_command(
                     "memory": memory::report(peak_device_bytes),
                     "threads": solve_threads,
                     "device": solve_device,
+                    "execution_backend": solve_execution.as_ref().map(|e| e.execution_backend),
+                    "device_note": solve_execution.as_ref().and_then(|e| e.device_note.as_deref()),
+                    "gpu_delegation": solve_execution.as_ref().and_then(|e| e.gpu_delegation.as_ref()),
                     "truncated_hours": truncated_hours,
                     "timing": timing::report(&phases, total_s, &timing::Outside {
                         startup_s: opened_s - open_s,
@@ -5521,15 +5722,103 @@ mod tests {
         assert_eq!(gpu_device_metrics(Backend::Mkl), (None, None));
         assert_eq!(gpu_device_metrics(Backend::Amg), (None, None));
         assert_eq!(gpu_device_metrics(Backend::GpuAmg), (None, None));
-        assert!(actual_1d_threads("native-skyline") >= 1);
-        assert!(actual_1d_threads("faer") >= 1);
+        assert_eq!(actual_1d_threads(Route::Fd1d, "native-skyline", 10), 1);
+        assert_eq!(actual_1d_threads(Route::Fd1d, "faer", 10), 1);
+        assert_eq!(
+            actual_1d_threads(Route::Fv1d { crossings: false }, "faer", 10),
+            1
+        );
         assert!(
             actual_2d_threads(Engine2d::DiffusionWave, Backend::Faer, Some(100), 1)
                 .is_some_and(|n| n >= 1)
         );
         assert_eq!(
+            actual_2d_threads(Engine2d::CoupledDiffusionWave, Backend::Faer, Some(4000), 1),
+            Some(1)
+        );
+        assert_eq!(
             actual_2d_threads(Engine2d::DiffusionWave, Backend::GpuAmgVram, Some(100), 1),
             None
+        );
+    }
+
+    #[test]
+    fn classify_gpu_execution_distinguishes_cpu_delegated_hybrid_and_gpu() {
+        for backend in [Backend::Mkl, Backend::Faer, Backend::Amg] {
+            assert_eq!(
+                classify_gpu_execution(backend, 0, 0, 0, 4096),
+                DeviceExecution::cpu(),
+                "{backend:?}"
+            );
+        }
+        assert_eq!(
+            classify_gpu_execution(Backend::GpuAmgVram, 0, 0, 0, 4096),
+            DeviceExecution::gpu()
+        );
+
+        // Hybrid GPU ran all solves on GPU.
+        let all_gpu = classify_gpu_execution(Backend::GpuAmg, 120, 0, 0, 4096);
+        assert_eq!(all_gpu.execution_backend, "hybrid");
+        assert!(all_gpu.device_note.is_none());
+        assert!(all_gpu.gpu_delegation.is_none());
+
+        // Hybrid GPU ran some solves on GPU and delegated smaller subgrids to CPU.
+        let mixed = classify_gpu_execution(Backend::GpuAmg, 100, 15, 1024, 4096);
+        assert_eq!(mixed.execution_backend, "hybrid");
+        let note = mixed.device_note.as_deref().expect("mixed note");
+        assert!(
+            note.contains("100")
+                && note.contains("15")
+                && note.contains("1024")
+                && note.contains("4096"),
+            "{note}"
+        );
+        assert_eq!(
+            mixed.gpu_delegation,
+            Some(GpuDelegation {
+                reason: "partial_below_min_n",
+                gpu_solves: 100,
+                cpu_delegated_solves: 15,
+                min_n: 4096,
+                max_delegated_n: Some(1024),
+            })
+        );
+
+        // Hybrid GPU delegated 100% of solves to CPU because every system was below min_n.
+        let delegated = classify_gpu_execution(Backend::GpuAmg, 0, 240, 4026, 4096);
+        assert_eq!(delegated.execution_backend, "cpu_delegated");
+        let note = delegated.device_note.as_deref().expect("delegated note");
+        assert!(
+            note.contains("CPU AMG")
+                && note.contains("240")
+                && note.contains("4026")
+                && note.contains("min_n=4096"),
+            "{note}"
+        );
+        assert_eq!(
+            delegated.gpu_delegation,
+            Some(GpuDelegation {
+                reason: "below_min_n",
+                gpu_solves: 0,
+                cpu_delegated_solves: 240,
+                min_n: 4096,
+                max_delegated_n: Some(4026),
+            })
+        );
+
+        // Hybrid GPU with zero linear solves at all (e.g. completely dry plan).
+        let empty = classify_gpu_execution(Backend::GpuAmg, 0, 0, 0, 4096);
+        assert_eq!(empty.execution_backend, "cpu_delegated");
+        assert!(empty.device_note.as_deref().unwrap().contains("min_n=4096"));
+        assert_eq!(
+            empty.gpu_delegation,
+            Some(GpuDelegation {
+                reason: "no_linear_solves",
+                gpu_solves: 0,
+                cpu_delegated_solves: 0,
+                min_n: 4096,
+                max_delegated_n: None,
+            })
         );
     }
 
@@ -5601,6 +5890,19 @@ mod tests {
             assert!((ratio - 1.05f64.sqrt()).abs() < 1e-12, "{ratio}");
             assert_eq!(r["vram_resident_path"], "absent");
             assert_eq!(r["gpu_solves"], 0);
+            assert_eq!(r["execution_backend"], "cpu_delegated");
+            assert!(
+                matches!(
+                    r["delegated_to_cpu_reason"].as_str(),
+                    Some("no_linear_solves" | "below_min_n")
+                ),
+                "{r}"
+            );
+            assert!(
+                r["device_note"]
+                    .as_str()
+                    .is_some_and(|n| n.contains("min_n="))
+            );
             assert!(
                 r["plugin"].is_null(),
                 "no plugin is named before one is loaded"

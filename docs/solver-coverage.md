@@ -109,13 +109,24 @@ Both GPU choices require a GPU-enabled build and a compatible CUDA plugin for de
   against a direct run first. Earlier SWE-ELM testing found a 0.371 ft stage error and a separate
   failure at tolerance `1e-6`. The explicit key keeps these runs unqualified.
 - **GPU-assisted (gpu-amg)** keeps host physics and is the GPU choice for coupled plans.
-  The default threshold is 4,096 **unknowns per system**. Smaller systems run on CPU AMG.
-  If none reach the GPU the receipt reports `amg` as the solver that ran. On three 5,391-cell
-  plans, the hybrid solver was 5–19% faster than single-threaded MKL on the tested card.
+  The default threshold is 4,096 **unknowns per system** (`FAST_UNSTEADY_GPU_AMG_MIN_N`). Smaller
+  systems run on CPU AMG. If none reach the GPU, the receipt keeps `"device": null` and reports
+  `"execution_backend": "cpu_delegated"`, a human-readable `"device_note"`, structured
+  `"gpu_delegation"` counts (`reason: "below_min_n"`, `gpu_solves: 0`, `cpu_delegated_solves`,
+  `min_n`, `max_delegated_n`), and `engine_report.solver: "amg"` so callers can tell CPU
+  delegation apart from CPU-only solvers (`"execution_backend": "cpu"`) and GPU runs
+  (`"hybrid"` / `"gpu"`). On three 5,391-cell plans, the hybrid solver was 5–19% faster than
+  single-threaded MKL on the tested card.
 - **Full GPU (gpu-amg-vram)** suits large standalone meshes that fit on the device.
   In [measured SWE runs](gpu-swe-vram.md) it was slower at 433 cells, 1.08× as fast at
   4,026 and 5.97× at 252,000 on the tested hardware. The largest timing case had no native grade.
   Use [advise](advise.md) and time the actual plan. These examples give no universal cutoff.
+- **Pre-run thread limits:** 1D FD, 1D FV, and coupled 1D+2D diffusion-wave routes run
+  single-threaded (`max_threads: 1`) even when `--threads N > 1` is passed; standalone 2D
+  diffusion wave caps small meshes below 10,000 physical cells at 4 threads; standalone SWE-ELM,
+  SWE-LIA, and coupled SWE-ELM honor `--threads N` without a route cap. Check `threading` and
+  `max_threads` per solver in `capabilities --all-solvers` (or `route_threading` in `describe`)
+  before running.
 
 ## What the evidence covers
 
