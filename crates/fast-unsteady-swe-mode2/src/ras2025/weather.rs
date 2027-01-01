@@ -12,7 +12,7 @@
 //! when one of its faces is chosen. Rain that starts on dry ground far from water is therefore
 //! missed for one global step, here as there. An attempt at a step that overdraws a cell can choose
 //! more faces: see [`Shower::failed`]. [`Shower`] keeps these rules, and the ledger says how much
-//! rain they left out.
+//! rain they left out. The separate first-step opt-in also wakes a cell on its current rain.
 
 use std::collections::BTreeMap;
 
@@ -349,6 +349,8 @@ fn sum_in_blocks(mut sums: Vec<[f64; 2]>) -> [f64; 2] {
 /// The rain of the global step at hand, and which faces and cells take part in it.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Shower {
+    /// Beyond the reference scheme, wake cells on rain in this attempt as well.
+    pub first_step_dry_rain: bool,
     /// Mean rate of each column over the step, ft/s.
     mean: Vec<f64>,
     /// Flow of rain onto each cell over the step at hand, ft3/s, whether or not the cell takes it.
@@ -374,6 +376,7 @@ impl Shower {
             flags[c as usize] = true;
         }
         Self {
+            first_step_dry_rain: false,
             mean: Vec::new(),
             falls: vec![0.0; m.nc],
             flow: vec![0.0; m.nc],
@@ -413,7 +416,9 @@ impl Shower {
 
     /// Whether a cell takes part in the step on its own account, and not for a cell next to it.
     pub fn awake(&self, m: &Mesh, c: usize, area: &[f64]) -> bool {
-        self.fixed[c] || m.faces_of(c).any(|k| area[m.cf[k] as usize] > 0.0)
+        self.fixed[c]
+            || (self.first_step_dry_rain && self.falls[c] > 0.0)
+            || m.faces_of(c).any(|k| area[m.cf[k] as usize] > 0.0)
     }
 
     /// After an attempt at the step has failed. The flags stay up until the next global step, and
@@ -450,14 +455,17 @@ impl Shower {
 
     /// Sets the rain of an attempt at a global step over `[from, from + length)` ticks. A cell takes
     /// it when one of its faces can carry water, as last found: an attempt after a failed one finds
-    /// what that one left.
+    /// what that one left. With the opt-in, take positive rain immediately. The level and face
+    /// passes see the same current falls in `awake`. Keep `fixed` tied to the last accepted step
+    /// because a shorter retry can end before this rain starts.
     pub fn set(&mut self, (m, rain): (&Mesh, &Rain), grain: usize, from: i64, length: i64) {
         rain.mean(from, length, &mut self.mean);
         let (mean, stirs) = (&self.mean, &self.stirs);
         let out = (&mut self.falls[..], &mut self.flow[..]);
         each(grain, &self.every, out, |c, i, (falls, flow)| {
             falls[i] = mean[rain.column[c] as usize] * m.cell.plan[c];
-            let takes = m.faces_of(c).any(|k| stirs[m.cf[k] as usize]);
+            let takes = (self.first_step_dry_rain && falls[i] > 0.0)
+                || m.faces_of(c).any(|k| stirs[m.cf[k] as usize]);
             flow[i] = if takes { falls[i] } else { 0.0 };
         });
     }

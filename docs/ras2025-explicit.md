@@ -228,8 +228,29 @@ below were worked out from what HEC-RAS 2025 `0.1.0.5048-dev` does with made-up 
 a global step it marks the faces that can carry water: those of a cell that has an open face, that a
 boundary or a source touches, or that it rained on in the step before. Only cells with a marked face
 take the rain, and only marked faces move. So rain that starts on dry ground misses, for one global step,
-the cells away from the water. This program does the same, and gives what was missed as
+the cells away from the water. By default this program does the same and gives what was missed as
 `rain_not_taken_ft3`. A run that starts wet, or that had rain in the step before, misses none.
+
+**Rain on dry ground from the first step (opt-in).** To go beyond HEC-RAS 2025
+`0.1.0.5048-dev`, give both keys explicitly.
+
+```text
+fast-unsteady solve input.r2r.h5 --physics ras2025-explicit \
+    --allow-unqualified-feature physics.ras2025_explicit \
+    --allow-unqualified-feature physics.ras2025_explicit.first_step_dry_rain \
+    --out rain.h5
+```
+
+Every cell with a positive mean rain rate over the current global step takes that rain
+and activates its faces, even if the cell was dry. This applies to constant and gridded
+rain in each area, including rain that starts later in the run. Warm-up stays rain-free.
+The full volume goes into `rain_ft3` and `rain_not_taken_ft3` is zero. For example, on
+a dry 8,000 ft² cell, 54 in/hr for 8 seconds adds 80 ft³ in that step.
+
+The solve receipt lists the extra key in `unqualified_features_used`. The Mode 2 HDF
+group records it in `UnqualifiedFeaturesUsed`. The run remains non-regulatory.
+The extra key cannot authorize the physics by itself. With `--solver gpu`, an older
+CUDA library without this option refuses the request. It still runs the default scheme.
 
 **Overdrawn cells in rain.** A dry cell that takes no part of its own starts two levels over the
 coarsest one. Each attempt that overdraws it takes it down one level. At the coarsest level its own faces
