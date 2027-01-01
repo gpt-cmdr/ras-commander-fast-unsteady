@@ -552,6 +552,69 @@ pub fn classify(bundle: &Bundle) -> Result<Vec<Classified>, String> {
         .collect())
 }
 
+/// A form refusal stops model construction. In that case, check the other
+/// layouts and all readable culvert groups here so placement errors survive too.
+/// Keep experimental admissions separate from hard refusals.
+pub(crate) fn precheck(bundle: &Bundle) -> Result<Vec<(&'static str, String)>, String> {
+    let mut all = connections(bundle)?;
+    if all.iter().any(|c| !c.classified.is_qualified())
+        && let Ok(geometry) = crate::geometry::Geometry::from_bundle(bundle)
+        && let Ok(layouts) = crate::same_mesh_layout::SameMeshLayout::read_each(bundle, &geometry)
+    {
+        // Both readers select the same non-bridge rows in structure-table order.
+        for (connection, layout) in all.iter_mut().zip(layouts) {
+            let reasons = &mut connection.classified.disqualifiers;
+            match layout {
+                Err(why) => reasons.push(why),
+                Ok(layout) => reasons.extend(crate::same_mesh_culvert::Culvert::placement_errors(
+                    connection.groups.drain(..),
+                    &geometry.areas[layout.area],
+                    &layout,
+                )),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let results = all.iter().map(|c| {
+        if !c.classified.is_qualified() {
+            Err(c.classified.detail())
+        } else {
+            if !c.admitted_by_default() {
+                out.push((UNQUALIFIED_KEY, c.classified.detail()));
+            }
+            Ok(())
+        }
+    });
+    if let Err(why) = collect_reads("same-mesh connections", results) {
+        out.push((REFUSAL_KEY, why));
+    }
+    Ok(out)
+}
+
+/// Collect independent reads in table order. Keep the original detail for one refusal.
+pub(crate) fn collect_reads<T>(
+    kind: &str,
+    reads: impl ExactSizeIterator<Item = Result<T, String>>,
+) -> Result<Vec<T>, String> {
+    let total = reads.len();
+    let mut valid = Vec::with_capacity(total);
+    let mut failures = Vec::new();
+    for read in reads {
+        match read {
+            Ok(value) => valid.push(value),
+            Err(why) => failures.push(why),
+        }
+    }
+    match failures.len() {
+        0 => Ok(valid),
+        1 => Err(failures.pop().unwrap()),
+        count => Err(format!(
+            "{count} of {total} {kind} cannot run:\n- {}",
+            failures.join("\n- ")
+        )),
+    }
+}
+
 /// Whether the plan has a same-mesh connection, admitted or not.
 pub fn present(bundle: &Bundle) -> Result<bool, String> {
     Ok(!connections(bundle)?.is_empty())
@@ -604,6 +667,7 @@ pub fn has_only_ungated_connections(bundle: &Bundle) -> Result<bool, String> {
 /// One same-mesh connection as [`connections`] reads it.
 struct Connection {
     classified: Classified,
+    groups: Vec<fast_unsteady_fd1d::ConnectionCulvertGroup>,
     gated: bool,
     /// The form runs only with the opt-in, whatever [`default_admitted`] says for it.
     opt_in_only: bool,
@@ -1095,13 +1159,19 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
                 "the outlet rating curves are not readable: {error}"
             )),
         }
-        // Culvert groups beside an ungated crest: the barrel forms the 1D culvert implements.
-        if row.culvert_groups.is_some_and(|groups| groups > 0.0)
-            && row.gate_groups == Some(0.0)
-            && let Err(refusal) =
-                fast_unsteady_fd1d::ConnectionCulvertGroup::read_all(h, i, CHECK_GRAVITY)
-        {
-            reasons.push(refusal.detail);
+        let mut groups = Vec::new();
+        if row.culvert_groups.is_some_and(|groups| groups > 0.0) {
+            match fast_unsteady_fd1d::ConnectionCulvertGroup::read_each(h, i, CHECK_GRAVITY) {
+                Ok(read) => {
+                    for group in read {
+                        match group {
+                            Ok(group) => groups.push(group),
+                            Err(error) => reasons.push(error.detail),
+                        }
+                    }
+                }
+                Err(refusal) => reasons.push(refusal.detail),
+            }
         }
         let details = gates.details(i, |name| {
             let text = sidecar.get_or_insert_with(|| {
@@ -1178,6 +1248,7 @@ fn connections(bundle: &Bundle) -> Result<Vec<Connection>, String> {
         };
         out.push(Connection {
             classified,
+            groups,
             gated,
             opt_in_only,
             mismatch,
@@ -1343,6 +1414,7 @@ mod tests {
             )
         );
         let connection = Connection {
+            groups: Vec::new(),
             classified: c,
             gated: true,
             opt_in_only: true,
@@ -1401,6 +1473,20 @@ mod tests {
     }
 
     #[test]
+    fn independent_refusals_keep_the_single_detail_and_count_only_failures() {
+        let reads = [Ok(1), Err("North".to_string()), Ok(3)];
+        assert_eq!(
+            super::collect_reads("connections", reads.into_iter()).unwrap_err(),
+            "North"
+        );
+        let reads = [Err("North".into()), Ok(2), Err("South".into())];
+        assert_eq!(
+            super::collect_reads("connections", reads.into_iter()).unwrap_err(),
+            "2 of 3 connections cannot run:\n- North\n- South"
+        );
+    }
+
+    #[test]
     fn refusal_key_is_stable() {
         assert_eq!(REFUSAL_KEY, "geometry.same_mesh_connection");
         assert_eq!(UNQUALIFIED_KEY, "geometry.same_mesh_experimental");
@@ -1419,6 +1505,7 @@ mod tests {
         let both = [default_admitted(false), default_admitted(true)];
         assert_eq!(both, [true, true]);
         let connection = |gated, opt_in_only| Connection {
+            groups: Vec::new(),
             classified: classified(&qualified_row(), &[SLUICE], &dw_plan()),
             gated,
             opt_in_only,
@@ -1493,6 +1580,7 @@ mod tests {
         assert!(c.is_qualified(), "{:?}", c.disqualifiers);
         assert_eq!(c.key(), UNQUALIFIED_KEY);
         let connection = Connection {
+            groups: Vec::new(),
             classified: c,
             gated: true,
             opt_in_only: row.has_empty_rc_family(),
