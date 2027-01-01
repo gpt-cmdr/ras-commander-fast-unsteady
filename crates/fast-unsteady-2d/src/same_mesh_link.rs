@@ -145,7 +145,7 @@ impl SameMeshLink {
     }
 
     fn read_into(bundle: &Bundle, geometry: &mut Geometry) -> Result<Vec<Self>, String> {
-        let layouts = SameMeshLayout::read_all(bundle, geometry)?;
+        let layouts = SameMeshLayout::read_each(bundle, geometry)?;
         if layouts.is_empty() {
             return Ok(Vec::new());
         }
@@ -188,7 +188,6 @@ impl SameMeshLink {
         let [widths, heights, inverts, sluice, orifice, weir] = gate_fields;
         let (widths, heights, inverts) = (widths?, heights?, inverts?);
         let (sluice, orifice, weir) = (sluice?, orifice?, weir?);
-        let mut links = Vec::with_capacity(layouts.len());
 
         let switches = crate::rule_switches::switches();
         let zero_initial_weir_flow = switches.zero_initial_weir_flow;
@@ -215,7 +214,8 @@ impl SameMeshLink {
         } else {
             (Vec::new(), Vec::new())
         };
-        for layout in layouts {
+        let read = |layout: Result<SameMeshLayout, String>| {
+            let layout = layout?;
             let mut user_curve = None;
             let gate = match layout.gates.as_slice() {
                 [] => None,
@@ -320,7 +320,7 @@ impl SameMeshLink {
                 }
                 None => None,
             };
-            links.push(Self {
+            Ok(Self {
                 breach,
                 layout,
                 gate,
@@ -334,9 +334,16 @@ impl SameMeshLink {
                 extends_above_last_knot: false,
                 reads: Mutex::default(),
                 drowned: Mutex::default(),
-            });
-        }
-        Ok(links)
+            })
+        };
+        crate::same_mesh::collect_reads("same-mesh connections", layouts.into_iter().map(read))
+    }
+
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    pub(crate) fn culvert_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.culvert
+            .iter()
+            .flat_map(|c| c.warnings(&self.layout.name))
     }
 
     /// Opt in to reading stepped faces above their last knot. The row above the crest top then
@@ -709,21 +716,21 @@ impl SameMeshLink {
     }
 
     /// Whether the cell and segment water surfaces are reported at the stage the step started
-    /// from: a connection without a gate and with mesh overflow (BaldEagle N1, 7.0.2). With a
-    /// gate they are the stages of the step's last gate evaluation (`result_sample`); with
-    /// weir-equation overflow, see [`Self::reports_last_evaluation`].
+    /// from: mesh overflow without a gate or culvert (BaldEagle N1, 7.0.2).
     pub(crate) fn reports_step_start(&self) -> bool {
-        self.gate.is_none() && self.equation_overflow.is_none()
+        self.gate.is_none() && self.culvert.is_none() && self.equation_overflow.is_none()
     }
 
     /// Whether the cell and segment water surfaces are reported at the stage the structure was
     /// last evaluated at (the stage entering the step's last outer iteration): an ungated
-    /// connection with weir-equation overflow. On BaldEagle g03's levees (HEC-RAS 7.0.2) the
+    /// connection with culverts or weir-equation overflow. On derived BaldEagle p03 (6.6 and
+    /// 7.0.2), the reported water surface beside a barrel equals the evaluated group stage
+    /// even where it differs from the accepted mesh stage. On BaldEagle g03's levees (7.0.2) the
     /// reported head-water cells are within 0.0075 ft of the accepted state on every row but
     /// equal to it on only 255 of 432, and up to 1.8 ft from the step start (assumption: the
     /// last-evaluation stage is not written by native).
     pub(crate) fn reports_last_evaluation(&self) -> bool {
-        self.gate.is_none() && self.equation_overflow.is_some()
+        self.gate.is_none() && (self.culvert.is_some() || self.equation_overflow.is_some())
     }
 
     /// Whether the overflow follows the weir equation.
@@ -868,10 +875,11 @@ impl SameMeshLink {
         let mut gate_row = [0.0_f32; 6];
         let mut gate_flow = 0.0_f32;
         let [mut head_stage, mut tail_stage] = [f32::NAN; 2];
-        if self.equation_overflow.is_some() && self.gate.is_none() {
-            // The accepted stages of the cells either side of the face interval that holds the
-            // reported weir station (BaldEagle g03 levees and weir-equation Sayers Dam, with and
-            // without culverts, HEC-RAS 7.0.2: every row exact).
+        if let Some(culvert) = &self.culvert {
+            // The barrel tables can put both ends on one side of this interval.
+            [head_stage, tail_stage] = culvert.reference_levels(stage);
+        } else if self.equation_overflow.is_some() && self.gate.is_none() {
+            // Without a culvert the accepted stages come from the reference interval.
             let k = l.interval(self.equation_reference());
             head_stage = stage[l.headwater_cells[k]] as f32;
             tail_stage = stage[l.tailwater_cells[k]] as f32;
@@ -991,19 +999,7 @@ impl SameMeshLink {
             .map(|culvert| culvert.sample(used, taken_barrels, &mut segment_flows))
             .transpose()?;
         let outlet_flow = match culvert.as_deref() {
-            Some(rows @ [first, rest @ ..]) => {
-                // Beside mesh overflow the stages are those of the reference group, the one with
-                // the lowest invert. The earlier first-group rule came from Chippewa; the lowest
-                // group is an assumption carried over from the weir-equation reference of derived
-                // BaldEagle Sayers Dam (HEC-RAS 7.0.2). Beside weir-equation overflow they stay at
-                // the reference interval set above.
-                if self.equation_overflow.is_none() {
-                    let reference = self.culvert.as_ref().map_or(0, |c| c.reference_group);
-                    let row = rows.get(reference).unwrap_or(first);
-                    [head_stage, tail_stage] = [row[1], row[2]];
-                }
-                rest.iter().fold(first[0], |sum, group| sum + group[0])
-            }
+            Some([first, rest @ ..]) => rest.iter().fold(first[0], |sum, group| sum + group[0]),
             _ => gate_flow,
         };
         let culvert_flow = if self.culvert.is_some() {

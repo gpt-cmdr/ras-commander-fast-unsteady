@@ -188,6 +188,7 @@ pub(crate) fn parse_execution_sidecar(
     };
 
     let mut result = BTreeMap::new();
+    let mut reads = Vec::new();
     let mut i = section_start + 1;
     while i < lines.len() {
         let line = lines[i];
@@ -208,94 +209,105 @@ pub(crate) fn parse_execution_sidecar(
             i += 1;
             continue;
         }
-        let name = line
-            .get(64..)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("line {}: Conn header missing connection name", i + 1))?
-            .to_owned();
-        let kind = line.get(4..8).unwrap_or_default().trim();
-        let kind = kind
-            .parse::<i32>()
-            .map_err(|_| format!("{name}: invalid Conn type {kind:?} on line {}", i + 1))?;
-        i += 1;
-        match kind {
-            // bridge::read_centerline reads the mode-32 lists. Keep scanning through
-            // the bridge's nested XS roughness sections until the next record.
-            32 => continue,
-            6 => {}
-            other => return Err(format!("{name}: unsupported Conn type {other}")),
-        }
-
-        // Line +1: weir header (10 fixed 8-char fields, plus an optional 2nd line when field 7 is T).
-        let wer_line = *lines
-            .get(i)
-            .ok_or_else(|| format!("{name}: missing weir header line"))?;
-        i += 1;
-        if parse_fortran_bool(field8(wer_line, 6), &format!("{name} weir header"))? {
-            if i >= lines.len() {
-                return Err(format!("{name}: missing extended weir header line"));
-            }
+        // Resume at the next header even if a bad count led the reader into the
+        // next record. A single bad record keeps its original refusal.
+        let header = i;
+        let read = (|| {
+            let name = line
+                .get(64..)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("line {}: Conn header missing connection name", i + 1))?
+                .to_owned();
+            let kind = line.get(4..8).unwrap_or_default().trim();
+            let kind = kind
+                .parse::<i32>()
+                .map_err(|_| format!("{name}: invalid Conn type {kind:?} on line {}", i + 1))?;
             i += 1;
-        }
-
-        // Line +2: 20 fixed 8-char fields (first connection flags record).
-        let line2 = *lines
-            .get(i)
-            .ok_or_else(|| format!("{name}: missing connection flags line 1"))?;
-        i += 1;
-        let has_first_prof = parse_fortran_bool(field8(line2, 7), &format!("{name} line 2"))?;
-        if has_first_prof {
-            return Err(format!(
-                "{name}: unsupported optional first-profile block before connectivity in .x sidecar"
-            ));
-        }
-        let is_us_sa_or_2d = parse_fortran_bool(field8(line2, 18), &format!("{name} line 2"))?;
-        let us_sa_index = parse_fortran_i32(field8(line2, 19), &format!("{name} line 2"))?;
-
-        // Line +3: 13 fixed 8-char fields (second connection flags record).
-        let line3 = *lines
-            .get(i)
-            .ok_or_else(|| format!("{name}: missing connection flags line 2"))?;
-        i += 1;
-        let is_ds_sa_or_2d = parse_fortran_bool(field8(line3, 0), &format!("{name} line 3"))?;
-        let ds_sa_index = parse_fortran_i32(field8(line3, 1), &format!("{name} line 3"))?;
-        let override_hw = parse_fortran_usize(field8(line3, 7), &format!("{name} line 3"))?;
-        let override_tw = parse_fortran_usize(field8(line3, 8), &format!("{name} line 3"))?;
-        if override_hw != 0 || override_tw != 0 {
-            return Err(format!(
-                "{name}: override connectivity tables ({override_hw}, {override_tw}) are unsupported"
-            ));
-        }
-        let n_hw_fp = parse_fortran_usize(field8(line3, 10), &format!("{name} line 3"))?;
-        let n_tw_fp = parse_fortran_usize(field8(line3, 11), &format!("{name} line 3"))?;
-        let is_same_2d_area =
-            is_us_sa_or_2d && is_ds_sa_or_2d && us_sa_index > 0 && us_sa_index == ds_sa_index;
-
-        let headwater = read_fp_station_pairs(&lines, &mut i, n_hw_fp, &format!("{name} HW"))?;
-        if is_same_2d_area && n_hw_fp > 1 {
-            let skip = (n_hw_fp - 1).div_ceil(10);
-            if i + skip > lines.len() {
-                return Err(format!("{name}: missing HW internal face table"));
+            match kind {
+                // bridge::read_centerline reads the mode-32 lists. Keep scanning through
+                // the bridge's nested XS roughness sections until the next record.
+                32 => return Ok(()),
+                6 => {}
+                other => return Err(format!("{name}: unsupported Conn type {other}")),
             }
-            i += skip;
-        }
-        let tailwater = read_fp_station_pairs(&lines, &mut i, n_tw_fp, &format!("{name} TW"))?;
-        if is_same_2d_area && n_tw_fp > 1 {
-            let skip = (n_tw_fp - 1).div_ceil(10);
-            if i + skip > lines.len() {
-                return Err(format!("{name}: missing TW internal face table"));
+
+            // Line +1: weir header (10 fixed 8-char fields, plus an optional 2nd line when field 7 is T).
+            let wer_line = *lines
+                .get(i)
+                .ok_or_else(|| format!("{name}: missing weir header line"))?;
+            i += 1;
+            if parse_fortran_bool(field8(wer_line, 6), &format!("{name} weir header"))? {
+                if i >= lines.len() {
+                    return Err(format!("{name}: missing extended weir header line"));
+                }
+                i += 1;
             }
-            i += skip;
+
+            // Line +2: 20 fixed 8-char fields (first connection flags record).
+            let line2 = *lines
+                .get(i)
+                .ok_or_else(|| format!("{name}: missing connection flags line 1"))?;
+            i += 1;
+            let has_first_prof = parse_fortran_bool(field8(line2, 7), &format!("{name} line 2"))?;
+            if has_first_prof {
+                return Err(format!(
+                    "{name}: unsupported optional first-profile block before connectivity in .x sidecar"
+                ));
+            }
+            let is_us_sa_or_2d = parse_fortran_bool(field8(line2, 18), &format!("{name} line 2"))?;
+            let us_sa_index = parse_fortran_i32(field8(line2, 19), &format!("{name} line 2"))?;
+
+            // Line +3: 13 fixed 8-char fields (second connection flags record).
+            let line3 = *lines
+                .get(i)
+                .ok_or_else(|| format!("{name}: missing connection flags line 2"))?;
+            i += 1;
+            let is_ds_sa_or_2d = parse_fortran_bool(field8(line3, 0), &format!("{name} line 3"))?;
+            let ds_sa_index = parse_fortran_i32(field8(line3, 1), &format!("{name} line 3"))?;
+            let override_hw = parse_fortran_usize(field8(line3, 7), &format!("{name} line 3"))?;
+            let override_tw = parse_fortran_usize(field8(line3, 8), &format!("{name} line 3"))?;
+            if override_hw != 0 || override_tw != 0 {
+                return Err(format!(
+                    "{name}: override connectivity tables ({override_hw}, {override_tw}) are unsupported"
+                ));
+            }
+            let n_hw_fp = parse_fortran_usize(field8(line3, 10), &format!("{name} line 3"))?;
+            let n_tw_fp = parse_fortran_usize(field8(line3, 11), &format!("{name} line 3"))?;
+            let is_same_2d_area =
+                is_us_sa_or_2d && is_ds_sa_or_2d && us_sa_index > 0 && us_sa_index == ds_sa_index;
+
+            let headwater = read_fp_station_pairs(&lines, &mut i, n_hw_fp, &format!("{name} HW"))?;
+            if is_same_2d_area && n_hw_fp > 1 {
+                let skip = (n_hw_fp - 1).div_ceil(10);
+                if i + skip > lines.len() {
+                    return Err(format!("{name}: missing HW internal face table"));
+                }
+                i += skip;
+            }
+            let tailwater = read_fp_station_pairs(&lines, &mut i, n_tw_fp, &format!("{name} TW"))?;
+            if is_same_2d_area && n_tw_fp > 1 {
+                let skip = (n_tw_fp - 1).div_ceil(10);
+                if i + skip > lines.len() {
+                    return Err(format!("{name}: missing TW internal face table"));
+                }
+                i += skip;
+            }
+            result.insert(
+                name,
+                SideConnectivity {
+                    headwater,
+                    tailwater,
+                },
+            );
+            Ok(())
+        })();
+        if read.is_err() {
+            i = header + 1;
         }
-        result.insert(
-            name,
-            SideConnectivity {
-                headwater,
-                tailwater,
-            },
-        );
+        reads.push(read);
     }
+    crate::same_mesh::collect_reads("connection records", reads.into_iter())?;
     Ok(result)
 }
 
@@ -344,6 +356,17 @@ Section - Gate Data
                     .contains("Crossing: invalid Conn type")
             );
         }
+    }
+
+    #[test]
+    fn reports_each_bad_record_even_after_a_truncated_one() {
+        let text = format!(
+            "Section - Storage Area Connection Data\n{:<64}Upper\n{:<64}Lower\n",
+            "Conn   6", "Conn  17"
+        );
+        let why = parse_execution_sidecar(&text).unwrap_err();
+        assert!(why.contains("2 of 2 connection records"), "{why}");
+        assert!(why.contains("Upper") && why.contains("Lower"), "{why}");
     }
 
     #[test]
