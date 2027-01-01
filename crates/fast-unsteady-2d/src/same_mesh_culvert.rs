@@ -80,6 +80,15 @@ struct Placed {
 }
 
 impl Placed {
+    /// A single cell at both ends gives the barrel law equal stages, even below the inverts.
+    #[cfg(any(test, feature = "faer", feature = "mkl-link"))]
+    fn same_cell(&self) -> bool {
+        matches!(
+            self.openings.each_ref().map(|end| end.cells.as_slice()),
+            [[(head, _)], [(tail, _)]] if head == tail
+        )
+    }
+
     /// The 6.6 segment takes the last evaluation at the barrel station, once even
     /// for an opening over several cells. The group still reports the relaxed flow.
     fn report_segment(&self, rules: RuleSet, flow: &LevelCulvertFlow, segments: &mut [f32]) {
@@ -141,6 +150,76 @@ struct PlacedGroup {
     barrels: Vec<Placed>,
 }
 
+impl PlacedGroup {
+    fn new(
+        group: ConnectionCulvertGroup,
+        area: &FlowArea,
+        layout: &SameMeshLayout,
+    ) -> Result<Self, String> {
+        let (first, last) = (
+            layout.stations[0],
+            layout.stations[layout.stations.len() - 1],
+        );
+        // The opening tables locate the ends independently of the station's face.
+        // The inverts stay in barrel order, even when the two cells are reversed.
+        let inverts = group.inverts();
+        let mut barrels = Vec::with_capacity(group.stations.len());
+        for (&station, tables) in group.stations.iter().zip(&group.openings) {
+            if !(first..=last).contains(&station) {
+                return Err(format!(
+                    "{}: culvert group {:?} has a barrel at station {station} outside the \
+                     connection",
+                    layout.name, group.name
+                ));
+            }
+            let index = layout.interval(station);
+            let face = layout.faces[index];
+            let cells = [layout.headwater_cells[index], layout.tailwater_cells[index]];
+            let sides = [&layout.headwater_cells, &layout.tailwater_cells];
+            let openings: [Opening; 2] = std::array::from_fn(|side| Opening {
+                // A geometry without the table: the whole opening in the interval's cell.
+                cells: if tables[side].is_empty() {
+                    vec![(cells[side], 1.0)]
+                } else {
+                    tables[side].clone()
+                },
+                invert: inverts[side],
+            });
+            for opening in &openings {
+                if opening
+                    .cells
+                    .iter()
+                    .any(|(cell, _)| !sides.iter().any(|side| side.contains(cell)))
+                {
+                    return Err(format!(
+                        "{}: culvert group {:?} opens into a cell that is not beside the \
+                         connection",
+                        layout.name, group.name
+                    ));
+                }
+                if opening
+                    .cells
+                    .iter()
+                    .any(|&(cell, _)| area.mesh.cells[cell].minimum_elevation > opening.invert)
+                {
+                    return Err(format!(
+                        "{}: culvert group {:?} lies below its cells",
+                        layout.name, group.name
+                    ));
+                }
+            }
+            barrels.push(Placed {
+                interval: index,
+                face,
+                cells,
+                openings,
+                first_cell_is_headwater: area.mesh.faces[face].cells[0] == cells[0],
+            });
+        }
+        Ok(PlacedGroup { group, barrels })
+    }
+}
+
 /// Every culvert group of one connection.
 #[derive(Debug)]
 pub(crate) struct Culvert {
@@ -149,7 +228,7 @@ pub(crate) struct Culvert {
     start_overflow: Option<EquationOverflow>,
     pub(crate) reference_station: f32,
     /// The group [`Self::reference_station`] belongs to, in group order.
-    pub(crate) reference_group: usize,
+    reference_group: usize,
 }
 
 impl Culvert {
@@ -165,68 +244,16 @@ impl Culvert {
                 layout.name
             ));
         }
-        let read = ConnectionCulvertGroup::read_all(&bundle.h5, layout.structure, gravity)
+        let read = ConnectionCulvertGroup::read_each(&bundle.h5, layout.structure, gravity)
             .map_err(|error| format!("{}: {}", layout.name, error.detail))?;
-        let (first, last) = (
-            layout.stations[0],
-            layout.stations[layout.stations.len() - 1],
-        );
-        let mut groups = Vec::with_capacity(read.len());
-        for group in read {
-            // Each end of the barrel sits on its own cells: the headwater invert on the headwater
-            // cells, the tailwater invert on the tailwater cells.
-            let inverts = group.inverts();
-            let mut barrels = Vec::with_capacity(group.stations.len());
-            for (&station, tables) in group.stations.iter().zip(&group.openings) {
-                if !(first..=last).contains(&station) {
-                    return Err(format!(
-                        "{}: culvert group {:?} has a barrel at station {station} outside the \
-                         connection",
-                        layout.name, group.name
-                    ));
-                }
-                let index = layout.interval(station);
-                let face = layout.faces[index];
-                let cells = [layout.headwater_cells[index], layout.tailwater_cells[index]];
-                let sides = [&layout.headwater_cells, &layout.tailwater_cells];
-                let openings: [Opening; 2] = std::array::from_fn(|side| Opening {
-                    // A geometry without the table: the whole opening in the interval's cell.
-                    cells: if tables[side].is_empty() {
-                        vec![(cells[side], 1.0)]
-                    } else {
-                        tables[side].clone()
-                    },
-                    invert: inverts[side],
-                });
-                for (opening, side) in openings.iter().zip(sides) {
-                    if opening.cells.iter().any(|(cell, _)| !side.contains(cell)) {
-                        return Err(format!(
-                            "{}: culvert group {:?} opens into a cell that is not beside the \
-                             connection",
-                            layout.name, group.name
-                        ));
-                    }
-                    if opening
-                        .cells
-                        .iter()
-                        .any(|&(cell, _)| area.mesh.cells[cell].minimum_elevation > opening.invert)
-                    {
-                        return Err(format!(
-                            "{}: culvert group {:?} lies below its cells",
-                            layout.name, group.name
-                        ));
-                    }
-                }
-                barrels.push(Placed {
-                    interval: index,
-                    face,
-                    cells,
-                    openings,
-                    first_cell_is_headwater: area.mesh.faces[face].cells[0] == cells[0],
-                });
-            }
-            groups.push(PlacedGroup { group, barrels });
-        }
+        let groups = crate::same_mesh::collect_reads(
+            "culvert groups",
+            read.into_iter().map(|group| {
+                group
+                    .map_err(|error| format!("{}: {}", layout.name, error.detail))
+                    .and_then(|group| PlacedGroup::new(group, area, layout))
+            }),
+        )?;
         // The middle of the barrel stations of the group with the lowest invert (the first on a
         // tie): through derived BaldEagle Sayers Dam (HEC-RAS 7.0.2) 5115 ft for a 5100 and
         // 5130 ft pair at 592 ft, and 5400 ft for a one-barrel box at 594.9 ft below that pair at
@@ -240,6 +267,57 @@ impl Culvert {
             reference_station,
             reference_group,
         })
+    }
+
+    /// When a form error stops the plan before model construction, still check
+    /// the independently readable groups for placement errors.
+    pub(crate) fn placement_errors(
+        groups: impl Iterator<Item = ConnectionCulvertGroup>,
+        area: &FlowArea,
+        layout: &SameMeshLayout,
+    ) -> Vec<String> {
+        groups
+            .filter_map(|group| PlacedGroup::new(group, area, layout).err())
+            .collect()
+    }
+
+    /// One warning per affected group. A crossing barrel in that group still carries flow.
+    #[cfg(any(feature = "faer", feature = "mkl-link"))]
+    pub(crate) fn warnings<'a>(&'a self, connection: &'a str) -> impl Iterator<Item = String> + 'a {
+        self.groups.iter().filter_map(move |placed| {
+            let silent: Vec<_> = placed
+                .barrels
+                .iter()
+                .enumerate()
+                .filter(|(_, barrel)| barrel.same_cell())
+                .map(|(i, _)| (i + 1).to_string())
+                .collect();
+            let what = match silent.len() {
+                0 => return None,
+                1 => format!(
+                    "barrel {} begins and ends in the same cell, so it carries no water",
+                    silent[0]
+                ),
+                _ => format!(
+                    "barrels {} each begin and end in the same cell, so they carry no water",
+                    silent.join(", ")
+                ),
+            };
+            Some(format!(
+                "{connection}: culvert group {:?}: {what}",
+                placed.group.name
+            ))
+        })
+    }
+
+    /// With either overflow method, Structure Variables uses the first barrel of the
+    /// reference group at the accepted stages. Swapping a crossing and a same-cell
+    /// barrel on BaldEagle changes these stages without changing the group flow.
+    pub(crate) fn reference_levels(&self, stage: &[f64]) -> [f32; 2] {
+        self.groups[self.reference_group].barrels[0]
+            .openings
+            .each_ref()
+            .map(|end| end.stage(stage))
     }
 
     /// The group names and, per group, the headwater and tailwater cell of each barrel.
@@ -298,7 +376,7 @@ impl Culvert {
 
     /// Per group: `[flow, stage HW, stage TW, velocity HW, velocity TW]`. The flow is the sum of
     /// the barrel flows the step took (`taken`, as [`Self::transfers`] orders them; the evaluation
-    /// at `stage` before any step), the stages those of the first barrel's openings and the
+    /// at `stage` before any step), the stages those of the last barrel's openings and the
     /// velocities the group flow over one barrel's flow area.
     pub(crate) fn sample(
         &self,
@@ -318,7 +396,12 @@ impl Culvert {
                 barrel.report_segment(self.rules, &flow, segment_flows);
                 barrels.push((q, flow));
             }
-            let levels = placed.barrels[0]
+            // The group row keeps the last evaluation. A same-cell barrel
+            // contributes zero discharge but still supplies both stages here.
+            let levels = placed
+                .barrels
+                .last()
+                .expect("a checked group has barrels")
                 .openings
                 .each_ref()
                 .map(|end| end.stage(stage));
@@ -411,6 +494,33 @@ mod tests {
             openings: [end(heads, 615.6), end(tails, 602.7)],
             first_cell_is_headwater: true,
         }
+    }
+
+    #[test]
+    fn same_cell_is_per_barrel_and_the_face_keeps_its_two_sides() {
+        let stage = [0., 0., 0., 625., 621.];
+        for cell in [3, 4] {
+            let pipe = barrel(&[(cell, 4.)], &[(cell, 4.)]);
+            assert!(pipe.same_cell());
+            assert_eq!(pipe.cells, [3, 4]);
+            assert_eq!(
+                pipe.openings.each_ref().map(|end| end.stage(&stage)),
+                [stage[cell] as f32; 2]
+            );
+            let flux = pipe.transfers(&LevelCulvertFlow::default(), &stage);
+            assert_eq!(structure_flow(&flux), 0.);
+            assert_eq!(
+                flux[0].mode,
+                TransferMode::AddBetweenCells { cells: [cell; 2] }
+            );
+        }
+        let reversed = barrel(&[(4, 4.)], &[(3, 4.)]);
+        assert!(!reversed.same_cell());
+        assert_eq!(
+            reversed.openings.each_ref().map(|end| end.stage(&stage)),
+            [621., 625.]
+        );
+        assert!(!barrel(&[(3, 2.), (4, 2.)], &[(3, 4.)]).same_cell());
     }
 
     #[test]
