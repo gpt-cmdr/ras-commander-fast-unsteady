@@ -149,11 +149,13 @@ All seven refined intervals stayed local. On the single-thread faer run, the mea
 fraction was 13.45% and the whole-window relative mass error was 6.32 × 10⁻¹⁴. These are
 results for this synthetic case. The short-step run is a numerical reference only.
 
-The adaptive variant exercises both halving and doubling. With the option off and with
-a tolerance high enough to leave every cell unmarked, all 11 steps match the v0.7.2
-fingerprints for stages, discharges, clocks and outputs. The test repeats with per-cell
-curve numbers, abstraction, minimum infiltration rate and a mix of fully pervious and
-partly impervious cells.
+The fixed and adaptive tests run the disabled solver and the opted-in solver with a
+tolerance high enough to leave every cell unmarked. They compare the output bits directly
+within the same build. The adaptive test also compares stages and discharges after each
+of 11 steps, including halving and doubling, along with every computation timestamp.
+It repeats with per-cell curve numbers, abstraction, minimum infiltration rate and a mix
+of fully pervious and partly impervious cells. Numerical results can differ in the last
+bits across platforms.
 
 At the default tolerance both adaptive variants refined 9 of 10 intervals locally.
 Relative whole-run mass error was 4.81 × 10⁻¹⁴ without infiltration and 2.83 × 10⁻¹⁴ with
