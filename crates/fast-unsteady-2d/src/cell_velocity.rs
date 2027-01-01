@@ -130,14 +130,28 @@ pub fn append_cell_velocities(
     x: &mut Vec<f32>,
     y: &mut Vec<f32>,
 ) {
+    append_selected(mesh, face_velocity, face_area, Some(x), Some(y));
+}
+
+pub(crate) fn append_selected(
+    mesh: &Mesh,
+    face_velocity: &[f64],
+    face_area: &[f64],
+    mut x: Option<&mut Vec<f32>>,
+    mut y: Option<&mut Vec<f32>>,
+) {
     for cell in 0..mesh.cells.len() {
         let [vx, vy] = if cell < mesh.physical_cell_count && mesh.cell_faces(cell).len() >= 3 {
             cell_velocity_of(mesh, cell, face_velocity, face_area)
         } else {
             [0.0, 0.0]
         };
-        x.push(vx as f32);
-        y.push(vy as f32);
+        if let Some(x) = &mut x {
+            x.push(vx as f32);
+        }
+        if let Some(y) = &mut y {
+            y.push(vy as f32);
+        }
     }
 }
 

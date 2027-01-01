@@ -178,6 +178,7 @@ impl LateralCoupledModel {
                         None,
                         Default::default(),
                     );
+                    output.stream_slim(&area.name).map_err(Refusal::invalid)?;
                     computation_times.push(model.start);
                     transfers.push(flow_by_piece.clone());
                     let sections = if self.river.params.warmup_steps == 0 {
@@ -366,6 +367,7 @@ impl LateralCoupledModel {
                         );
                     }
                     if base {
+                        output.stream_slim(&area.name).map_err(Refusal::invalid)?;
                         transfers.push(flow_by_piece.clone());
                     }
                 }
