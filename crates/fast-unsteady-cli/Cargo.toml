@@ -50,13 +50,13 @@ rayon = "1.12"
 fast-unsteady-h5.workspace = true
 fast-unsteady-bundle.workspace = true
 fast-unsteady-results.workspace = true
-fast-unsteady-swe-mode2 = { package = "ras-commander-fast-unsteady-swe-mode2", version = "=0.7.1", path = "../fast-unsteady-swe-mode2" }
+fast-unsteady-swe-mode2 = { package = "ras-commander-fast-unsteady-swe-mode2", version = "=0.7.2-trial.e9cd9f04", path = "../fast-unsteady-swe-mode2" }
 fast-unsteady-fd1d.workspace = true
 fast-unsteady-fv1d.workspace = true
 fast-unsteady-linalg.workspace = true
 # No default features: the CLI features choose the 2D backends, so a default build keeps the
 # FD 1D configuration unchanged (2D plans are then refused with route.backend_unavailable).
-fast-unsteady-2d = { package = "ras-commander-fast-unsteady-2d", version = "=0.7.1", path = "../fast-unsteady-2d", default-features = false }
+fast-unsteady-2d = { package = "ras-commander-fast-unsteady-2d", version = "=0.7.2-trial.e9cd9f04", path = "../fast-unsteady-2d", default-features = false }
 fast-unsteady-gpu-dw-cuda = { workspace = true, optional = true }
 # Library name dss_core. Pure Rust, HEC-DSS 7 files without HEC's library.
 ras-commander-fast-dss-core = { version = "0.3", optional = true }
