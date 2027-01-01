@@ -4200,9 +4200,8 @@ impl AreaRun<'_> {
                     .filter(|t| t.group == group)
                     .copied()
                     .collect();
-                // A connection without a gate reports the stage its last step started from, unless
-                // that step moved water through a breach pipe; with no step at all (no warmup),
-                // the first row reports the initial state.
+                // A mesh crest without gates or culverts reports the step start unless a
+                // breach pipe moved water. With no step yet, use the initial state.
                 let report = if link.reports_step_start()
                     && !self.breaches[group].piping()
                     && !self.step_start_stage.is_empty()

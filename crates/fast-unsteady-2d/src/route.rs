@@ -1025,8 +1025,8 @@ pub fn precheck_with(bundle: &Bundle, admit: Admissions) -> Result<Vec<Refusal>,
     }
     // The dispatcher can admit the experimental form by `same_mesh::UNQUALIFIED_KEY`.
     // All other same-mesh forms are refused before model construction.
-    for connection in crate::same_mesh::classify(bundle)? {
-        out.push(refusal(connection.key(), connection.detail(), "P4"));
+    for (key, detail) in crate::same_mesh::precheck(bundle)? {
+        out.push(refusal(key, detail, "P4"));
     }
     // Mode-32 bridges inside one area: waived only by their own gate.
     for detail in crate::bridge::refusal_details(bundle)? {
@@ -4581,6 +4581,12 @@ fn run_engine(
             if truncated_hours.is_some() {
                 unqualified_used.push(crate::bench_window::TRUNCATED_WINDOW_KEY);
             }
+            warnings.extend(
+                model
+                    .same_mesh_links
+                    .iter()
+                    .flat_map(|link| link.culvert_warnings()),
+            );
             let drowned = model.drowned_weir_warnings();
             if !drowned.is_empty() {
                 unqualified_used.push(crate::same_mesh::UNQUALIFIED_KEY);

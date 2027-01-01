@@ -905,6 +905,18 @@ impl ConnectionCulvertGroup {
         structure: usize,
         gravity: f32,
     ) -> Result<Vec<Self>, Refusal> {
+        Self::read_each(h, structure, gravity)?
+            .into_iter()
+            .collect()
+    }
+
+    /// Keep independent group errors beside the groups that still need placement checks.
+    /// Shared table errors and a missing group count apply to the whole connection.
+    pub fn read_each(
+        h: &fast_unsteady_bundle::hdf::H5,
+        structure: usize,
+        gravity: f32,
+    ) -> Result<Vec<Result<Self, Refusal>>, Refusal> {
         let missing = |field: &str| Refusal::invalid(format!("missing connection culvert {field}"));
         let expected = h
             .compound_number(GEOMETRY, "Culvert Groups")?
@@ -929,12 +941,7 @@ impl ConnectionCulvertGroup {
             barrel_cells(h, "Upstream Cells")?,
             barrel_cells(h, "Downstream Cells")?,
         ];
-        let mut groups = Vec::new();
-        for (i, _) in ids
-            .iter()
-            .enumerate()
-            .filter(|&(_, &id)| id == structure as f64)
-        {
+        let read = |i: usize| {
             let number = |field: &str| -> Result<f32, Refusal> {
                 h.compound_f32(GROUPS, field)?
                     .get(i)
@@ -1042,14 +1049,20 @@ impl ConnectionCulvertGroup {
                 barrel.head_above_crown = true;
                 barrel
             });
-            groups.push(Self {
+            Ok(Self {
                 name,
                 stations,
                 openings: cells,
                 barrels,
                 flap,
-            });
-        }
+            })
+        };
+        let groups: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .filter(|&(_, &id)| id == structure as f64)
+            .map(|(i, _)| read(i))
+            .collect();
         if groups.is_empty() || expected != groups.len() as f64 {
             return Err(Refusal::invalid(
                 "wrong culvert group count for a connection",
