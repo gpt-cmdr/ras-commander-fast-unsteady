@@ -564,16 +564,39 @@ pub const INTERNAL_LINE_KEY: &str = "bc.2d_internal_line";
 
 /// Adds an internal boundary line `Mid` over the first two cells, with a steady flow of 5 cfs.
 pub fn internal_line(file: &mut File) {
+    internal_lines(file, &[("Mid", 5.0, 200.0)]);
+}
+
+/// Each line supplies a name, flow in cfs and surveyed length in feet.
+/// Its two cell intervals cover 200 ft, including in malformed test cases.
+pub fn internal_lines(file: &mut File, lines: &[(&str, f32, f32)]) {
     let float = |v: f32| v.to_le_bytes().to_vec();
     let int = |v: i32| v.to_le_bytes().to_vec();
     let attributes = "Geometry/Boundary Condition Lines/Attributes";
     file.datasets.retain(|d| d.name != attributes);
-    let rows = [("In", "External"), ("Out", "External"), ("Mid", "Internal")];
+    let row = |name: &str, kind: &str, length| {
+        vec![padded(name), padded(AREA), padded(kind), float(length)]
+    };
+    let mut rows = vec![row("In", "External", 200.0), row("Out", "External", 200.0)];
+    let mut cells = Vec::new();
+    for &(name, _, length) in lines {
+        let id = rows.len() as i32;
+        rows.push(row(name, "Internal", length));
+        for k in [0, 1] {
+            let station = 100.0 * k as f32;
+            cells.push(vec![
+                int(id),
+                int(k),
+                float(station),
+                float(station + 100.0),
+            ]);
+        }
+    }
     file.datasets.push(records(
         attributes,
         &["Name", "SA-2D", "Type"],
         &[("Length", F32)],
-        &rows.map(|(name, kind)| vec![padded(name), padded(AREA), padded(kind), float(200.0)]),
+        &rows,
     ));
     file.datasets.push(records(
         "Geometry/Boundary Condition Lines/Internal Cells",
@@ -584,25 +607,24 @@ pub fn internal_line(file: &mut File) {
             ("Station Start", F32),
             ("Station End", F32),
         ],
-        &[0, 1].map(|k| {
-            let station = 100.0 * k as f32;
-            vec![int(2), int(k), float(station), float(station + 100.0)]
-        }),
+        &cells,
     ));
-    file.datasets.push(f32_dataset(
-        &format!("{FLOWS}/2D: Mesh BCLine: Mid"),
-        &[2, 2],
-        &[0.0, 5.0, days(ROWS - 1), 5.0],
-        vec![
-            attr_str("2D Flow Area", AREA),
-            attr_str("BC Line", "Mid"),
-            attr_str("Check TW Stage", "False"),
-            attr_str("Data Type", "INST-VAL"),
-            attr_str("Interval", "Days"),
-            attr_str("Start Date", "31Dec2019 2400"),
-            attr_str("End Date", "01Jan2020 0200"),
-        ],
-    ));
+    for &(name, flow, _) in lines {
+        file.datasets.push(f32_dataset(
+            &format!("{FLOWS}/2D: Mesh BCLine: {name}"),
+            &[2, 2],
+            &[0.0, flow, days(ROWS - 1), flow],
+            vec![
+                attr_str("2D Flow Area", AREA),
+                attr_str("BC Line", name),
+                attr_str("Check TW Stage", "False"),
+                attr_str("Data Type", "INST-VAL"),
+                attr_str("Interval", "Days"),
+                attr_str("Start Date", "31Dec2019 2400"),
+                attr_str("End Date", "01Jan2020 0200"),
+            ],
+        ));
+    }
 }
 
 const SERIES: &str = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series";

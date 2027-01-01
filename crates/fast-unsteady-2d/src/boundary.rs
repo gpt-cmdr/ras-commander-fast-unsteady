@@ -244,10 +244,7 @@ impl InternalLine {
         }
         let covered: f32 = cells.iter().map(|cell| cell.fraction).sum();
         if cells.is_empty() || (covered - 1.0).abs() > 1e-4 {
-            return Err(format!(
-                "{INTERNAL_LINE_KEY}: internal line {line:?} of {area:?}: its cells cover \
-                 {covered} of its length"
-            ));
+            return Err(format!("its cells cover {covered} of its length"));
         }
         Ok(cells)
     }
@@ -341,6 +338,7 @@ pub(crate) fn read_with_reach(
     let mut assigned: Vec<BTreeSet<usize>> =
         geometry.areas.iter().map(|_| BTreeSet::new()).collect();
 
+    let mut internal_errors = Vec::new();
     let (groups, datasets) = bundle.h5.members(ROOT)?;
     if !datasets.is_empty() {
         return Err(format!("{ROOT}: unexpected datasets {datasets:?}"));
@@ -382,39 +380,48 @@ pub(crate) fn read_with_reach(
             if bundle.leaves_out(&path) {
                 continue;
             }
-            bundle.check_line_number(&path)?;
-            if text_attr(&attrs, "Check TW Stage").is_some_and(|v| v != "False") {
-                return Err(format!("{path}: tailwater check enabled"));
-            }
+            let check_line = || {
+                bundle.check_line_number(&path)?;
+                if text_attr(&attrs, "Check TW Stage").is_some_and(|v| v != "False") {
+                    return Err(format!("{path}: tailwater check enabled"));
+                }
+                Ok(())
+            };
             let (Some(Value::Ints(ids)), Some(Value::Floats(fractions))) =
                 (attrs.get("Face Indexes"), attrs.get("Face Fraction"))
             else {
                 if internal_line(bundle, area_name, line_name)? {
-                    if group == "Flow Hydrographs"
-                        && let Some(lines) = internal.as_deref_mut()
-                    {
-                        let mesh = &geometry.areas[index].mesh;
+                    // Keep checking the remaining lines even when this one cannot be read.
+                    let mut read = || {
+                        check_line()?;
+                        let Some(lines) = internal
+                            .as_deref_mut()
+                            .filter(|_| group == "Flow Hydrographs")
+                        else {
+                            return Err(format!("{group} (no perimeter faces)"));
+                        };
                         let series = read_hydrograph(bundle, &path, &attrs, start)?;
                         if series.has_negative_ordinate() {
-                            return Err(format!(
-                                "{INTERNAL_LINE_KEY}: a withdrawal on internal line \
-                                 {line_name:?} of {area_name:?} is not implemented"
-                            ));
+                            return Err("a withdrawal is not implemented".to_owned());
                         }
+                        let mesh = &geometry.areas[index].mesh;
                         lines[index].push(InternalLine {
                             name: line_name.to_owned(),
                             series,
                             cells: InternalLine::cells(bundle, mesh, area_name, line_name, &path)?,
                         });
-                        continue;
+                        Ok(())
+                    };
+                    if let Err(detail) = read() {
+                        internal_errors.push(format!(
+                            "internal line {line_name:?} of {area_name:?}: {detail}"
+                        ));
                     }
-                    return Err(format!(
-                        "{INTERNAL_LINE_KEY}: {group} on internal boundary-condition line \
-                         {line_name:?} of {area_name:?} (no perimeter faces)"
-                    ));
+                    continue;
                 }
                 return Err(format!("{path}: missing external face mapping"));
             };
+            check_line()?;
             if ids.is_empty() || ids.len() != fractions.len() {
                 return Err(format!("{path}: mismatched face indices and fractions"));
             }
@@ -469,6 +476,12 @@ pub(crate) fn read_with_reach(
                 faces,
             });
         }
+    }
+    if !internal_errors.is_empty() {
+        return Err(format!(
+            "{INTERNAL_LINE_KEY}: {}",
+            internal_errors.join("; ")
+        ));
     }
     constants::apply(&mut boundaries, internal)?;
     Ok(boundaries)

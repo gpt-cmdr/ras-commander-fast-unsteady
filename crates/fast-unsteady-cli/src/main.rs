@@ -1419,6 +1419,7 @@ fn plan_restart(
 /// The refused and supported feature keys of one capability report.
 fn hint_probe(caps: &CapabilityReport) -> opt_in_hints::Probe {
     opt_in_hints::Probe {
+        model_rejected: false,
         refused: caps
             .refusals()
             .map(|f| (f.key.clone(), f.detail.clone()))
@@ -1451,7 +1452,8 @@ fn admit(b: &Bundle, args: &mut Args) -> Result<(CapabilityReport, Option<Route>
     {
         args.select_small_mesh_solver(cells);
     }
-    let first = dispatch::assess(b, args.dispatch_options())?;
+    let initial = dispatch::assess(b, args.dispatch_options())?;
+    let first = (initial.report, initial.route);
     if args.qualified_only {
         return Ok(first);
     }
@@ -1470,35 +1472,27 @@ fn admit(b: &Bundle, args: &mut Args) -> Result<(CapabilityReport, Option<Route>
     let refused: Vec<String> = first.0.refusals().map(|f| f.key.clone()).collect();
     let mut last = None;
     let chosen = run_with_warning::choose(&candidates, &refused, |keys| {
-        let (caps, route) = dispatch::assess(b, args.dispatch_options_with(keys, false))?;
+        let trial = dispatch::assess(b, args.dispatch_options_with(keys, false))?;
+        let caps = &trial.report;
         let supported = caps.is_supported();
-        let named = hint_probe(&caps)
+        let named = hint_probe(caps)
             .supported
             .into_iter()
             .chain(caps.unqualified_features_used.iter().map(|&k| k.into()))
             .collect();
-        last = Some((caps, route));
+        last = Some(trial);
         Ok(run_with_warning::Trial { supported, named })
     });
     let keys = match chosen {
         Ok(Some(keys)) => keys,
         Ok(None) => {
-            // A warning-only bridge can reach the reader and fail there. Recheck
-            // just that gate so unrelated trial settings cannot change the refusal.
-            let bridge = Gate::Bridges2d.name();
-            if candidates.contains(&bridge)
-                && refused.iter().any(|k| k == bridge)
-                && refused
-                    .iter()
-                    .all(|k| k == bridge || dispatch::provisional_2d_key(k))
-                && let Ok((caps, None)) =
-                    dispatch::assess(b, args.dispatch_options_with(&[bridge], false))
-                && caps
-                    .refusals()
-                    .map(|f| f.key.as_str())
-                    .eq([fast_unsteady_2d::route::MODEL_REJECTED])
+            // The warning trial reached the model. Its refusal can have the same key
+            // as a precheck it passed, so use the origin of the refusal, not its key.
+            if let Some(trial) = last
+                && trial.model_rejection.is_some()
+                && initial.model_rejection.is_none()
             {
-                return Ok((caps, None));
+                return Ok((trial.report, None));
             }
             return Ok(first);
         }
@@ -1510,7 +1504,11 @@ fn admit(b: &Bundle, args: &mut Args) -> Result<(CapabilityReport, Option<Route>
             return Ok(first);
         }
     };
-    let (mut caps, route) = last.expect("the set was assessed");
+    let dispatch::Assessment {
+        report: mut caps,
+        route,
+        ..
+    } = last.expect("the set was assessed");
     for key in keys {
         caps.record_unqualified_feature_used(key);
         let known = run_with_warning::known(key, &plan).unwrap_or_default();
@@ -1674,13 +1672,19 @@ fn capability_hints(
         !args.allow_unqualified_ruleset,
         |keys, ruleset| {
             let options = args.dispatch_options_with(keys, ruleset);
-            let (mut caps, route) = dispatch::assess(b, options)?;
-            plan_restart(b, route, &mut caps, args.ic_oracle.as_deref(), options);
-            model_rejection = caps
-                .refusals()
-                .find(|f| f.key == fast_unsteady_2d::route::MODEL_REJECTED)
-                .cloned();
-            Ok(hint_probe(&caps))
+            let mut trial = dispatch::assess(b, options)?;
+            plan_restart(
+                b,
+                trial.route,
+                &mut trial.report,
+                args.ic_oracle.as_deref(),
+                options,
+            );
+            model_rejection = trial.model_rejection;
+            Ok(opt_in_hints::Probe {
+                model_rejected: model_rejection.is_some(),
+                ..hint_probe(&trial.report)
+            })
         },
     )?;
     let Some(mut hints) = hints else {
@@ -1697,11 +1701,11 @@ fn capability_hints(
     if let Some(rejection) = model_rejection {
         caps.features.retain(|f| {
             matches!(f.support, Support::Supported)
-                || !(dispatch::provisional_2d_key(&f.key) || hints.admits.contains_key(&f.key))
+                || !(dispatch::provisional_2d_key(&f.key)
+                    || hints.admits.contains_key(&f.key)
+                    || f.key == rejection.key)
         });
-        if !caps.refusals().any(|f| f.key == rejection.key) {
-            caps.features.push(rejection);
-        }
+        caps.features.push(rejection);
     } else if plan.two_d
         && caps
             .refusals()
