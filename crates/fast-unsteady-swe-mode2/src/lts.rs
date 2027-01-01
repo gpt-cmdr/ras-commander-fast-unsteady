@@ -46,6 +46,11 @@ pub const LEVELS_MAX: usize = 7;
 /// Stands for "no limit" on a cell's step.
 pub const NO_LIMIT: f64 = 1.0e30;
 
+/// At or below this fraction of the film volume (storage slope times film depth), use
+/// the empty-cell step limit. A donor can retain roundoff while its faces still carry
+/// outflow, which would otherwise collapse the base step. Keep in sync with CUDA BodyLimit.
+pub(crate) const DRY_FILM_FRACTION: f64 = 1.0e-6;
+
 /// How the levels are chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stepping {

@@ -18,7 +18,7 @@
 //! neighbourhoods that touch: both conserve the cluster's volume, so the blend does.
 
 use crate::kernels::cell_inverse;
-use crate::lts::NO_LIMIT;
+use crate::lts::{DRY_FILM_FRACTION, NO_LIMIT};
 use crate::mesh::Mesh;
 use crate::proved::donor::SHAVE;
 use crate::quarantine::Mode2Error;
@@ -172,7 +172,7 @@ impl Clusters {
                 }
             }
             let mut rate = (g * area / (slope + slope)).sqrt();
-            if vol > 0.0 {
+            if vol > DRY_FILM_FRACTION * slope * film {
                 rate += out / (vol + slope * film);
             }
             if rate > 0.0 { 1.0 / rate } else { NO_LIMIT }
@@ -361,5 +361,43 @@ impl Clusters {
             start[i] = [vol[c], slope[c]];
         }
         cut
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Clusters, DrdConfig, Topology};
+
+    #[test]
+    fn dry_film_uses_the_neighbourhood_storage_slope() {
+        // Cells 0 and 1 step together, with outflow from 1 to 2.
+        let topo = Topology {
+            ptr: &[0, 1, 3, 4],
+            list: &[0, 1, 2, 3],
+            ca: &[0, 1],
+            cb: &[1, 2],
+            updated: &[true; 3],
+        };
+        let (g, film, out) = (32.2_f64, 0.01, 100.0);
+        let limit = |vol| {
+            let choice = Clusters::choose(
+                &topo,
+                (g, film),
+                DrdConfig { cells: 1 },
+                &[0.0001, 1.0, 1.0],
+                |_, _| Ok((vec![[0.0, 2.0], [vol, 2.0]], vec![[0.0, 0.0], [1.0, out]])),
+            )
+            .unwrap();
+            choice.limits[0].1
+        };
+        let slope = 2.0 + 2.0;
+        let wave = (g / (slope + slope)).sqrt();
+        let cutoff = 1.0e-6 * slope * film;
+        for vol in [1.0e-14, cutoff] {
+            assert_eq!(limit(vol), 1.0 / wave);
+        }
+        for vol in [2.0 * cutoff, 4.0] {
+            assert_eq!(limit(vol), 1.0 / (wave + out / (vol + slope * film)));
+        }
     }
 }
