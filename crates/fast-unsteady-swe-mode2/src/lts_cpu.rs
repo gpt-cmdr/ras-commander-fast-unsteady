@@ -10,8 +10,8 @@ use crate::config::State;
 use crate::drd::Clusters;
 use crate::kernels::{RMIN, bed_limited, cbrt_det, cell_forward, cell_inverse, face_friction};
 use crate::lts::{
-    Census, Eddy, Exact, LEVELS_MAX, Look, LtsBackend, LtsConfig, LtsDriver, NO_LIMIT, Plan,
-    Stepping, Tallies, boundary_slots, level_at,
+    Census, DRY_FILM_FRACTION, Eddy, Exact, LEVELS_MAX, Look, LtsBackend, LtsConfig, LtsDriver,
+    NO_LIMIT, Plan, Stepping, Tallies, boundary_slots, level_at,
 };
 use crate::mesh::{FaceTable, Mesh};
 use crate::proved::{donor, ktab};
@@ -323,7 +323,7 @@ fn step_limit(
         return [NO_LIMIT, at_work];
     }
     let mut rate = (g * sum / (slope + slope)).sqrt();
-    if vol > 0.0 {
+    if vol > DRY_FILM_FRACTION * slope * film {
         rate += out / (vol + slope * film);
         if visc.is_some() {
             rate += (mix + mix) / (vol + slope * film);
@@ -1200,5 +1200,37 @@ impl LtsBackend for LtsCpu {
             limited: self.limited,
             drd_cut: self.drd_cut,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_limit;
+    use crate::analytic::{GridSpec, grid};
+
+    #[test]
+    fn dry_film_keeps_only_the_wave_rate() {
+        let (g, slope, film) = (32.2_f64, 4.0, 0.01);
+        let mesh = grid(&GridSpec::flat_strip(2, 2.0, 2.0, 0.0, g)).unwrap();
+        let (out, mix) = (400.0, 100.0);
+        let wave = (g / (slope + slope)).sqrt();
+        let cutoff = 1.0e-6 * slope * film;
+        let cond = [[1.0, out]];
+        let viscosity = [mix];
+        for visc in [None, Some(viscosity.as_slice())] {
+            let limit = |vol| step_limit(&mesh, g, film, vol, slope, &cond, visc, &[1], 0)[0];
+            for vol in [0.0, 1.0e-14, cutoff] {
+                assert_eq!(limit(vol), 1.0 / wave, "volume {vol:e}");
+            }
+            for vol in [2.0 * cutoff, 4.0] {
+                let storage = vol + slope * film;
+                let diffusion = if visc.is_some() {
+                    2.0 * mix / storage
+                } else {
+                    0.0
+                };
+                assert_eq!(limit(vol), 1.0 / (wave + out / storage + diffusion));
+            }
+        }
     }
 }

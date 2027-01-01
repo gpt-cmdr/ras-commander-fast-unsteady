@@ -375,6 +375,33 @@ fn hostile_steps_lose_no_volume_and_leave_none_below_zero() {
     }
 }
 
+#[test]
+fn dry_film_after_drainage_does_not_hold_back_the_next_period() {
+    let g = 32.2;
+    let mesh = Arc::new(grid(&GridSpec::flat_strip(2, 1.0, 1.0, 0.0, g)).unwrap());
+    let st = State::from_stage(&mesh, &[0.001, 1.0], &[10.0], None).unwrap();
+    let initial = exact_volume(&mesh, &st.vol);
+    let mut cfg = LtsConfig::new(g);
+    cfg.l_max = 1;
+    let mut d = LtsOnCpu.launch(&token(), mesh.clone(), cfg, &[st]).unwrap();
+
+    // The donor limiter drains the shallow cell while the face still carries outflow.
+    d.set_window(0, 200, &[], &[], &[0.0; 2]).unwrap();
+    d.march().unwrap();
+    let drained = d.state(0).unwrap();
+    let cutoff = 1.0e-6 * drained.s_area[0] * d.config().film;
+    assert!(drained.vol[0] > 0.0 && drained.vol[0] < cutoff);
+    assert!(drained.u[0] > 0.0);
+
+    let before = d.totals(0).periods;
+    d.set_window(0, 62_500, &[], &[], &[0.0; 2]).unwrap();
+    d.march().unwrap();
+    assert_eq!(d.reached(0), 0.0625);
+    let final_volume = exact_volume(&mesh, &d.state(0).unwrap().vol);
+    assert!((final_volume - initial).abs() / initial < 1.0e-14);
+    assert_eq!(d.totals(0).periods - before, 1);
+}
+
 /// A channel fed by an imposed cell at one end and drained at the other: what is in the cells is
 /// what came in through the edges and from the sky.
 #[test]
