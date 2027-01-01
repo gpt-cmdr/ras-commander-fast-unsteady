@@ -72,6 +72,9 @@ pub struct GpuAmgOptions {
     pub max_vram_mb: Option<usize>,
 }
 
+/// Default minimum matrix dimension for hybrid GPU dispatch; smaller systems delegate to CPU AMG.
+pub const DEFAULT_MIN_N: usize = 4096;
+
 impl Default for GpuAmgOptions {
     fn default() -> Self {
         Self {
@@ -79,7 +82,7 @@ impl Default for GpuAmgOptions {
             // Stiff pressure systems can exhaust 100 iterations before
             // the adaptive cycle even reaches its default switch at 160.
             max_iters: 1000,
-            min_n: 4096,
+            min_n: DEFAULT_MIN_N,
             device_id: 0,
             cycle_mode: CYCLE_ADAPTIVE,
             precision: GpuPrecision::default(),
@@ -232,6 +235,8 @@ pub struct GpuAmgStats {
     /// AMG solver. A GPU failure is an error and ends the solve; it never falls back to the CPU,
     /// so this counts delegations only.
     pub cpu_delegated_solves: u64,
+    /// Largest matrix dimension (`n`) delegated to CPU AMG (`0` when no solve was delegated).
+    pub max_delegated_n: u64,
     pub total_iters: u64,
     pub gpu_solve_s: f64,
     /// Sum of plugin setup/refresh times over the GPU solves.
@@ -254,6 +259,7 @@ static STAT_SOLVES: AtomicU64 = AtomicU64::new(0);
 static STAT_DIAG_REFRESHES: AtomicU64 = AtomicU64::new(0);
 static STAT_GALERKIN_REFRESHES: AtomicU64 = AtomicU64::new(0);
 static STAT_CPU_DELEGATED: AtomicU64 = AtomicU64::new(0);
+static STAT_MAX_DELEGATED_N: AtomicU64 = AtomicU64::new(0);
 static STAT_TOTAL_ITERS: AtomicU64 = AtomicU64::new(0);
 static STAT_GPU_SOLVE_NS: AtomicU64 = AtomicU64::new(0);
 static STAT_GPU_SETUP_NS: AtomicU64 = AtomicU64::new(0);
@@ -316,8 +322,9 @@ fn record_gpu_solve(info: &CudaSolveInfo, hierarchy: Option<CudaHierarchyStats>)
     *STAT_HIERARCHY.lock().unwrap() = (info.num_levels, coarsest_n, info.operator_complexity);
 }
 
-fn record_cpu_delegated() {
+fn record_cpu_delegated(n: usize) {
     STAT_CPU_DELEGATED.fetch_add(1, Ordering::Relaxed);
+    STAT_MAX_DELEGATED_N.fetch_max(n as u64, Ordering::Relaxed);
 }
 
 /// Snapshot process-wide GPU AMG statistics.
@@ -346,6 +353,7 @@ pub fn stats() -> GpuAmgStats {
         diag_refreshes: STAT_DIAG_REFRESHES.load(Ordering::Relaxed),
         galerkin_refreshes: STAT_GALERKIN_REFRESHES.load(Ordering::Relaxed),
         cpu_delegated_solves: STAT_CPU_DELEGATED.load(Ordering::Relaxed),
+        max_delegated_n: STAT_MAX_DELEGATED_N.load(Ordering::Relaxed),
         total_iters: STAT_TOTAL_ITERS.load(Ordering::Relaxed),
         gpu_solve_s: STAT_GPU_SOLVE_NS.load(Ordering::Relaxed) as f64 * 1e-9,
         gpu_setup_s: STAT_GPU_SETUP_NS.load(Ordering::Relaxed) as f64 * 1e-9,
@@ -713,7 +721,7 @@ impl LinearSolver for GpuAmgSpdSolver {
         match &mut self.backend {
             ActiveBackend::None => Err(SolverError::OutOfOrder("solve before analyze")),
             ActiveBackend::Cpu(cpu) => {
-                record_cpu_delegated();
+                record_cpu_delegated(self.analyzed_n);
                 cpu.solve(rhs, x)
             }
             ActiveBackend::Gpu {
@@ -761,7 +769,7 @@ impl LinearSolver for GpuAmgSpdSolver {
         match &mut self.backend {
             ActiveBackend::None => Err(SolverError::OutOfOrder("factor_solve before analyze")),
             ActiveBackend::Cpu(cpu) => {
-                record_cpu_delegated();
+                record_cpu_delegated(self.analyzed_n);
                 cpu.factor_solve(matrix, rhs, x)
             }
             ActiveBackend::Gpu {
@@ -1304,5 +1312,31 @@ mod tests {
             }
             Err(other) => panic!("unexpected error on GPU path: {other}"),
         }
+    }
+
+    #[test]
+    fn small_system_delegation_records_max_delegated_n() {
+        let (mat, rhs, x_true) = synthetic_2d_spd(5, 5);
+        let n = mat.pattern.n;
+        let before = stats();
+        let mut solver = GpuAmgSpdSolver::with_vram_request(
+            GpuAmgOptions {
+                min_n: n + 100,
+                ..GpuAmgOptions::default()
+            },
+            None,
+        );
+        solver.analyze(&mat.pattern).unwrap();
+        let mut x = vec![0.0; n];
+        solver.factor_solve(&mat, &rhs, &mut x).unwrap();
+        let err = x
+            .iter()
+            .zip(&x_true)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(err < 1e-8, "delegated solve err={err}");
+        let after = stats();
+        assert!(after.cpu_delegated_solves > before.cpu_delegated_solves);
+        assert!(after.max_delegated_n >= n as u64, "{after:?}");
     }
 }
