@@ -3,6 +3,8 @@
 pub(crate) mod adaptive_run;
 mod connections;
 pub(crate) mod direct;
+#[path = "dw_substep.rs"]
+pub mod dw_substep;
 pub(crate) mod exchange;
 #[cfg_attr(not(any(feature = "faer", feature = "mkl-link")), allow(dead_code))]
 pub(crate) mod fv_lateral;
@@ -170,6 +172,7 @@ pub struct Model {
     pub(crate) unverified_first_row: bool,
     /// Opt-in: dry cells count in the volume test of a step (`crate::dw::STRICT_VOLUME_ENV`).
     pub(crate) strict_volume: bool,
+    pub(crate) substep: Option<dw_substep::Config>,
     /// Threads of the diffusion-wave hydraulic loops in a Courant-stepping run, the calling
     /// thread included (1: serial). Results do not depend on it.
     pub(crate) hydraulic_threads: usize,
@@ -470,6 +473,7 @@ pub struct AreaOutput {
     pub(crate) dropped: [bool; BaseSeries::ALL.len()],
     /// The steps that did not converge at first ([`crate::pieces`]).
     pub redone: crate::pieces::RedoneSteps,
+    pub substep: Option<dw_substep::Stats>,
     /// The state being recorded ends a later piece of its interval than the first.
     pub(crate) later_piece: bool,
 }
@@ -891,6 +895,7 @@ impl AreaOutput {
             streamed: [None; BaseSeries::ALL.len()],
             dropped: [false; BaseSeries::ALL.len()],
             redone: Default::default(),
+            substep: None,
             later_piece: false,
         }
     }
@@ -2452,6 +2457,7 @@ impl Model {
             write_warmup,
             unverified_first_row: false,
             strict_volume: false,
+            substep: None,
             hydraulic_threads: 1,
             native_courant,
             calibration,
@@ -2665,6 +2671,12 @@ impl Model {
         workers: Option<Arc<rayon::ThreadPool>>,
     ) -> Result<Output, String> {
         // The loop counts in ticks of the computation interval's clock, seconds for a whole one.
+        if self.substep.is_some() {
+            self.check_substep()?;
+            if options.courant.is_some() || options.rainfall.is_some() {
+                return Err("local refinement requires the fixed plan clock and plan rain".into());
+            }
+        }
         let clock = self.base_step;
         let hydrograph_due =
             |time| hydrograph_seconds.is_some_and(|interval| time % clock.ticks_in(interval) == 0);
@@ -2729,6 +2741,10 @@ impl Model {
             Some(geometry) => Some(regions::RegionRun::new(geometry, &mut runs)),
             None => None,
         };
+        let mut refinement = self.substep.map(dw_substep::Refiner::new);
+        if refinement.is_some() {
+            runs[0].output.substep = Some(Default::default());
+        }
         let mut time = 0;
         // Native's fixed-step clock in hours (the rain interpolation time).
         let mut rain_hours = 0.0_f64;
@@ -2742,7 +2758,7 @@ impl Model {
             self.redo_halvings
         };
         for run in &mut runs {
-            run.redoes = redo_halvings > 0;
+            run.redoes = redo_halvings > 0 || refinement.is_some();
         }
         let mut step_seconds = Vec::with_capacity(times.len());
         let mut computation_times = vec![self.start];
@@ -2774,9 +2790,9 @@ impl Model {
                 loop {
                     let next = time + step;
                     let span = pieces.span(clock.at(time), clock.at(next), clock.at(step));
-                    let start = pieces
-                        .may_split()
+                    let start = (pieces.may_split() || refinement.is_some())
                         .then(|| runs.iter().map(AreaRun::before_step).collect::<Vec<_>>());
+                    let mut refined = false;
                     let mut maximum_courant: f64 = 0.0;
                     let connection_flows = connections.trial(&runs, span.end, span.seconds)?;
                     let mut accepted_states = Vec::with_capacity(runs.len());
@@ -2808,7 +2824,17 @@ impl Model {
                             }
                         }
                         let flows = connection_flows.face_flows(i);
-                        let state = area.advance(span.end, span.seconds, None, flows)?;
+                        let mut state = area.advance(span.end, span.seconds, None, flows)?;
+                        if let Some(refiner) = &mut refinement {
+                            refined = refiner.refine(
+                                self,
+                                area,
+                                &mut state,
+                                span,
+                                rain_hours,
+                                start.as_ref().and_then(|s| s[i].rain.as_ref()),
+                            )?;
+                        }
                         if options.courant.is_some() {
                             maximum_courant = maximum_courant.max(
                                 area.forcing
@@ -2855,7 +2881,7 @@ impl Model {
                     );
                     let p_accept = crate::prof::phase("model.accept");
                     for (run, state) in runs.iter_mut().zip(accepted_states) {
-                        if run.output.summary.is_some() || run.balance.is_some() {
+                        if !refined && (run.output.summary.is_some() || run.balance.is_some()) {
                             run.volume.accept(
                                 &run.forcing,
                                 &run.state,
@@ -5736,6 +5762,7 @@ pub(crate) mod tests {
             write_warmup: false,
             unverified_first_row: false,
             strict_volume: false,
+            substep: None,
             hydraulic_threads: 1,
             native_courant: None,
             calibration: None,
@@ -5842,6 +5869,7 @@ pub(crate) mod tests {
             write_warmup: false,
             unverified_first_row: false,
             strict_volume: false,
+            substep: None,
             hydraulic_threads: 1,
             native_courant: None,
             calibration: None,

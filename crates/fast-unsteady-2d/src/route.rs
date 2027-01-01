@@ -2237,7 +2237,8 @@ pub const UNQUALIFIED_STRICT_VOLUME: &str = "solver.strict_volume";
 /// The refusal key of a plan or a setting that [`probe`] cannot take steps of.
 pub const PROBE_ROUTE_KEY: &str = "run.probe_unsupported";
 /// The keys that open an error of [`refuse_diagnostics`] or [`probe`].
-pub const DIAGNOSTIC_KEYS: [&str; 5] = [
+pub const DIAGNOSTIC_KEYS: [&str; 6] = [
+    crate::dw_substep::KEY,
     UNQUALIFIED_STRICT_VOLUME,
     crate::volume_balance::VOLUME_BALANCE_KEY,
     crate::step_stats::PROBE_SETTING_KEY,
@@ -3356,6 +3357,18 @@ pub fn planned_resident_refusal(
     }))
 }
 
+/// Fail closed on the same model the dispatcher built, before any output.
+pub fn planned_substep(bundle: &Bundle) -> Result<(), String> {
+    ROUTED_MODEL.with(|slot| {
+        let borrow = slot.borrow();
+        let (_, model) = borrow
+            .as_ref()
+            .filter(|(id, _)| *id == bundle.instance())
+            .ok_or("local refinement requires a routed standalone diffusion-wave model")?;
+        model.check_substep()
+    })
+}
+
 /// The model `build` read for this bundle, if any (taken: each is used once).
 #[cfg(any(feature = "faer", feature = "mkl-link"))]
 fn take_model(bundle: &Bundle) -> Option<Model> {
@@ -3614,6 +3627,7 @@ pub struct Solved {
     /// The steps that did not converge at first; `None` on a 1D-2D coupled route, which always
     /// accepts them as HEC-RAS does.
     pub redone: Option<crate::RedoneSteps>,
+    pub substep: Option<(crate::dw_substep::Config, crate::dw_substep::Stats)>,
 }
 
 /// The line-stage warnings of every 2D area of a run.
@@ -3920,6 +3934,8 @@ pub struct Switches {
     pub amg_swe: bool,
     /// Test the volume residual of the dry cells too ([`UNQUALIFIED_STRICT_VOLUME`]).
     pub strict_volume: bool,
+    /// Experimental local time refinement. Only an explicit grant sets it.
+    pub dw_local_substep: bool,
     /// The physics to solve. In the library the switch is itself the request; the command line
     /// asks for the mode's opt-in key as well.
     pub physics: PhysicsMode,
@@ -3948,6 +3964,14 @@ pub fn refuse_diagnostics(
     switches: &Switches,
 ) -> Result<(), String> {
     crate::step_stats::refuse_probe_settings()?;
+    if switches.dw_local_substep
+        && (engine != Engine::DiffusionWave || backend.is_amg() || switches.follows_ras_exactly())
+    {
+        return Err(format!(
+            "{}: requires standalone CPU direct diffusion wave without --follow-ras-exactly",
+            crate::dw_substep::KEY
+        ));
+    }
     if crate::dw::strict_volume(switches.strict_volume)? {
         let other = if engine != Engine::DiffusionWave {
             Some(engine.name())
@@ -4336,6 +4360,16 @@ fn run_engine(
             model.set_dw_opt_ins(dw_opt_ins);
             model.unverified_first_row = switches.unverified_first_row;
             model.strict_volume = switches.strict_volume;
+            if switches.dw_local_substep {
+                model.check_substep()?;
+                if corrections.drying_cell_mass {
+                    return Err(format!(
+                        "{}: incompatible drying correction",
+                        crate::dw_substep::KEY
+                    ));
+                }
+                model.substep = Some(crate::dw_substep::Config::from_env()?);
+            }
             model.redo_halvings = crate::pieces::halvings(switches.follows_ras_exactly());
             let cells = model.geometry.areas.iter();
             let cells = cells.map(|area| area.mesh.physical_cell_count).sum();
@@ -4383,6 +4417,10 @@ fn run_engine(
             };
             let mut unqualified_used = Vec::new();
             unqualified_used.extend(jacobi.then_some(UNQUALIFIED_CPU_JACOBI));
+            let mut substep = None;
+            if switches.dw_local_substep {
+                unqualified_used.push(crate::dw_substep::KEY);
+            }
             if switches.strict_volume {
                 unqualified_used.push(UNQUALIFIED_STRICT_VOLUME);
             }
@@ -4577,6 +4615,7 @@ fn run_engine(
                     dss.hydrograph_seconds,
                     threads,
                 )?;
+                substep = model.substep.zip(output.areas[0].substep);
                 let run_s = start.elapsed().as_secs_f64();
                 let restart_output = writer.map(|writer| {
                     writer.finish(bundle, &model, &output.areas[0].restart_checkpoints)
@@ -4624,6 +4663,7 @@ fn run_engine(
                 truncated_hours,
                 envelopes,
                 redone,
+                substep,
                 ..Solved::default()
             }
             .into())

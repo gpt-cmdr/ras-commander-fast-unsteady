@@ -31,6 +31,7 @@ nav:
       - Argmin-Threshold L2 Rule: argmin-threshold-rule.md
       - Settled-Cell Parity: settled-parity.md
       - Steps That Do Not Converge: converged-steps.md
+      - Experimental Local Time Refinement: dw-local-substepping.md
       - Q019 L1 Gate: q019-l1-gate.md
       - Intel libm Parity: libm.md
       - Volume Balance: volume-balance.md

@@ -223,6 +223,7 @@ fn gate_stance(gate: Gate, plan: &Plan) -> Stance {
 fn feature_stance(key: &str, plan: &Plan) -> Stance {
     use Stance::{Choice, Run};
     match key {
+        fast_unsteady_2d::dw_substep::KEY => stop(fast_unsteady_2d::dw_substep::DIFFERENCE),
         route::UNQUALIFIED_RAIN if plan.swe_elm => Run(FEW_MODELS),
         route::UNQUALIFIED_RAIN
         | route::UNQUALIFIED_ADAPTIVE

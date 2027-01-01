@@ -317,10 +317,13 @@ USAGE:
       bc.2d_precipitation_hydrograph, ic.2d_startup_mode, restart.write_time_name,
       plan.weir_submergence_decay_exponent, geometry.same_mesh_crest_above_last_knot,
       solver.gpu_dw_vram, solver.gpu_swe, solver.amg_swe_elm, solver.faer_fv_stage,
-      solver.fenchel_gate, solver.strict_volume,
+      solver.fenchel_gate, solver.strict_volume, solver.dw_local_substep,
       run.slab_checkpoint, plan.2d_advanced_convergence, event.wind, physics.swe_hll_tsg,
       physics.swe_sx, physics.ras2025_explicit; what a plan does without its key is in
       docs/known-gaps.md.
+      solver.dw_local_substep is experimental, NOT HEC-RAS parity. With the explicit key,
+      FAST_UNSTEADY_DW_LOCAL_TOL_FT (0.003), FAST_UNSTEADY_DW_LOCAL_M (8) and
+      FAST_UNSTEADY_DW_LOCAL_RINGS (2) tune fixed-step standalone DW refinement.
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
       native-layout Results tree. --solver picks the sparse linear solver for FV 1D, 2D, and
@@ -805,6 +808,9 @@ impl Args {
             allow_fenchel: has(dispatch::FENCHEL_KEY),
             allow_amg_swe: has(fast_unsteady_2d::route::UNQUALIFIED_AMG_SWE),
             allow_faer_fv_stage: has(dispatch::FAER_FV_STAGE),
+            // A search for plan admissions must never select a different time integrator.
+            dw_local_substep: self.allows(fast_unsteady_2d::dw_substep::KEY),
+            follow_ras_exactly: self.switches.follows_ras_exactly(),
             strict_volume: has(fast_unsteady_2d::route::UNQUALIFIED_STRICT_VOLUME)
                 && fast_unsteady_2d::dw::strict_volume_from_env() == Ok(true),
         }
@@ -825,6 +831,7 @@ impl Args {
             gpu_swe: options.allow_unqualified_gpu_swe,
             amg_swe: options.allow_amg_swe,
             strict_volume: options.strict_volume,
+            dw_local_substep: options.dw_local_substep,
             physics: self.physics,
             ..self.switches
         }
@@ -1643,6 +1650,10 @@ fn warning_records(args: &Args) -> Vec<serde_json::Value> {
 
 /// Adds to a report the features the plan runs with although they are not qualified.
 fn record_run_with_warning(report: &mut serde_json::Value, args: &Args) {
+    if args.allows(fast_unsteady_2d::dw_substep::KEY) {
+        report["known_differences"][fast_unsteady_2d::dw_substep::KEY] =
+            json!(fast_unsteady_2d::dw_substep::DIFFERENCE);
+    }
     if args.run_with_warning.is_empty() {
         return;
     }
@@ -3809,6 +3820,20 @@ fn run_command(
                     });
                     if let Some(hours) = truncated_hours {
                         engine_report["truncated_hours"] = json!(hours);
+                    }
+                    if let Some((config, stats)) = solved.substep {
+                        engine_report["substep_steps"] = json!(stats.steps);
+                        engine_report["substep_largest_count"] = json!(stats.largest_count);
+                        engine_report["substep_full_fallbacks"] = json!(stats.full_fallbacks);
+                        engine_report["substep_marked_cell_fraction_mean"] =
+                            json!(stats.fraction_mean);
+                        engine_report["substep_marked_cell_fraction_max"] =
+                            json!(stats.fraction_max);
+                        engine_report["substep_mass_closure_ft3"] = json!(stats.mass_closure_ft3);
+                        engine_report["dw_local_substep"] = json!({
+                            "tol_ft": config.tol_ft, "M": config.count, "rings": config.rings,
+                            "description": fast_unsteady_2d::dw_substep::DIFFERENCE,
+                        });
                     }
                     if let Some(redone) = &redone_steps {
                         engine_report["converged_steps"] = json!({

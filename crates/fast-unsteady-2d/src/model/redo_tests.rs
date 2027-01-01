@@ -374,3 +374,175 @@ fn only_steps_that_do_not_converge_are_redone() {
     let warning = redone.warning().unwrap();
     assert!(warning.contains(&format!("{} of them", redone.unconverged)));
 }
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_no_marks_preserves_rain_bits() {
+    let mut model = rain();
+    model.infiltration[0] = None;
+    let bits = |model: &Model| {
+        let output = fixed(model);
+        written(&output[0])
+            .into_iter()
+            .flat_map(|(_, v)| v)
+            .map(f64::to_bits)
+            .collect::<Vec<_>>()
+    };
+    let baseline = bits(&model);
+    let fingerprint = baseline.iter().fold(0u64, |acc, &x| acc.rotate_left(7) ^ x);
+    // Captured before implementing refinement on v0.7.2 (faer, one thread).
+    assert_eq!(fingerprint, 0x035b_b5b2_1a52_b7f5);
+    model.substep = Some(dw_substep::Config {
+        tol_ft: 1e6,
+        ..Default::default()
+    });
+    assert_eq!(baseline, bits(&model));
+    assert_eq!(fixed(&model)[0].substep.unwrap().steps, 0);
+}
+
+#[cfg(feature = "faer")]
+pub(super) fn valley(interval: &str, refine: bool) -> Model {
+    use crate::boundary::{BoundaryFace, Hydrograph};
+    use crate::htab::Tables;
+
+    let mut model = flow_model(0, 0);
+    let (mut area, west, _) = crate::dw::amg_parity_tests::synthetic_flow_area(30, 24, 80.0);
+    let (mesh, sections) = area.edit();
+    // Orient each edge along its cell ring for hydraulic centroids.
+    for face in &mut mesh.faces {
+        if face.unit_normal[1] > 0.0 || face.unit_normal[0] < 0.0 {
+            face.points.swap(0, 1);
+        }
+    }
+    for cell in &mesh.cells[..mesh.physical_cell_count] {
+        mesh.cell_faces[cell.faces.clone()].sort_by_key(|entry| {
+            let [x, y] = mesh.faces[entry.face]
+                .unit_normal
+                .map(|d| d as i32 * entry.orientation);
+            match (x, y) {
+                (1, 0) => 0,
+                (0, 1) => 1,
+                (-1, 0) => 2,
+                _ => 3,
+            }
+        });
+    }
+    let mut values = Vec::new();
+    let mut ranges = Vec::new();
+    for face in &mesh.faces {
+        let start = values.len();
+        let z = face.minimum_elevation;
+        values.push([z, 0.0, face.length, 0.04]);
+        values.push([z + 10.0, 10.0 * face.length, face.length, 0.04]);
+        ranges.push(start..values.len());
+    }
+    *sections = Tables::from_owned(ranges, values);
+    model.geometry.areas[0] = area;
+    let start = "01Jan2000 00:00:00";
+    model.start = parse_datetime(start).unwrap();
+    model.end = model.start + 240;
+    model.base_step = StepInterval::parse(interval).unwrap();
+    model.areas[0].step.seconds = model.base_step.seconds();
+    model.areas[0].step.stage_tolerance = 1e-6;
+    model.areas[0].step.volume_tolerance = 1e-8;
+    model.output_seconds = 30;
+    model.precipitation = Some(
+        GriddedRain::read_area_hydrograph(
+            precipitation_hydrograph::AreaPrecipitation {
+                area: model.geometry.areas[0].name.clone(),
+                start_date: start.into(),
+                ordinates: vec![[0.0, 0.0], [1.0 / 24.0, 2.0]],
+            },
+            &model.geometry,
+            model.start,
+        )
+        .unwrap(),
+    );
+    model.boundaries[0] = vec![BoundaryLine {
+        name: "Release".into(),
+        kind: BoundaryKind::Flow {
+            series: Hydrograph::from_points(
+                [0.0, 30.0, 33.75, 90.0, 93.75, 240.0]
+                    .map(|t| t / 3600.0)
+                    .to_vec(),
+                vec![0.0, 0.0, 120.0, 120.0, 0.0, 0.0],
+            ),
+            energy_slope: 0.001,
+        },
+        faces: vec![BoundaryFace {
+            index: west[12],
+            fraction: 1.0,
+        }],
+    }];
+    model.redo_halvings = REDO_HALVINGS;
+    model.substep = refine.then(dw_substep::Config::default);
+    model
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_valley_crest_and_mass() {
+    let run = |dt, refine| fixed(&valley(dt, refine)).remove(0);
+    let coarse = run("30SEC", false);
+    let fine = run("3.75SEC", false);
+    let refined = run("30SEC", true);
+    let stats = refined.substep.unwrap();
+    let [start, end, inflow, outflow] = refined.external_volume;
+    // Compare on the common 30 s output clock, one cell below the release.
+    let crest = |a: &AreaOutput| {
+        a.water_surface
+            .chunks_exact(a.cell_count)
+            .map(|z| f64::from(z[12 * 30 + 1]))
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let error = |a: &AreaOutput| (crest(a) - crest(&fine)).abs();
+    assert_eq!((stats.steps, stats.full_fallbacks), (7, 0), "{stats:?}");
+    assert!(stats.fraction_mean < 0.3 && stats.fraction_max <= 0.5);
+    assert!(error(&coarse) > 0.1 && error(&refined) < 0.5 * error(&coarse));
+    assert_eq!((inflow, outflow), (7200.0, 0.0));
+    let rate = valley("30SEC", false)
+        .precipitation
+        .unwrap()
+        .warmup_rate()
+        .unwrap();
+    let input = inflow - outflow + 720.0 * 80.0 * 80.0 * rate * 240.0;
+    println!(
+        "crest (coarse, refined, reference) = {:?}, relative mass error = {}, {stats:?}",
+        [crest(&coarse), crest(&refined), crest(&fine)],
+        (end - start - input).abs() / input
+    );
+    assert!((end - start - input).abs() / input < 1e-10);
+    assert!(stats.mass_closure_ft3 / input < 1e-10);
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_unconverged_coarse_uses_full_mesh() {
+    let mut model = few_solves(stepped, 3, REDO_HALVINGS);
+    model.substep = Some(dw_substep::Config {
+        tol_ft: 1e6,
+        ..Default::default()
+    });
+    let area = fixed(&model).remove(0);
+    let stats = area.substep.unwrap();
+    assert!(stats.full_fallbacks > 0 && stats.steps == stats.full_fallbacks);
+    assert!(area.iterations.iter().all(|it| it.status >= 0));
+}
+
+#[test]
+fn substep_refuses_structures_and_internal_lines() {
+    assert!(crest().check_substep().unwrap_err().contains("connection"));
+    let mut model = inflow();
+    model.internal_lines = vec![vec![InternalLine {
+        name: "Internal".into(),
+        series: crate::boundary::Hydrograph::from_points(vec![0.0, 1.0], vec![1.0, 1.0]),
+        cells: vec![crate::boundary::InternalCell {
+            cell: 0,
+            fraction: 1.0,
+        }],
+    }]];
+    assert!(model.check_substep().unwrap_err().contains("internal"));
+    model.internal_lines.clear();
+    model.bridge_trial = true;
+    assert!(model.check_substep().unwrap_err().contains("bridge"));
+}

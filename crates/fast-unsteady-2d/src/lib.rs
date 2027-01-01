@@ -30,6 +30,7 @@ pub mod mesh;
 pub mod mesh_cache;
 pub mod mesh_connection;
 pub mod model;
+pub use model::dw_substep;
 mod native_pow;
 pub mod par;
 pub mod phases;

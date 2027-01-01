@@ -143,6 +143,16 @@ pub fn report() -> Value {
         "gpu_plugin": gpu_plugin(),
         "hybrid_gpu_min_n_default": hybrid_gpu_min_n_default(),
         "opt_in_keys": dispatch::UNQUALIFIED_FEATURE_KEYS,
+        "dw_local_substep": {
+            "key": fast_unsteady_2d::dw_substep::KEY,
+            "default": false,
+            "description": fast_unsteady_2d::dw_substep::DIFFERENCE,
+            "settings": [
+                fast_unsteady_2d::dw_substep::TOL_ENV,
+                fast_unsteady_2d::dw_substep::COUNT_ENV,
+                fast_unsteady_2d::dw_substep::RINGS_ENV,
+            ]
+        },
         // Without it, a plan takes the keys it needs whose feature no comparison contradicts.
         "qualified_only_flag": crate::run_with_warning::QUALIFIED_ONLY_FLAG,
         "exit_codes": {

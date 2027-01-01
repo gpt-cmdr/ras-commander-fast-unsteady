@@ -537,3 +537,83 @@ fn solves_at_once_do_not_share_a_record() {
     assert!(ended.written(), "{}", ended.stderr);
     assert_eq!(rows(&record), of_both);
 }
+
+#[test]
+fn dw_local_substep_is_explicit_reported_and_fail_closed() {
+    let scratch = Scratch::new("dw-local");
+    let key = "solver.dw_local_substep";
+    let grant = ["--allow-unqualified-feature", key];
+    let file = plan(&wave(500.0));
+    let input = write_plan(&scratch.path("plan"), &file);
+    let describe = run(&["describe"], &[]).report;
+    assert_eq!(describe["dw_local_substep"]["key"], key);
+    assert_eq!(describe["dw_local_substep"]["default"], false);
+    let caps = run(&["capabilities", text(&input), grant[0], key], &[]);
+    assert_eq!(
+        caps.report["unqualified_features_used"],
+        json!([key]),
+        "{}",
+        caps.stderr
+    );
+    assert!(
+        caps.report["known_differences"][key]
+            .as_str()
+            .unwrap()
+            .contains("NOT HEC-RAS parity")
+    );
+    let plain = scratch.path("plain.hdf");
+    let quiet = scratch.path("quiet.hdf");
+    let refined = scratch.path("refined.hdf");
+    let env = [("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "1000000")];
+    let off = solve(&input, &plain, &[], &env);
+    assert!(off.written(), "{}", off.stderr);
+    assert!(off.report["engine_report"]["substep_steps"].is_null());
+    let on = solve(&input, &quiet, &grant, &env);
+    assert!(on.written(), "{}", on.stderr);
+    assert_eq!(on.report["engine_report"]["substep_steps"], 0);
+    assert_eq!(final_stages(&plain), final_stages(&quiet));
+    let result = solve(
+        &input,
+        &refined,
+        &grant,
+        &[("FAST_UNSTEADY_DW_LOCAL_M", "4")],
+    );
+    assert!(result.written(), "{} {}", result.stderr, result.report);
+    assert_eq!(result.report["unqualified_features_used"], json!([key]));
+    assert_eq!(
+        result.report["known_differences"][key],
+        caps.report["known_differences"][key]
+    );
+    let engine = &result.report["engine_report"];
+    assert_eq!(engine["accuracy_tier"], "unqualified");
+    assert_eq!(engine["dw_local_substep"]["M"], 4);
+    assert!(engine["substep_steps"].as_u64().unwrap() > 0);
+    for field in [
+        "substep_full_fallbacks",
+        "substep_marked_cell_fraction_mean",
+        "substep_marked_cell_fraction_max",
+        "substep_mass_closure_ft3",
+    ] {
+        assert!(engine[field].is_number(), "{field}");
+    }
+    let out = scratch.path("refused.hdf");
+    let bad = solve(
+        &input,
+        &out,
+        &grant,
+        &[("FAST_UNSTEADY_DW_LOCAL_RINGS", "1")],
+    );
+    assert!(!bad.written() && !out.exists());
+    let mut internal = file;
+    channel::internal_line(&mut internal);
+    let input = write_plan(&scratch.path("internal"), &internal);
+    let refused = solve(
+        &input,
+        &out,
+        &[grant[0], key, grant[0], "bc.2d_internal_line"],
+        &[],
+    );
+    assert_eq!(refused.code, Some(3), "{}", refused.stderr);
+    assert!(refused.report.to_string().contains(key));
+    assert!(!out.exists());
+}

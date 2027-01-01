@@ -531,8 +531,7 @@ impl<'a> FaceForcing<'a> {
     }
 
     /// Take the flow-line stage memory of `other`.
-    #[cfg(test)]
-    fn sync_stages_of(&mut self, other: &Self) {
+    pub(crate) fn sync_stages_of(&mut self, other: &Self) {
         self.flow_stages.copy_from_slice(&other.flow_stages);
         self.flow_face_stages
             .copy_from_slice(&other.flow_face_stages);
