@@ -44,6 +44,9 @@ and gives the reason for each.
 - Every footprint face of an engaged bridge (drag above 1) takes the effective Manning's
   roughness `n sqrt(drag)`: the diffusion-wave conductance is divided by `sqrt(drag)`, and the
   SWE-ELM friction term uses `n sqrt(drag)`.
+- Both rule sets check for [internal flow boundaries in deck cells](#internal-flow-boundaries-in-deck-cells)
+  before writing results. For a noncolliding internal flow line on diffusion wave, grant
+  `geometry.2d_bridges` explicitly. With `--qualified-only`, also grant `bc.2d_internal_line`.
 - The deck cells seed the diffusion-wave step-start active grid. An SWE-ELM bridge plan opens
   each step through the coupled partial-grid entry (no connection transfers).
 - Output: `2D Bridges/<area> <bridge>` in the Base and DSS hydrograph blocks, with
@@ -349,6 +352,37 @@ shifted peaks were 34,294, 33,694 and 33,696 cfs, respectively.
 The engine derives its missing tables for that choice and retains the input's
 rating curves. The [comparisons](#native-bridge-comparisons) quantify the difference
 from the original 6.4.1 computation, including the single-face cases.
+
+## Internal flow boundaries in deck cells
+
+Under both `--ruleset 6.6` and `--ruleset 7.0`, a bridge deck cannot share a cell
+with an internal flow boundary. No opt-in waives this check. `capabilities --all-solvers`
+and `solve` report one `geometry.2d_bridges` refusal listing each affected area and
+zero-based cell index, all bridges owning that cell and the conflicting sources.
+Use the index in that area's geometry tables to locate the cell.
+
+The check uses the whole deck (`2DBR Cells`, or the derived layout in older files).
+A wider deck can reach a boundary even when the bridge centerline stays put.
+
+| What shares the cell | Startup rule |
+| --- | --- |
+| An internal line with an assigned flow hydrograph | Refuse every intersection, even at zero flow |
+| A same-mesh connection using the weir equation | Refuse on either side along the entire crest |
+| A same-mesh connection with gates or culverts | Refuse along both full sides and at every mapped upstream and downstream opening or barrel cell, including remote endpoints |
+| A same-mesh crest using the 2D equations without gates or culverts | Allowed |
+| Another 2D bridge deck | Allowed if the bridges have distinct footprint faces |
+
+An internal flow line may cross an approach sample (`2DBR US Cells` or
+`2DBR DS Cells`) outside all decks. The separate [check for a cell on both
+sides of one bridge](#a-cell-on-both-sides-of-a-bridge) still applies.
+Moving a line or endpoint clear of every deck can resolve the conflict.
+Setting its flow to zero cannot.
+
+The controls used public BaldEagleCrkMulti2D p05 with fixed five-second
+diffusion-wave steps. In 19 configurations run with each of HEC-RAS 6.6
+and 7.0.2, both versions identified the same conflict cells in 11 cases
+and completed the other eight. This tests startup only. It does not
+establish hydraulic agreement or cover pumps, drop inlets or internal stage lines.
 
 ## Files of HEC-RAS 6.6 and 6.4.1
 

@@ -64,6 +64,8 @@ pub struct Plan {
     /// The bridges inside a 2D area with cells on both of their sides, in a HEC-RAS 6.6 plan
     /// ([`bridge::shared_cells_66`]).
     pub shared_bridge_cells: Vec<String>,
+    /// The combined diffusion-wave trial missed the flow tolerance at five-second output.
+    pub bridge_with_internal_flow: bool,
 }
 
 impl Plan {
@@ -118,6 +120,11 @@ impl Plan {
             } else {
                 Vec::new()
             },
+            bridge_with_internal_flow: two_d
+                && !bridge::refusal_details(b)?.is_empty()
+                && fast_unsteady_2d::boundary::internal_conditions(b)?
+                    .iter()
+                    .any(|[group, _, _]| group == "Flow Hydrographs"),
             shared_bridge_cells: if two_d {
                 bridge::shared_cells_66(b)
             } else {
@@ -179,6 +186,10 @@ fn gate_stance(gate: Gate, plan: &Plan) -> Stance {
              distort its drag and flow, and HEC-RAS 7.0.2 refuses the geometry ({})",
             plan.shared_bridge_cells.join("; ")
         )),
+        Gate::Bridges2d if plan.bridge_with_internal_flow => stop(
+            "with an internal inflow, the BaldEagle trial missed the water level and flow \
+             tolerances at 5 s output near a cell that also oscillates in HEC-RAS",
+        ),
         Gate::Bridges2d if plan.hecras66 => stop(
             "the HEC-RAS 6.6 bridge controller is experimental and requires an explicit opt-in",
         ),
@@ -407,7 +418,7 @@ mod tests {
 
     #[test]
     fn every_key_has_an_entry() {
-        for bits in 0..2048_u32 {
+        for bits in 0..4096_u32 {
             let bit = |n: u32| bits >> n & 1 == 1;
             let plan = Plan {
                 two_d: bit(0),
@@ -423,6 +434,7 @@ mod tests {
                 drains_into_area: bit(9),
                 same_mesh_mismatches: Vec::new(),
                 shared_bridge_cells: Vec::new(),
+                bridge_with_internal_flow: bit(11),
             };
             for key in dispatch::UNQUALIFIED_FEATURE_KEYS {
                 let found = stance(key, &plan);
@@ -459,6 +471,12 @@ mod tests {
             ..dw()
         };
         assert!(!runs("geometry.2d_bridges", &aligned));
+        let combined = Plan {
+            bridge_with_internal_flow: true,
+            ..dw()
+        };
+        assert!(!runs("geometry.2d_bridges", &combined));
+        assert!(runs("bc.2d_internal_line", &combined));
         let shared = Plan {
             hecras66: true,
             shared_bridge_cells: vec!["Crossing: cells on both sides: 4".into()],

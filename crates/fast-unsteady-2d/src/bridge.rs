@@ -12,6 +12,7 @@ use fast_unsteady_fd1d::structure_rating::{RatingFamily, read_family_tables};
 use fast_unsteady_results::twod::{BridgeSample, BridgeSeries};
 use std::collections::BTreeSet;
 
+pub(crate) mod collision;
 mod derived;
 
 const ROOT: &str = "Geometry/Structures";

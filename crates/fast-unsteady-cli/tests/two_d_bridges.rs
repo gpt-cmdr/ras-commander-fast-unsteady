@@ -1153,3 +1153,6 @@ Section - Gate Data
         assert!(!out.exists());
     }
 }
+
+#[path = "two_d_bridges/collisions.rs"]
+mod collisions;

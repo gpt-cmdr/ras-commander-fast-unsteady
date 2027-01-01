@@ -44,8 +44,9 @@ pub fn internal_conditions(bundle: &Bundle) -> Result<Vec<[String; 3]>, String> 
         let base = format!("{ROOT}/{group}");
         let (_, datasets) = bundle.h5.members(&base)?;
         for dataset in datasets {
-            let attrs = bundle.h5.attrs(&format!("{base}/{dataset}"))?;
-            if attrs.contains_key("Face Indexes") {
+            let path = format!("{base}/{dataset}");
+            let attrs = bundle.h5.attrs(&path)?;
+            if attrs.contains_key("Face Indexes") || bundle.leaves_out(&path) {
                 continue;
             }
             if let (Some(area), Some(line)) = (
@@ -58,6 +59,39 @@ pub fn internal_conditions(bundle: &Bundle) -> Result<Vec<[String; 3]>, String> 
         }
     }
     Ok(out)
+}
+
+/// Join assigned internal flow lines to their physical cells without sampling
+/// the series. Repeated intervals in a cell are a single boundary for this test.
+pub(crate) fn internal_flow_cells(
+    bundle: &Bundle,
+    conditions: &[[String; 3]],
+    mut visit: impl FnMut(&str, usize, &str),
+) -> Result<(), String> {
+    let assigned: BTreeSet<_> = conditions
+        .iter()
+        .filter(|[group, _, _]| group == "Flow Hydrographs")
+        .map(|[_, area, name]| (area, name))
+        .collect();
+    if assigned.is_empty() {
+        return Ok(());
+    }
+    let h = &bundle.h5;
+    let lines = h.compound_strings(LINES, &["Name", "SA-2D", "Type"])?;
+    let ids = h.compound_number(INTERNAL_CELLS, "BC Line ID")?;
+    let cells = h.compound_number(INTERNAL_CELLS, "Cell Index")?;
+    for (id, cell) in ids.into_iter().zip(cells) {
+        if id < 0.0 || id.fract() != 0.0 || cell < 0.0 || cell.fract() != 0.0 {
+            continue; // The line reader diagnoses malformed intervals.
+        }
+        if let Some(line) = lines.get(id as usize)
+            && line[2] == "Internal"
+            && assigned.contains(&(&line[1], &line[0]))
+        {
+            visit(&line[1], cell as usize, &line[0]);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

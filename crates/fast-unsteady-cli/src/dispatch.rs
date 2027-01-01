@@ -1221,6 +1221,11 @@ fn two_d(
     let mut admitted = Vec::new();
     let mut pre: Vec<Feature> = Vec::new();
     for r in route::precheck_with(b, options.admissions)? {
+        if r.key == Gate::Bridges2d.name() && r.gate.is_none() {
+            // A deck collision prevents construction regardless of the bridge
+            // opt-in. The unbuilt route cannot settle generic bundle markers.
+            features.retain(|f| !is_refused(f) || !provisional_2d_key(&f.key));
+        }
         if r.key == route::UNQUALIFIED_BREACH && options.default_breach {
             admitted.push(ok(
                 r.key,
