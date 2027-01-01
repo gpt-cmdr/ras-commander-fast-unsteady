@@ -2919,7 +2919,7 @@ impl Model {
                         run.forcing.accept_flow_stages();
                         let diagnostic = run.diagnostics();
                         pieces.record(&mut run.output, diagnostic);
-                        run.record_summary_seconds(span.end);
+                        run.record_summary_seconds(span.end, refined);
                         run.balance_step(span.end)?;
                     }
                     drop(p_accept);
@@ -4519,13 +4519,15 @@ impl AreaRun<'_> {
     }
 
     fn record_summary(&mut self, elapsed_seconds: i64) {
-        self.record_summary_seconds(elapsed_seconds as f64);
+        self.record_summary_seconds(elapsed_seconds as f64, false);
     }
 
-    fn record_summary_seconds(&mut self, elapsed_seconds: f64) {
+    fn record_summary_seconds(&mut self, elapsed_seconds: f64, refined: bool) {
         let _p = crate::prof::phase("model.summary");
         let initial = elapsed_seconds == 0.0;
+        // A refined interval already booked each piece on its own clock.
         if !initial
+            && !refined
             && let Some((locations, samples)) = self.reference.zip(self.output.reference.as_mut())
         {
             samples.advance(locations, &self.state.discharge, self.last_step_seconds);

@@ -16,7 +16,8 @@ fast-unsteady solve plan.hdf --out refined.hdf --solver faer --allow-unqualified
 ```
 
 The following environment variables tune an explicitly requested run. Setting them alone
-leaves the normal solver unchanged.
+leaves the normal solver unchanged. With the key granted, `capabilities` and `solve`
+reject invalid settings with exit code 2 before opening the plan.
 
 | Variable | Default | Meaning |
 | --- | ---: | --- |
@@ -98,7 +99,9 @@ the full-mesh safety path, even at a large marking tolerance.
 5. Keep the coarse stage outside and the coarse discharge on cut and exterior faces. Use
    the final fine stage and discharge inside, including the refined external lines. Book
    the actual volumes over all fine pieces alongside coarse exterior fluxes and rainfall excess.
-   Output times and summary sampling remain on the plan clock. Peaks between saved steps can be missed.
+   On cut faces, water-surface and shear reports use the stage at which the retained coarse
+   section was evaluated. Output times and summary sampling remain on the plan clock.
+   Peaks between saved steps can be missed.
 
 Every piece checks the nonlinear storage residual again after solving, including dry cells.
 A below-bed iterate, a front reaching the cut, a failed solve or a failed interval balance
@@ -134,6 +137,10 @@ their coarse record. Finer sampling can change when abstraction is satisfied or 
 rate binds. Summing the pieces can also differ slightly from one coarse evaluation due to
 rounding. A discarded attempt commits no rain, infiltration or perimeter totals. A
 whole-mesh retry starts over with the original storm history.
+
+Reference lines integrate signed discharge over every accepted piece for `Volume Cumulative`.
+The instantaneous `Flow` sample still uses the discharge at the end of the interval.
+A discarded trial contributes nothing to the line volume.
 
 Calibration regions integrate the accepted perimeter discharges over each piece, tracking
 inflow and outflow separately. Cut and exterior faces retain the coarse discharge. The

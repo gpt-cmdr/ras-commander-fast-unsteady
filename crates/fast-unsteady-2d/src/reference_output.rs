@@ -59,7 +59,15 @@ impl Locations {
         self.lines.is_empty() && self.points.is_empty()
     }
 
-    #[cfg(all(test, feature = "gpu-amg"))]
+    /// Integrate signed face discharges on the clock that solved them.
+    pub(crate) fn accumulate_volumes(&self, volumes: &mut [f64], discharge: &[f64], seconds: f64) {
+        debug_assert_eq!(volumes.len(), self.lines.len());
+        for (line, volume) in self.lines.iter().zip(volumes) {
+            *volume += line.flow(discharge) * seconds;
+        }
+    }
+
+    #[cfg(all(test, any(feature = "gpu-amg", feature = "faer")))]
     pub(crate) fn synthetic(
         line_name: &str,
         faces: &[(usize, f64)],
@@ -761,7 +769,7 @@ impl Samples {
         &self.lines[line].hydrograph
     }
 
-    #[cfg(all(test, feature = "gpu-amg"))]
+    #[cfg(all(test, any(feature = "gpu-amg", feature = "faer")))]
     pub(crate) fn line_base(&self, line: usize) -> &[LineSample] {
         &self.lines[line].base
     }
@@ -774,8 +782,15 @@ impl Samples {
     /// Book the flow of an accepted step of `seconds`; every step after the start is booked once.
     /// The volume takes the flow at the step's end over the whole step.
     pub fn advance(&mut self, locations: &Locations, discharge: &[f64], seconds: f64) {
-        for (line, volume) in locations.lines.iter().zip(&mut self.volumes) {
-            *volume += line.flow(discharge) * seconds;
+        locations.accumulate_volumes(&mut self.volumes, discharge, seconds);
+    }
+
+    /// Add only the signed increments from a successful refinement. The
+    /// output row still samples the final instantaneous discharge in `record`.
+    pub(crate) fn accept_refined_volumes(&mut self, increments: &[f64]) {
+        debug_assert_eq!(self.volumes.len(), increments.len());
+        for (volume, increment) in self.volumes.iter_mut().zip(increments) {
+            *volume += increment;
         }
     }
 

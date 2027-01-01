@@ -567,13 +567,17 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let env = [("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "1000000")];
     let fraction = "FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION";
     let estimator = "FAST_UNSTEADY_DW_LOCAL_ESTIMATOR";
-    let off = solve(
-        &input,
-        &plain,
-        &[],
-        &[(fraction, "NaN"), (estimator, "unknown")],
-    );
-    assert!(off.written(), "{}", off.stderr);
+    let malformed = [
+        ("FAST_UNSTEADY_DW_LOCAL_M", "bad"),
+        ("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "bad"),
+        ("FAST_UNSTEADY_DW_LOCAL_RINGS", "bad"),
+        (fraction, "NaN"),
+        (estimator, "unknown"),
+    ];
+    let off_caps = run(&["capabilities", text(&input)], &malformed);
+    assert_eq!(off_caps.code, Some(0), "{}", off_caps.stderr);
+    let off = solve(&input, &plain, &[], &malformed);
+    assert_eq!(off.code, Some(0), "{}", off.stderr);
     assert!(off.report["engine_report"]["substep_steps"].is_null());
     let on = solve(&input, &quiet, &grant, &env);
     assert!(on.written(), "{}", on.stderr);
@@ -652,21 +656,22 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let max = engine["marked_cell_fraction_max"].as_f64().unwrap();
     assert!(mean > 0.0 && mean <= max && max <= 1.0);
     let out = scratch.path("refused.hdf");
-    let bad = solve(
-        &input,
-        &out,
-        &grant,
-        &[("FAST_UNSTEADY_DW_LOCAL_RINGS", "1")],
-    );
-    assert!(!bad.written() && !out.exists());
     for setting in [
+        ("FAST_UNSTEADY_DW_LOCAL_M", "bad"),
+        ("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "bad"),
+        ("FAST_UNSTEADY_DW_LOCAL_RINGS", "1"),
         (fraction, "0"),
         (fraction, "1.1"),
         (fraction, "NaN"),
         (estimator, "unknown"),
     ] {
+        let caps = run(&["capabilities", text(&input), grant[0], key], &[setting]);
         let bad = solve(&input, &out, &grant, &[setting]);
-        assert!(!bad.written() && !out.exists());
+        for result in [caps, bad] {
+            assert_eq!(result.code, Some(2), "{setting:?} {}", result.stderr);
+            assert!(result.stderr.contains(setting.0), "{}", result.stderr);
+        }
+        assert!(!out.exists());
     }
     let mut internal = file;
     channel::internal_line(&mut internal);

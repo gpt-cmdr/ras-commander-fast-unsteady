@@ -737,7 +737,7 @@ impl Model {
             run.forcing.accept_flow_stages();
             let diagnostics = run.diagnostics();
             pieces.record(&mut run.output, diagnostics);
-            run.record_summary_seconds(t1);
+            run.record_summary_seconds(t1, refined);
             run.balance_step(t1)?;
         }
         pieces.accept(converged || refined);

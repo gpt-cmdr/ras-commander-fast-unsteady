@@ -33,6 +33,7 @@ impl InitialFaces {
 use crate::structure_velocity::connection_velocity;
 use blocks::FaceBlocks;
 use rayon::ThreadPool;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 // Convert each roughness table knot from SI to the engine's English hydraulic units.
@@ -71,6 +72,9 @@ pub struct FaceForcing<'a> {
     boundaries: &'a [BoundaryLine],
     /// Empty for native steps. A compact refinement samples only whole selected lines.
     refinement_lines: Vec<bool>,
+    /// A retained cut has a coarse section even when one endpoint now
+    /// carries the fine history needed by the other faces of that cell.
+    refinement_cut_stages: BTreeMap<usize, f64>,
     mapped_stage: Option<MappedStage<'a>>,
     mapped_flow: Option<MappedFlow<'a>>,
     /// Shared by every model over the same area ([`FlowArea::gradients`]).
@@ -292,6 +296,7 @@ impl<'a> FaceForcing<'a> {
             area,
             boundaries,
             refinement_lines: Vec::new(),
+            refinement_cut_stages: BTreeMap::new(),
             mapped_stage: None,
             mapped_flow: None,
             gradients,
@@ -557,12 +562,20 @@ impl<'a> FaceForcing<'a> {
     pub(crate) fn commit_refinement(&mut self, fine: &Self, cells: &[usize], inside: &[bool]) {
         let mesh = &self.area.mesh;
         for &cell in cells {
-            self.previous_stage[cell] = fine.previous_stage[cell];
             for entry in mesh.cell_faces(cell) {
                 let f = entry.face;
                 let [a, b] = mesh.faces[f].cells;
-                if mesh.boundary_cell(f).is_none() && (a != cell || !inside[b]) {
-                    continue;
+                if mesh.boundary_cell(f).is_none() {
+                    if !inside[a] || !inside[b] {
+                        // The outside endpoint never changes. Read this one
+                        // before installing its history from the final piece.
+                        let stage = self.output_face_stage_exact(f);
+                        self.refinement_cut_stages.insert(f, stage);
+                        continue;
+                    }
+                    if a != cell {
+                        continue;
+                    }
                 }
                 self.terms[f] = fine.terms[f];
                 self.flow_area[f] = fine.flow_area[f];
@@ -576,6 +589,7 @@ impl<'a> FaceForcing<'a> {
                     self.normal_depth_flows[self.normal_depth_slot[f] as usize].1 = flow;
                 }
             }
+            self.previous_stage[cell] = fine.previous_stage[cell];
         }
         self.withdrawals.retain(|w| !inside[w.cell]);
         self.withdrawals.extend_from_slice(&fine.withdrawals);
@@ -722,6 +736,7 @@ impl<'a> FaceForcing<'a> {
         if !self.cut_faces.is_empty() || self.lowered.is_some() {
             self.blocks.reset();
         }
+        self.refinement_cut_stages.clear();
         self.blocks.begin(stage, &mut self.previous_stage);
         for &(face, _) in &self.connection_velocities {
             self.connection_slot[face] = NO_SLOT;
@@ -1502,6 +1517,9 @@ impl<'a> FaceForcing<'a> {
             }
             (_, Some((cell, _))) => self.previous_stage[cell].max(invert),
             (_, None) => {
+                if let Some(&stage) = self.refinement_cut_stages.get(&face) {
+                    return stage;
+                }
                 let invert = self.cut_face(face).map_or(invert, CutFace::invert);
                 self.interior_stage(face, &self.previous_stage, invert)
             }
@@ -2704,6 +2722,44 @@ pub(crate) mod tests {
             face_memo: FaceMemo::new(faces),
         };
         FlowArea::new("slope".into(), mesh, tables)
+    }
+
+    #[test]
+    fn substep_cut_keeps_its_section_stage_until_the_next_update() {
+        let area = sloping_area(4);
+        let mut coarse = FaceForcing::new(&area, &[]).unwrap();
+        let start = [101.0, 102.0, 101.5, 100.75];
+        let last = [101.0, 102.75, 102.5, 100.75];
+        let inside = [false, true, true, false];
+        coarse.update(&start, 30.0, 1.0).unwrap();
+        let mut fine = coarse.refinement_trial(&inside).unwrap();
+        fine.update(&last, 30.0, 1.0).unwrap();
+        let velocity = [1.0; 5];
+        let shear = coarse.shear_stresses(&velocity, 32.2, None);
+        let stages = [1, 2, 3].map(|f| coarse.output_face_stage_exact(f));
+        let areas = [1, 2, 3].map(|f| coarse.output_face_area(f));
+        coarse.commit_refinement(&fine, &[1, 2], &inside);
+        // The selected cell is on opposite sides of the two cuts.
+        let after = coarse.shear_stresses(&velocity, 32.2, None);
+        for f in [1, 3] {
+            assert_ne!(stages[f - 1], fine.output_face_stage_exact(f));
+            assert_eq!(coarse.output_face_stage_exact(f), stages[f - 1]);
+            assert_eq!(coarse.output_face_area(f), areas[f - 1]);
+            assert_eq!(after[f], shear[f]);
+        }
+        assert_ne!(coarse.output_face_stage_exact(2), stages[1]);
+        assert_eq!(
+            coarse.output_face_stage_exact(2),
+            fine.output_face_stage_exact(2)
+        );
+        assert_eq!(coarse.output_face_area(2), fine.output_face_area(2));
+        coarse.update(&last, 60.0, 1.0).unwrap();
+        for f in [1, 3] {
+            assert_eq!(
+                coarse.output_face_stage_exact(f),
+                fine.output_face_stage_exact(f)
+            );
+        }
     }
 
     /// Everything a step reads from an update, exactly.

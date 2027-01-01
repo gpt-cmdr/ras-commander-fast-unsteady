@@ -682,6 +682,7 @@ struct Trial<'a> {
     withdrawn: f64,
     max_depth_residual: (f64, i32),
     mass_error: f64,
+    reference_volumes: Vec<f64>,
     perimeter: Option<Vec<[f64; 3]>>,
 }
 
@@ -757,6 +758,10 @@ impl<'a> Interval<'a, '_> {
             withdrawn: 0.0,
             max_depth_residual: (0.0, -1),
             mass_error: 0.0,
+            reference_volumes: vec![
+                0.0;
+                run.reference.map_or(0, |locations| locations.lines.len())
+            ],
             perimeter: None,
         };
         let mut regions = self.model.calibration.as_ref().map(RegionRun::start);
@@ -835,6 +840,13 @@ impl<'a> Interval<'a, '_> {
                 }
             }
             trial.book_lines(self.model, region, true, dt);
+            if let Some(locations) = run.reference {
+                locations.accumulate_volumes(
+                    &mut trial.reference_volumes,
+                    &trial.state.discharge,
+                    dt,
+                );
+            }
             if let Some(regions) = &mut regions {
                 // As in the direct flux tally, the solved face flows are
                 // authoritative. Cut and exterior faces keep their coarse Q.
@@ -976,6 +988,9 @@ impl Refiner {
             }
             if trial.perimeter.is_some() {
                 run.engine.track_volume_stage(&trial.state.stage);
+            }
+            if let Some(samples) = &mut run.output.reference {
+                samples.accept_refined_volumes(&trial.reference_volumes);
             }
             self.perimeter = trial.perimeter;
             run.forcing
@@ -1303,6 +1318,12 @@ mod tests {
         use crate::model::redo_tests::adaptive_valley;
         let mut model = adaptive_valley(true);
         crate::model::regions::add_valley_region(&mut model);
+        let face = model.boundaries[0][0].faces[0].index;
+        model.reference_locations = vec![crate::reference_output::Locations::synthetic(
+            "Release section",
+            &[(face, 1.0)],
+            &[],
+        )];
         let n = model.geometry.areas[0].mesh.physical_cell_count;
         let span = Span {
             start: 30.0,
@@ -1387,6 +1408,26 @@ mod tests {
                         start.rain.as_ref()
                     )
                     .unwrap()
+            );
+            // Inspect the trial commit before ordinary coarse bookkeeping.
+            // A rejected attempt must leave zero signed volume behind.
+            let samples = run.output.reference.as_mut().unwrap();
+            samples.record(
+                run.reference.unwrap(),
+                crate::reference_output::AcceptedRow {
+                    area: run.geometry,
+                    forcing: &run.forcing,
+                    state: &coarse,
+                    initial: false,
+                },
+                true,
+                false,
+            );
+            let volume = samples.line_base(0)[0]
+                [fast_unsteady_results::twod::LineColumn::VolumeCumulative as usize];
+            assert_eq!(
+                volume.abs(),
+                if fail { 0.0 } else { (3600.0 / 43560.0) as f32 }
             );
             let loss = run.loss.as_mut().unwrap();
             loss.accept_trial();

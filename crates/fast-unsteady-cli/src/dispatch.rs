@@ -844,8 +844,7 @@ pub fn assess(b: &Bundle, options: Options) -> Result<Assessment, String> {
         });
     }
     if options.dw_local_substep {
-        use fast_unsteady_2d::dw_substep::{Config, DIFFERENCE, KEY};
-        Config::from_env()?;
+        use fast_unsteady_2d::dw_substep::{DIFFERENCE, KEY};
         let admitted = if route != Some(Route::TwoD(route::Engine::DiffusionWave))
             || options.solver.backend().is_some_and(route::Backend::is_amg)
             || options.follow_ras_exactly

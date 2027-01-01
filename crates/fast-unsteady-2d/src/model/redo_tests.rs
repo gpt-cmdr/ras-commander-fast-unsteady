@@ -491,6 +491,58 @@ pub(super) fn valley(interval: &str, refine: bool) -> Model {
 
 #[test]
 #[cfg(feature = "faer")]
+fn substep_reference_line_integrates_the_ramp_on_both_clocks() {
+    use crate::boundary::Hydrograph;
+    use fast_unsteady_results::twod::LineColumn;
+
+    for adaptive in [false, true] {
+        let mut model = adaptive_valley(false);
+        if !adaptive {
+            model.native_courant = None;
+        }
+        model.end = model.start + 90;
+        let release = &mut model.boundaries[0][0];
+        let face = release.faces[0].index;
+        let (_, outward) = model.geometry.areas[0].mesh.boundary_cell(face).unwrap();
+        // The first interval is quiet. The next eight pieces end at
+        // 15, 30, ..., 120 cfs. Positive inflow crosses this line backwards.
+        let ticks = (0..=8).map(|i| (30.0 + 3.75 * i as f32) / 3600.0).collect();
+        let flows = (0..=8).map(|i| 15.0 * i as f32).collect();
+        release.kind = BoundaryKind::Flow {
+            series: Hydrograph::from_points(ticks, flows),
+            energy_slope: 0.001,
+        };
+        model.reference_locations = vec![reference_output::Locations::synthetic(
+            "Release section",
+            &[(face, f64::from(outward))],
+            &[],
+        )];
+        for refine in [false, true] {
+            model.substep = refine.then_some(dw_substep::Config {
+                max_fraction: 0.5,
+                ..Default::default()
+            });
+            let output = if adaptive {
+                on_the_courant_clock(&model)
+            } else {
+                fixed(&model)
+            };
+            let samples = output[0].reference.as_ref().unwrap();
+            let ramp = if refine { -540.0 * 3.75 } else { -120.0 * 30.0 };
+            for rows in [samples.line_base(0), samples.line_hydrograph(0)] {
+                assert_eq!(rows.len(), 4);
+                assert_eq!(rows[2][LineColumn::Flow as usize], -120.0);
+                let volume = |i: usize| rows[i][LineColumn::VolumeCumulative as usize];
+                assert_eq!(volume(1), 0.0);
+                assert_eq!(volume(2), (ramp / 43560.0) as f32);
+                assert_eq!(volume(3), ((ramp - 3600.0) / 43560.0) as f32);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "faer")]
 fn substep_valley_crest_and_mass() {
     let run = |dt, refine| fixed(&valley(dt, refine)).remove(0);
     let coarse = run("30SEC", false);
