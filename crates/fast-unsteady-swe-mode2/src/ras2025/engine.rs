@@ -96,6 +96,7 @@ pub struct Engine<'a> {
     p: &'a Problem,
     pub state: State,
     pub ledger: Ledger,
+    pub(super) storm: Option<super::infiltration::Storm<'a>>,
     /// Times a global step was taken again with finer levels.
     pub refined: u64,
     edge: Vec<Edge>,
@@ -236,6 +237,7 @@ impl<'a> Engine<'a> {
             p,
             state: State::default(),
             ledger: Ledger::default(),
+            storm: super::infiltration::Storm::new(p),
             refined: 0,
             edge,
             inflows,
@@ -1131,13 +1133,26 @@ impl<'a> Engine<'a> {
         if self.raining
             && let (Some(shower), Some(rain)) = (&mut self.shower, &self.p.rain)
         {
-            shower.set((&self.p.mesh, rain), self.grain, self.now, g);
+            if let Some(storm) = &self.storm {
+                shower.distribute(
+                    &self.p.mesh,
+                    self.grain,
+                    super::weather::Rates::PerCell(&storm.excess),
+                );
+            } else {
+                shower.set((&self.p.mesh, rain), self.grain, self.now, g);
+            }
         }
     }
 
     /// Takes one global step of `ticks` ticks after [`Engine::limits`]; `again` after a refusal, which
     /// keeps the levels. Returns false, with the state as it was, when the step is refused.
-    pub fn step(&mut self, ticks: i64, again: bool) -> bool {
+    pub fn step(&mut self, ticks: i64, again: bool) -> Result<bool, crate::quarantine::Mode2Error> {
+        if self.raining
+            && let (Some(storm), Some(rain)) = (&mut self.storm, &self.p.rain)
+        {
+            storm.trial(rain, self.now, ticks)?;
+        }
         self.pour(ticks);
         let g = seconds(ticks);
         if let (true, Some(w)) = (again, &mut self.whole) {
@@ -1211,7 +1226,7 @@ impl<'a> Engine<'a> {
                 self.restore();
                 self.culverts.after_refusal();
             }
-            return good;
+            return Ok(good);
         }
     }
 
@@ -1322,6 +1337,11 @@ impl<'a> Engine<'a> {
         let sources = self.source_cells.iter().map(|&c| self.source[c as usize]);
         l.sources += sources.sum::<f64>() * g;
         if let Some(shower) = &self.shower {
+            if self.raining
+                && let (Some(storm), Some(rain)) = (&mut self.storm, &self.p.rain)
+            {
+                storm.accept(rain, &self.p.mesh.cell.plan, &shower.flow, g);
+            }
             let [taken, missed] = shower.sums(self.grain);
             l.rain += taken * g;
             l.rain_missed += missed * g;
@@ -1468,12 +1488,15 @@ mod tests {
             let (before, ledger) = (e.state.clone(), e.ledger);
             for bad in [f64::NAN, f64::INFINITY] {
                 e.keep.fill(bad);
-                assert!(!e.step(TICKS_PER_SECOND / 10, false), "{symmetric} {bad}");
+                assert!(
+                    !e.step(TICKS_PER_SECOND / 10, false).unwrap(),
+                    "{symmetric} {bad}"
+                );
                 assert_eq!(e.state, before, "{symmetric} {bad}");
                 assert_eq!(e.ledger, ledger);
             }
             e.keep.fill(1.0);
-            assert!(e.step(TICKS_PER_SECOND / 10, true));
+            assert!(e.step(TICKS_PER_SECOND / 10, true).unwrap());
             assert_ne!(e.state, before);
         }
     }

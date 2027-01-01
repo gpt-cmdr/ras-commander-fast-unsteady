@@ -166,6 +166,7 @@ struct Api {
     set_stages: unsafe extern "C" fn(Handle, *const f64, *const f64) -> c_int,
     limits: unsafe extern "C" fn(Handle, *const f64, *const f64, *mut f64) -> c_int,
     step: unsafe extern "C" fn(Handle, f64, c_int, c_int, *const f64, *mut c_int) -> c_int,
+    read_rain_flow: Option<unsafe extern "C" fn(Handle, *mut f64) -> c_int>,
     read_diag: unsafe extern "C" fn(Handle, *mut f64, *mut u8, *mut u8) -> c_int,
     culverts: CulvertApi,
 }
@@ -250,6 +251,11 @@ impl Library {
             limits: symbol!("limits"),
             step: symbol!("step"),
             read_diag: symbol!("read_diag"),
+            // SAFETY: optional ABI 3 export as declared in ras2025_lts.h.
+            read_rain_flow: unsafe {
+                platform::symbol(handle, c"fu_gpu_r25_read_rain_flow".as_ptr())
+                    .map(|ptr| as_function(ptr))
+            },
             culverts: CulvertApi {
                 set: symbol!("set_culverts"),
                 rest: symbol!("rest_culverts"),
@@ -450,6 +456,8 @@ pub struct GpuEngine<'a> {
     mean: Vec<f64>,
     // Number of row starts through now. None after an interval spanning rows.
     cached_row: Option<usize>,
+    storm: Option<super::infiltration::Storm<'a>>,
+    rain_flow: Vec<f64>,
 }
 
 // SAFETY: an engine is used from one thread at a time (`&mut self`); it may move between threads.
@@ -467,6 +475,20 @@ impl<'a> GpuEngine<'a> {
         let m = &p.mesh;
         let stages = StageLines::new(p);
         let flat = flatten(p, &stages);
+        // Distinct soil states require one rate per physical cell even on a
+        // constant storm. Leave the original compressed mapping intact otherwise.
+        let per_cell = p.rain.is_some() && p.infiltration.is_some();
+        if per_cell && lib.api.read_rain_flow.is_none() {
+            return Err(Mode2Error::Input(format!(
+                "{} requires a GPU library with rain flow readback",
+                super::infiltration::KEY
+            )));
+        }
+        let identity: Vec<_> = if per_cell {
+            (0..m.nc as u32).collect()
+        } else {
+            vec![]
+        };
         let raw = RawMesh {
             nc: m.nc as u64,
             nf: m.nf as u64,
@@ -481,7 +503,11 @@ impl<'a> GpuEngine<'a> {
             rating_faces: flat.rating_faces.len() as u64,
             n_sources: flat.source_cells.len() as u64,
             source_cells: flat.source_cells.as_ptr(),
-            rain_columns: p.rain.as_ref().map_or(0, |r| r.columns as u64),
+            rain_columns: if per_cell {
+                m.nc as u64
+            } else {
+                p.rain.as_ref().map_or(0, |r| r.columns as u64)
+            },
             a: m.a.as_ptr(),
             b: m.b.as_ptr(),
             nx: m.nx.as_ptr(),
@@ -518,10 +544,13 @@ impl<'a> GpuEngine<'a> {
             rating_flow: flat.rating_flow.as_ptr(),
             rating_share: flat.rating_share.as_ptr(),
             rating_faces_flat: flat.rating_faces.as_ptr(),
-            rain_column: p
-                .rain
-                .as_ref()
-                .map_or(std::ptr::null(), |r| r.column.as_ptr()),
+            rain_column: if per_cell {
+                identity.as_ptr()
+            } else {
+                p.rain
+                    .as_ref()
+                    .map_or(std::ptr::null(), |r| r.column.as_ptr())
+            },
         };
         let cfg = RawConfig {
             gravity: p.constants.gravity,
@@ -566,6 +595,8 @@ impl<'a> GpuEngine<'a> {
             now: 0,
             mean: Vec::new(),
             cached_row: None,
+            storm: super::infiltration::Storm::new(p),
+            rain_flow: if per_cell { vec![0.; m.nc] } else { vec![] },
         };
         if p.plan.global || p.plan.mixing.is_some() {
             let mixing = p
@@ -789,14 +820,20 @@ impl<'a> GpuEngine<'a> {
         if self.raining
             && let Some(rain) = &self.p.rain
         {
-            // A step ending exactly at a row boundary still takes just the old rate.
-            // Recompute weighted means for crossing steps and their shortened retries.
-            let row = rain.ticks.partition_point(|&t| t <= self.now);
-            let single = rain.ticks.get(row).is_none_or(|&t| self.now + g <= t);
-            if !single || self.cached_row != Some(row) {
-                rain.mean(self.now, g, &mut self.mean);
-                update = self.mean.as_ptr();
-                self.cached_row = single.then_some(row);
+            if let Some(storm) = &mut self.storm {
+                // Recompute even within a cached row and on a shorter retry.
+                storm.trial(rain, self.now, g)?;
+                update = storm.excess.as_ptr();
+            } else {
+                // A step ending exactly at a row boundary still takes just the old rate.
+                // Recompute weighted means for crossing steps and their shortened retries.
+                let row = rain.ticks.partition_point(|&t| t <= self.now);
+                let single = rain.ticks.get(row).is_none_or(|&t| self.now + g <= t);
+                if !single || self.cached_row != Some(row) {
+                    rain.mean(self.now, g, &mut self.mean);
+                    update = self.mean.as_ptr();
+                    self.cached_row = single.then_some(row);
+                }
             }
         }
         // SAFETY: update is NULL to reuse device rates or points to rain_columns
@@ -814,6 +851,17 @@ impl<'a> GpuEngine<'a> {
         self.check(rc, "the GPU step failed")?;
         let accepted = accepted != 0;
         if accepted {
+            if self.raining
+                && let Some(read) = self.lib.api.read_rain_flow
+                && self.storm.is_some()
+            {
+                // SAFETY: a live engine with rain and one double per cell.
+                let rc = unsafe { read(self.engine, self.rain_flow.as_mut_ptr()) };
+                self.check(rc, "reading the accepted rain flows failed")?;
+                if let (Some(storm), Some(rain)) = (&mut self.storm, &self.p.rain) {
+                    storm.accept(rain, &self.p.mesh.cell.plan, &self.rain_flow, seconds(g));
+                }
+            }
             self.held = false;
         }
         Ok(accepted)
@@ -989,6 +1037,7 @@ pub fn run_gpu(
     report.retries = clock.retries;
     report.refined = end.refined;
     report.end_volume = end.vol.iter().sum();
+    report.rain_by_cell = e.storm.take().map(super::infiltration::Storm::finish);
     report.ledger = end.ledger;
     report.check(p)?;
     report.wall_s = started.elapsed().as_secs_f64();

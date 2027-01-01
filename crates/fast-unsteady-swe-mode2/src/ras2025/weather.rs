@@ -367,6 +367,17 @@ pub(super) struct Shower {
     every: Vec<u32>,
 }
 
+/// The rates used in an attempt, indexed by raster column or by physical cell.
+pub(super) enum Rates<'a> {
+    Columns(&'a [u32]),
+    PerCell(&'a [f64]),
+}
+
+struct Mapped<'a> {
+    column: &'a [u32],
+    mean: &'a [f64],
+}
+
 impl Shower {
     pub fn new(m: &Mesh, touched: &[u32]) -> Self {
         let mut flags = vec![false; m.nc];
@@ -453,7 +464,22 @@ impl Shower {
     /// what that one left.
     pub fn set(&mut self, (m, rain): (&Mesh, &Rain), grain: usize, from: i64, length: i64) {
         rain.mean(from, length, &mut self.mean);
-        let (mean, stirs) = (&self.mean, &self.stirs);
+        self.distribute(m, grain, Rates::Columns(&rain.column));
+    }
+
+    /// Give the same face-selection rule either raster rates or in-solver excess.
+    pub fn distribute(&mut self, m: &Mesh, grain: usize, rates: Rates<'_>) {
+        let rain = match rates {
+            Rates::Columns(column) => Mapped {
+                column,
+                mean: &self.mean,
+            },
+            Rates::PerCell(mean) => Mapped {
+                column: &self.every,
+                mean,
+            },
+        };
+        let (mean, stirs) = (rain.mean, &self.stirs);
         let out = (&mut self.falls[..], &mut self.flow[..]);
         each(grain, &self.every, out, |c, i, (falls, flow)| {
             falls[i] = mean[rain.column[c] as usize] * m.cell.plan[c];

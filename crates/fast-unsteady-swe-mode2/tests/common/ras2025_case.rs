@@ -592,6 +592,10 @@ fn raster_dataset(raster: &Raster) -> Dataset {
 
 /// Writes the case to a new file.
 pub fn write(path: &Path, case: &Case) {
+    fast_unsteady_h5::write_new(&prepared(case), path).unwrap();
+}
+
+pub fn prepared(case: &Case) -> File {
     let node = |i: usize, j: usize| (j * (NX + 1) + i) as i32;
     let cell = |i: usize, j: usize| (j * NX + i) as i32;
     let mut nodes = Vec::new();
@@ -887,7 +891,7 @@ pub fn write(path: &Path, case: &Case) {
         list.retain(|a| a.name != attr.name);
         list.push(attr.clone());
     }
-    let file = File {
+    File {
         attrs: root,
         datasets,
         group_attrs: groups
@@ -895,8 +899,7 @@ pub fn write(path: &Path, case: &Case) {
             .map(|(g, attrs)| (g.to_string(), attrs))
             .collect(),
         ..File::default()
-    };
-    fast_unsteady_h5::write_new(&file, path).unwrap();
+    }
 }
 
 /// A path for a new file in the system's temporary directory, removed when dropped.

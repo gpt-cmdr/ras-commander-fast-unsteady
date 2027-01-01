@@ -242,10 +242,54 @@ outflow limit of a cell counts the rain of the step before against its outflow.
 A run without rain takes none of these paths, and its results are the same to the bit as before rain was
 added.
 
-**Infiltration.** HEC-RAS 2025 `0.1.0.5048-dev` has none. It has no loss input among its layers, plan
-settings or prepared groups, and a loss group put into a file by hand changes no bit of its result. So
-there is nothing to compare a loss method with, and this program has none either: it refuses a file that
-names one. To run with losses, take them off the rain first and give the rest as gridded rain.
+### In-solver infiltration
+
+HEC-RAS 2025 `0.1.0.5048-dev` has no infiltration model. Its converter drops loss
+layers. By default Mode 2b refuses files that name one. The following **non-regulatory
+extension** requires both keys and takes **gross precipitation**. Feeding it previously
+computed excess would subtract losses twice.
+
+```sh
+fast-unsteady solve "<plan>.r2r.h5" --physics ras2025-explicit \
+    --allow-unqualified-feature physics.ras2025_explicit \
+    --allow-unqualified-feature physics.ras2025_explicit.infiltration \
+    --out <new-file>.h5
+```
+
+Supply a US Customary prepared 2025 file with `Geometry/2D Flow Areas/<area>/Infiltration`
+groups in the [2D loss format](2d-infiltration.md). A 7.0.2 plan HDF is a different
+input format. Each parameter is a binary32 array in physical cell order, one value per
+cell, without ghost cells. The supported parameter sets are
+
+- **SCS Curve Number** uses `Curve Number`, `Abstraction Ratio`, `Minimum Infiltration Rate`
+  (in/hr) and one `Properties` row named `SCS Initial Loss Reset Time` (hours).
+- **Green-Ampt** uses `Wetting Front Suction` (in), `Saturated Hydraulic Conductivity`
+  (in/hr), `Initial Soil Water Content`, `Saturated Soil Water Content`,
+  `Residual Soil Water Content` and `Pore Size Distribution Index`.
+- **Deficit and Constant** uses `Initial Deficit` and `Maximum Deficit` (in) and
+  `Potential Percolation Rate` (in/hr).
+
+An optional sibling `Percent Impervious/Percent Impervious` array gives the percent
+that bypasses infiltration. A negative entry uses the 2D default of fully pervious.
+An area without a layer passes all rain through. Mixed methods within a layer,
+unknown datasets, a percent layer alone and active evapotranspiration are refused.
+
+For each attempted global step after warm-up, the host takes the mean rain in ft/s,
+applies the same per-cell trial calculation as the 2D solver, and feeds the resulting
+excess rates to all local levels. Refinement reuses that trial. A shortened retry
+recalculates from the last accepted soil state. Only acceptance advances the storm
+and its volume counters. CUDA needs a rebuilt ABI 3 library with
+`fu_gpu_r25_read_rain_flow` to read back the water each cell actually took.
+
+The receipt records `unqualified_features_used` and gives cumulative volumes in ft³
+for the run and each area, with arrays under `rain_by_cell` in physical cell order.
+The HDF records `InfiltrationFeature` and the four cell volumes. These totals span
+the entire run, including any curve-number resets. To rounding,
+
+- `rain_gross_ft3 = infiltration_loss_ft3 + rain_excess_ft3`
+- `rain_ft3 = rain_excess_ft3 - rain_not_taken_ft3`. The reference rule for missed
+  rain on dry ground applies to excess. Infiltration alone never changes that rule.
+- `end_volume_ft3 - start_volume_ft3 = boundary_inflow_ft3 + internal_sources_ft3 + rain_ft3 - boundary_outflow_ft3`.
 
 ## What it refuses
 
@@ -256,7 +300,7 @@ Mode 2b refuses the following inputs by name before writing output (exit code 3)
 - Missing or duplicate area names, connections between areas, ambiguous boundary lines,
   unsupported structures or [culvert types](#culverts), stage lines inside an area and
   unsupported boundary types.
-- Unsupported precipitation types, infiltration, other losses, nonzero wind or
+- Unsupported precipitation types, infiltration without its extension, other losses, nonzero wind or
   evapotranspiration, an advection implicit factor outside the supported values 0 and 1,
   and a plan window different from the boundary-condition window.
 - *Units that disagree.* The project units must be `USC` and the results units `USCustomary`, the pair

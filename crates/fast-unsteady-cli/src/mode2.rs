@@ -7,6 +7,7 @@ use fast_unsteady_swe_mode2::{
     native_drive, output, ras2025,
 };
 use std::time::Instant;
+mod infiltration;
 
 /// Runs a research physics that the caller named and opted in to; `None` for anything else.
 pub(super) fn admitted(args: &Args, flags: &[String]) -> Option<ExitCode> {
@@ -93,7 +94,11 @@ fn drive_ras2025(
         )));
     }
     let t_read = Instant::now();
-    let problem = ras2025::multi_area::load(input)?;
+    let extension = ras2025::infiltration::Extension::from_allowed_features(
+        args.allow_unqualified.iter().map(String::as_str),
+        infiltration::read,
+    );
+    let problem = ras2025::multi_area::load_with(input, extension.as_ref())?;
     let read_s = t_read.elapsed().as_secs_f64();
     let engine = if gpu { "gpu" } else { "cpu" };
     let t_solve = Instant::now();
@@ -109,7 +114,7 @@ fn drive_ras2025(
     let write_s = t_write.elapsed().as_secs_f64();
     let total_s = t_total.elapsed().as_secs_f64();
     let area_summary = |p: &ras2025::Problem, r: &ras2025::Report| {
-        json!({
+        let mut summary = json!({
             "cells": p.mesh.nc,
             "faces": p.mesh.nf,
             "rows": r.rows.time.len(),
@@ -127,7 +132,18 @@ fn drive_ras2025(
             "rain_not_taken_ft3": r.ledger.rain_missed,
             "volume_error": r.volume_error(),
             "wall_s": r.wall_s,
-        })
+        });
+        if let (Some(layer), Some(cells)) = (&p.infiltration, &r.rain_by_cell) {
+            summary["infiltration_method"] = json!(layer.method());
+            infiltration::add_totals(&mut summary, cells.iter().copied().sum());
+            summary["rain_by_cell"] = json!({
+                "rain_gross_ft3": cells.iter().map(|v| v.gross).collect::<Vec<_>>(),
+                "infiltration_loss_ft3": cells.iter().map(|v| v.loss).collect::<Vec<_>>(),
+                "rain_excess_ft3": cells.iter().map(|v| v.excess).collect::<Vec<_>>(),
+                "rain_not_taken_ft3": cells.iter().map(|v| v.missed).collect::<Vec<_>>(),
+            });
+        }
+        summary
     };
     let run_summary = if problem.is_single() {
         area_summary(&problem.areas[0], &report.areas[0])
@@ -190,7 +206,20 @@ fn drive_ras2025(
                 summary
             })
             .collect();
-        receipt["areas"] = json!(per_area);
+        receipt["areas"] = serde_json::Value::Array(per_area);
+        if let Some(total) = report.total_rain() {
+            infiltration::add_totals(&mut receipt["run"], total);
+        }
+    }
+    if extension.is_some() {
+        receipt
+            .as_object_mut()
+            .unwrap()
+            .entry("unqualified_features_used")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap()
+            .push(json!(super::dispatch::RAS2025_INFILTRATION));
     }
     Ok(receipt)
 }

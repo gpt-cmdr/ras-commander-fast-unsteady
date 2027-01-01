@@ -223,6 +223,9 @@ fn gate_stance(gate: Gate, plan: &Plan) -> Stance {
 fn feature_stance(key: &str, plan: &Plan) -> Stance {
     use Stance::{Choice, Run};
     match key {
+        dispatch::RAS2025_INFILTRATION => {
+            stop("in-solver infiltration is an extension beyond HEC-RAS 2025 0.1.0.5048-dev")
+        }
         route::UNQUALIFIED_RAIN if plan.swe_elm => Run(FEW_MODELS),
         route::UNQUALIFIED_RAIN
         | route::UNQUALIFIED_ADAPTIVE
@@ -422,6 +425,13 @@ mod tests {
         "physics.swe_sx",
         "physics.ras2025_explicit",
     ];
+
+    #[test]
+    fn in_solver_infiltration_is_never_automatic() {
+        let key = dispatch::RAS2025_INFILTRATION;
+        assert!(matches!(stance(key, &dw()), Stance::Stop(_)));
+        assert!(!candidates(&dw()).contains(&key));
+    }
 
     #[test]
     fn every_key_has_an_entry() {

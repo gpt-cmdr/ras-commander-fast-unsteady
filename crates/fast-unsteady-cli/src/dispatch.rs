@@ -36,6 +36,7 @@ use fast_unsteady_fd1d::{
     Refusal,
     model::{InlineOptIns, Model},
 };
+pub use fast_unsteady_swe_mode2::ras2025::infiltration::KEY as RAS2025_INFILTRATION;
 
 /// The FV 1D linear-solver backend the caller asked for (`--solver`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -320,6 +321,7 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     route::UNQUALIFIED_SLAB_CHECKPOINT,
     route::ADVANCED_CONVERGENCE,
     fast_unsteady_2d::wind::WIND_KEY,
+    RAS2025_INFILTRATION,
     route::PHYSICS_SWE_HLL_TSG,
     route::PHYSICS_SWE_SX,
     route::PHYSICS_RAS2025_EXPLICIT,
@@ -2277,6 +2279,7 @@ mod tests {
                 "run.slab_checkpoint",
                 "plan.2d_advanced_convergence",
                 "event.wind",
+                "physics.ras2025_explicit.infiltration",
                 "physics.swe_hll_tsg",
                 "physics.swe_sx",
                 "physics.ras2025_explicit",
