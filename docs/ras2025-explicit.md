@@ -291,6 +291,40 @@ the entire run, including any curve-number resets. To rounding,
   rain on dry ground applies to excess. Infiltration alone never changes that rule.
 - `end_volume_ft3 - start_volume_ft3 = boundary_inflow_ft3 + internal_sources_ft3 + rain_ft3 - boundary_outflow_ft3`.
 
+#### Native and synthetic comparisons
+
+The native checks used HEC-RAS 7.0.2 cumulative depths, stored as binary32
+inches. A test build combined infiltration with the separate first-step dry-rain
+change in [PR #93](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/pull/93).
+Both options were on. The driver supplied full meshes, gross precipitation
+and loss parameters to Mode 2b. Dry starts, closed external faces and omitted
+structures isolate rainfall partitioning. The checks cover cumulative rain
+loss and excess. They do not qualify the hydraulic solution.
+
+Cummins2D and MIDG02 both use SCS Curve Number without Percent Impervious.
+The other three checks used public four-hour p02 derivatives identified by row
+in [the native result inventory](../equivalence/native-results.json). The table
+gives the largest absolute depth differences over physical cells at the end of
+each window. All five runs reported zero missed rain.
+
+| Method | Native case | Max loss difference (in) | Max excess difference (in) |
+|---|---|---:|---:|
+| Curve Number | Cummins2D, 20-minute peak storm | 2.623e-7 | 2.490e-7 |
+| Curve Number | MIDG02, four hours | 1.808e-6 | 2.148e-6 |
+| Curve Number with Percent Impervious | p02, row 303 | 7.582e-8 | 3.401e-7 |
+| Green-Ampt | p02, row 100 | 7.989e-6 | 7.999e-6 |
+| Deficit and Constant | p02, row 97 | 1.514e-8 | 6.845e-8 |
+
+Green-Ampt is sensitive to the time step. Mode 2b subdivided the 120 s base
+intervals into 1,263 accepted steps. A separate replay of the loss equations
+at the native 120 s interval reduced the maximum excess difference to 5.267e-8 in.
+
+In synthetic tests all four configurations matched the 2D accepted-state loss
+and excess calculations within 1e-12 ft. CPU and physical GTX 1660 Ti results
+matched bit for bit for constant and gridded rain with first-step dry rain both
+off and on. The two large storms also matched bit for bit on CPU and GPU for
+the saved hydraulic rows, step counts and rain ledgers.
+
 ## What it refuses
 
 Mode 2b refuses the following inputs by name before writing output (exit code 3).
