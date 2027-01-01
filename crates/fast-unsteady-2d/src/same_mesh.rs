@@ -114,6 +114,13 @@ pub struct ConnectionRow {
 }
 
 impl ConnectionRow {
+    fn is_internal_flow_boundary(&self) -> bool {
+        self.mode == "Weir/Gate/Culverts"
+            && (self.use_2d_for_overflow == Some(0.0)
+                || self.gate_groups.is_some_and(|n| n > 0.0)
+                || self.culvert_groups.is_some_and(|n| n > 0.0))
+    }
+
     /// Whether the rating-curve flag is set on a structure that has no rating curve.
     fn has_empty_rc_family(&self) -> bool {
         self.use_rc_family.is_some_and(|v| v != 0.0) && self.rc_count == Some(0.0)
@@ -925,6 +932,20 @@ impl StructureTable {
     }
 }
 
+/// Only the tested internal-flow forms. A rating curve alone is not a gate or a culvert.
+pub(crate) fn internal_flow_connections(h: &H5) -> Result<Vec<(usize, String, String)>, String> {
+    let table = StructureTable::read(h)?;
+    Ok(table
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| StructureTable::is_same_mesh(item))
+        .map(|(id, item)| (id, item[3].clone(), table.row(id)))
+        .filter(|(_, _, row)| row.is_internal_flow_boundary())
+        .map(|(id, area, row)| (id, area, row.name))
+        .collect())
+}
+
 fn at(values: &Option<Vec<f64>>, i: usize) -> Option<f64> {
     values.as_ref().and_then(|v| v.get(i).copied())
 }
@@ -1276,6 +1297,23 @@ mod tests {
             use_velocity_into_2d: Some(0.0),
             use_ws_for_weir_reference: Some(1.0),
         }
+    }
+
+    #[test]
+    fn only_weir_overflow_gates_or_culverts_mark_both_sides() {
+        let mut row = qualified_row();
+        assert!(row.is_internal_flow_boundary());
+        row.gate_groups = Some(0.0);
+        assert!(!row.is_internal_flow_boundary());
+        row.rc_count = Some(1.0);
+        assert!(!row.is_internal_flow_boundary());
+        row.culvert_groups = Some(1.0);
+        assert!(row.is_internal_flow_boundary());
+        row.culvert_groups = Some(0.0);
+        row.use_2d_for_overflow = Some(0.0);
+        assert!(row.is_internal_flow_boundary());
+        row.mode = crate::bridge::MODE.into();
+        assert!(!row.is_internal_flow_boundary());
     }
 
     fn dw_plan() -> PlanContext {

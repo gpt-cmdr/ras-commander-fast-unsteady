@@ -299,6 +299,16 @@ fn faces_and_sides(name: &str, area: &FlowArea, points: &[usize]) -> Result<Face
     Ok((faces, right, left))
 }
 
+/// Read the very same side lists used to place a link, before hydraulic checks
+/// (for example, an unsupported remote outlet) can stop the model read.
+pub(crate) fn boundary_cells(
+    lines: &[&str],
+    name: &str,
+) -> Result<impl Iterator<Item = usize>, String> {
+    let record = Record::find(lines, name)?;
+    Ok(record.hw_cells.into_iter().chain(record.tw_cells))
+}
+
 /// One `Conn` record of the execution sidecar.
 #[derive(Debug, PartialEq)]
 struct Record {

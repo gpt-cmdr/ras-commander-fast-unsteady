@@ -652,6 +652,10 @@ A plan that the default admission supports is not affected: it takes no key and 
 `--qualified-only` refuses every feature that is not qualified, unless its key is given. Use it where a run
 must stop instead of warn.
 
+For a diffusion-wave bridge plan with an internal flow hydrograph, both rule sets require
+`--allow-unqualified-feature geometry.2d_bridges`. If the line crosses a [bridge deck cell](2d-bridges.md#internal-flow-boundaries-in-deck-cells),
+both rule sets refuse the plan even with the flag and even at zero flow.
+
 | Key | Without the key |
 |---|---|
 | `event.2d_rainfall` | Runs with a warning. Fixed-step SWE-ELM rain matches HEC-RAS on few models. |

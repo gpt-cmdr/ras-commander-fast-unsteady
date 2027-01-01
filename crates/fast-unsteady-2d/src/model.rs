@@ -1582,6 +1582,10 @@ impl Model {
         inputs: Admissions,
     ) -> Result<Self, String> {
         let bridges = crate::bridge::Bridge::read_all(bundle)?;
+        // Also check direct reads and controls without drag, before placing any outlets.
+        if let Some(detail) = crate::bridge::collision::check(bundle, &bridges)? {
+            return Err(format!("{}: {detail}", crate::bridge::KEY));
+        }
         let rows = bundle
             .h5
             .compound_strings("Geometry/Structures/Attributes", &["Type"])?;
