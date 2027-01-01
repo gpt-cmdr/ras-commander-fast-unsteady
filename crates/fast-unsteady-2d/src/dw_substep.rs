@@ -70,7 +70,7 @@ impl Default for Config {
             rings: 2,
             max_fraction: 0.05,
             estimator: Estimator::Stage,
-            full_closure: true,
+            full_closure: false,
         }
     }
 }

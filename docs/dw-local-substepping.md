@@ -26,7 +26,7 @@ reject invalid settings with exit code 2 before opening the plan.
 | `FAST_UNSTEADY_DW_LOCAL_RINGS` | 2 | Minimum number of neighboring cell rings, from 2 through 64 |
 | `FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION` | 0.05 | Fraction of active cells available for local refinement, greater than 0 and at most 1 |
 | `FAST_UNSTEADY_DW_LOCAL_ESTIMATOR` | `stage` | Use `stage` or `hydraulic` for the temporal error test |
-| `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE` | 1 | Set to 1 for an additional whole-mesh closure check or 0 for patch closure alone |
+| `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE` | 0 | Set to 1 for an additional whole-mesh closure check or 0 for patch closure alone |
 
 For example, in PowerShell, `$env:FAST_UNSTEADY_DW_LOCAL_M = '4'` selects four pieces.
 The receipt records `tol_ft`, `m` (also `M`), `rings`, `max_fraction`, `estimator` and `full_closure`
@@ -119,7 +119,9 @@ net prescribed cut volume. Its limit is
 With `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE=1`, a second check uses all physical cells and
 all external transfers. Cut fluxes then cancel. A failure of either check discards the trial.
 The second check can reject a locally balanced patch because of residuals in the unchanged
-coarse exterior. Coarse steps retained without marks keep their original convergence and volume rules.
+coarse exterior. This can change which intervals are accepted near a moving front.
+Use the additional check to reproduce the earlier whole-mesh rejection rule and to
+diagnose a suspected leak across the cut. Coarse steps retained without marks keep their original convergence and volume rules.
 
 ## External withdrawals
 

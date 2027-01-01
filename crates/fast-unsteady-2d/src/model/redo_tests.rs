@@ -666,6 +666,49 @@ pub(super) fn adaptive_valley(loss: bool) -> Model {
 }
 
 #[cfg(feature = "faer")]
+#[test]
+fn substep_wetting_front_checks_patch_and_optional_exterior() {
+    assert!(!dw_substep::Config::default().full_closure);
+    for adaptive in [false, true] {
+        for full_closure in [false, true] {
+            let mut model = adaptive_valley(false);
+            model.initial_elevations[0] = Some(103.9);
+            model.precipitation = None;
+            model.substep = Some(dw_substep::Config {
+                full_closure,
+                max_fraction: 0.5,
+                ..Default::default()
+            });
+            let area = if adaptive {
+                model
+                    .run_native_courant(solver, 30, 30, false)
+                    .unwrap()
+                    .areas
+                    .remove(0)
+            } else {
+                model.native_courant = None;
+                model
+                    .run_fixed_step_outputs(solver, 30)
+                    .unwrap()
+                    .areas
+                    .remove(0)
+            };
+            let stats = area.substep.unwrap();
+            assert!(stats.steps > stats.full_fallbacks && stats.full_fallbacks > 0);
+            assert!(stats.mass_closure_ft3.is_finite());
+            // A release reaches an initially dry west-boundary cell.
+            let z = area
+                .water_surface
+                .chunks_exact(area.cell_count)
+                .map(|row| row[360])
+                .collect::<Vec<_>>();
+            let bed = model.geometry.areas[0].mesh.cells[360].minimum_elevation;
+            assert!(z[0] <= bed && z.iter().any(|&stage| stage > bed));
+        }
+    }
+}
+
+#[cfg(feature = "faer")]
 thread_local! {
     static TRACE: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
 }

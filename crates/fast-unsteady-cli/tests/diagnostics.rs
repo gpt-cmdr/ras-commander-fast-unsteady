@@ -586,7 +586,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let settings = &on.report["engine_report"]["dw_local_substep"];
     assert_eq!(settings["max_fraction"], 0.05);
     assert_eq!(settings["estimator"], "stage");
-    assert_eq!(settings["full_closure"], true);
+    assert_eq!(settings["full_closure"], false);
     assert_eq!(on.report["engine_report"]["substep_steps"], 0);
     assert_eq!(on.report["engine_report"]["substep_seconds"], 0.0);
     assert_eq!(final_stages(&plain), final_stages(&quiet));
