@@ -161,6 +161,7 @@ struct Api {
         *mut u64,
     ) -> c_int,
     clear_ledger: unsafe extern "C" fn(Handle) -> c_int,
+    enable_first_step_dry_rain: Option<unsafe extern "C" fn(Handle) -> c_int>,
     set_scheme: unsafe extern "C" fn(Handle, c_int, *const f64) -> c_int,
     set_stage_lines: unsafe extern "C" fn(Handle, u64, u64, *const u32) -> c_int,
     set_stages: unsafe extern "C" fn(Handle, *const f64, *const f64) -> c_int,
@@ -244,6 +245,12 @@ impl Library {
             set_state: symbol!("set_state"),
             read_state: symbol!("read_state"),
             clear_ledger: symbol!("clear_ledger"),
+            // SAFETY: optional ABI 3 extension with the signature in ras2025_lts.h.
+            // Older libraries still run the reference scheme.
+            enable_first_step_dry_rain: unsafe {
+                platform::symbol(handle, c"fu_gpu_r25_enable_first_step_dry_rain".as_ptr())
+                    .map(|ptr| as_function(ptr))
+            },
             set_scheme: symbol!("set_scheme"),
             set_stage_lines: symbol!("set_stage_lines"),
             set_stages: symbol!("set_stages"),
@@ -935,6 +942,17 @@ pub fn run_gpu(
     p.check()?;
     let started = std::time::Instant::now();
     let mut e = GpuEngine::new(lib, p, device)?;
+    if token.first_step_dry_rain() {
+        let enable = e.lib.api.enable_first_step_dry_rain.ok_or_else(|| {
+            Mode2Error::Input(format!(
+                "{} requires a GPU library built with first-step dry rain support",
+                crate::quarantine::FIRST_STEP_DRY_RAIN
+            ))
+        })?;
+        // SAFETY: a live engine, before any step or CUDA graph capture.
+        let rc = unsafe { enable(e.engine) };
+        e.check(rc, "enabling first-step dry rain failed")?;
+    }
     let mut clock = Clock::default();
     let mut report = Report::default();
     let base = p.plan.base_step;

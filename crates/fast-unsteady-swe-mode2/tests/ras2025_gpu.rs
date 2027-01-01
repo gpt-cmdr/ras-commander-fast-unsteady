@@ -212,6 +212,43 @@ fn the_host_reference_gives_the_cpu_bits() {
 }
 
 #[test]
+fn first_step_dry_rain_matches_the_cpu_with_and_without_the_extra_key() {
+    let Some(lib) = library() else { return };
+    let mode = PhysicsMode::Ras2025Explicit;
+    let opted = UnqualifiedMode2Token::from_allowed_features(
+        mode,
+        [case::DRY_RAIN_KEY, mode.feature_key()],
+    )
+    .unwrap();
+    let global = Case::new(true, true, 1, 1.0)
+        .global()
+        .moving([0.0; 3], 0.0, [0.0; 2])
+        .rained_on(case::Rain::Gridded(case::Raster::over_the_mesh(
+            &[11.0, 18.0],
+            54.0,
+        )));
+    let mut storms = vec![("first-step", case::dry_rain()), ("delayed-global", global)];
+    storms.extend(case::rain_cases().into_iter().map(|(n, c, ..)| (n, c)));
+    let mut devices = vec![-1];
+    for (name, case) in storms {
+        let p = load(&format!("gpu-dry-{name}"), &case);
+        if name == "first-step" && GpuEngine::new(lib.clone(), &p, 0).is_ok() {
+            devices.push(0);
+        }
+        for grant in [&token(), &opted] {
+            let cpu = ras2025::run(grant, &p).unwrap();
+            if grant.first_step_dry_rain() {
+                assert_eq!(cpu.ledger.rain_missed, 0.0, "{name}");
+            }
+            for &device in &devices {
+                let gpu = run_gpu(grant, &p, lib.clone(), device).unwrap();
+                same(name, &cpu, &gpu);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_cuda_device_gives_the_cpu_bits() {
     let Some(lib) = library() else { return };
     let first = &cases()[2]; // three symmetric levels with advection

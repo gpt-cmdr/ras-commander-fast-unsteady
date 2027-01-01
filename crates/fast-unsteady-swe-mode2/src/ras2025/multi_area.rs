@@ -437,7 +437,7 @@ pub(super) fn run_in_tasks_of(
     let solve_all = || -> Result<Vec<Report>, Mode2Error> {
         let mut reports = Vec::with_capacity(p.areas.len());
         for area in &p.areas {
-            reports.push(super::run::solve(area, grain)?);
+            reports.push(super::run::solve(token, area, grain)?);
         }
         Ok(reports)
     };

@@ -511,8 +511,11 @@ impl<'a> Engine<'a> {
     }
 
     /// Lets the rain fall: a warm-up has none.
-    pub fn open_weather(&mut self) {
+    pub fn open_weather(&mut self, first_step_dry_rain: bool) {
         self.raining = self.p.rain.is_some();
+        if let Some(shower) = &mut self.shower {
+            shower.first_step_dry_rain = first_step_dry_rain;
+        }
     }
 
     /// Boundary flows and sources for a global step from time `t`, in full when `ramp` is 1.

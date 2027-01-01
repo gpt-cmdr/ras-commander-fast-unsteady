@@ -270,6 +270,9 @@ fn feature_stance(key: &str, plan: &Plan) -> Stance {
         route::UNQUALIFIED_AMG_SWE => {
             stop("CPU AMG on SWE-ELM had a 0.371 ft stage error in a prior comparison")
         }
+        dispatch::FIRST_STEP_DRY_RAIN => stop(
+            "HEC-RAS 2025 0.1.0.5048-dev skips the first rain on dry cells with no marked face",
+        ),
         // Rules, solvers, partial runs, other physics, and the name of a restart file, without
         // which the plan runs and the file is not written.
         route::UNQUALIFIED_ITERATION_CAP
@@ -451,6 +454,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn first_step_dry_rain_is_never_automatic() {
+        let key = dispatch::FIRST_STEP_DRY_RAIN;
+        assert!(matches!(stance(key, &dw()), Stance::Stop(_)));
+        assert!(!candidates(&dw()).contains(&key));
     }
 
     /// What a comparison contradicts stops only in the plans it was seen in.

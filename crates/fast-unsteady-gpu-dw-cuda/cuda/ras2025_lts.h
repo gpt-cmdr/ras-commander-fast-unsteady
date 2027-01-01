@@ -147,6 +147,10 @@ FU_R25_API int fu_gpu_r25_read_state(void* engine, double* vol, double* eta, dou
 // Zeroes the ledger and forgets what global steps hand on to the next (the end of a warm-up).
 FU_R25_API int fu_gpu_r25_clear_ledger(void* engine);
 
+// Optional ABI 3 extension. Call before any steps (including warm-up) to wake cells on
+// current positive rain. Without this call the reference rule applies for the whole run.
+FU_R25_API int fu_gpu_r25_enable_first_step_dry_rain(void* engine);
+
 // Once, right after `create` and before `set_state`, for a plan with either: `global_step` 1 for one
 // global step without levels (problem::Plan::global; needs levels == 1), and the coefficients of
 // turbulent mixing [base, longitudinal, transverse, smagorinsky] (diffusion::Mixing), or NULL.

@@ -278,7 +278,7 @@ pub(super) fn run_in_tasks_of(
         });
     }
     p.check()?;
-    let solve = || solve(p, grain);
+    let solve = || solve(token, p, grain);
     if threads <= 1 {
         return solve();
     }
@@ -291,7 +291,11 @@ pub(super) fn run_in_tasks_of(
         .install(solve)
 }
 
-pub(super) fn solve(p: &Problem, grain: usize) -> Result<Report, Mode2Error> {
+pub(super) fn solve(
+    token: &UnqualifiedMode2Token,
+    p: &Problem,
+    grain: usize,
+) -> Result<Report, Mode2Error> {
     let started = std::time::Instant::now();
     let mut e = Engine::new(p, grain);
     let mut clock = Clock::default();
@@ -314,7 +318,7 @@ pub(super) fn solve(p: &Problem, grain: usize) -> Result<Report, Mode2Error> {
     } else {
         e.set(&p.depth, &p.velocity);
     }
-    e.open_weather();
+    e.open_weather(token.first_step_dry_rain());
     report.start_volume = e.volume();
     // A value may be finite and still too large for the `f32` it is saved as, so the rows are
     // looked at as they are saved: the run stops there and not at its end.

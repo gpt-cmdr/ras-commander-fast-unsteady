@@ -37,6 +37,8 @@ use fast_unsteady_fd1d::{
     model::{InlineOptIns, Model},
 };
 
+pub use fast_unsteady_swe_mode2::quarantine::FIRST_STEP_DRY_RAIN;
+
 /// The FV 1D linear-solver backend the caller asked for (`--solver`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SolverChoice {
@@ -323,6 +325,7 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     route::PHYSICS_SWE_HLL_TSG,
     route::PHYSICS_SWE_SX,
     route::PHYSICS_RAS2025_EXPLICIT,
+    FIRST_STEP_DRY_RAIN,
 ];
 
 /// Keep each rated crossing's submerged curve index across lookups (assumption, FD 1D).
@@ -2280,6 +2283,7 @@ mod tests {
                 "physics.swe_hll_tsg",
                 "physics.swe_sx",
                 "physics.ras2025_explicit",
+                "physics.ras2025_explicit.first_step_dry_rain",
             ]
         );
         // The wind opt-in acts at the route precheck, through `Admissions::wind`; it waives no

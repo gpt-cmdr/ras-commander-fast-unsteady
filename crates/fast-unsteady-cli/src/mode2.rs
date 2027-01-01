@@ -179,6 +179,9 @@ fn drive_ras2025(
         "reference_solver_version": ras2025::load::REFERENCE_VERSION,
         "run": run_summary,
     });
+    if token.first_step_dry_rain() {
+        receipt["unqualified_features_used"] = json!([super::dispatch::FIRST_STEP_DRY_RAIN]);
+    }
     if !problem.is_single() {
         let per_area: Vec<_> = problem
             .areas
