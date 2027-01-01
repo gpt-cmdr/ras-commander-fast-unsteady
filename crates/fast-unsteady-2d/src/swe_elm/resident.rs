@@ -77,6 +77,9 @@ impl<'scope> ResidentRun<'scope> {
             let source = ring.clone();
             let rules = LineRules::later_rows(model);
             let mut recorded = AreaOutput::new(&area.mesh, &model.boundaries[0], 0, false);
+            // The solver keeps recording rain while the ring owns stage and velocity.
+            // Both advance distinct series in the original generation.
+            recorded.sink.clone_from(&output.sink);
             swap_rows(output, &mut recorded);
             let writer = RowWriter::start(
                 scope,
@@ -106,6 +109,9 @@ impl<'scope> ResidentRun<'scope> {
                         None,
                         rules,
                     );
+                    if job.base {
+                        output.stream_slim(&area.name)?;
+                    }
                     Ok(())
                 },
             );
@@ -170,7 +176,12 @@ impl<'scope> ResidentRun<'scope> {
 
 /// Exchange the series [`record_row`] appends to.
 fn swap_rows(a: &mut AreaOutput, b: &mut AreaOutput) {
+    use crate::model::BaseSeries;
     use std::mem::swap;
+    for series in [BaseSeries::WaterSurface, BaseSeries::FaceVelocity] {
+        let i = series as usize;
+        swap(&mut a.streamed[i], &mut b.streamed[i]);
+    }
     swap(&mut a.water_surface, &mut b.water_surface);
     swap(&mut a.face_velocity, &mut b.face_velocity);
     swap(&mut a.computations, &mut b.computations);

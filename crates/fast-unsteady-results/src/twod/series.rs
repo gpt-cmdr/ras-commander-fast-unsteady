@@ -60,6 +60,9 @@ pub enum SeriesValues<'a> {
     Values(&'a [f32]),
     /// Rows written to the staging file during the solve.
     Streamed(StreamedRows),
+    /// Shape only. The slim policy drops this dataset before encoding, retaining its
+    /// position in the profile receipt without collecting values during the solve.
+    Dropped,
 }
 
 impl<'a> From<&'a [f32]> for SeriesValues<'a> {
@@ -86,6 +89,7 @@ impl SeriesValues<'_> {
         match self {
             Self::Values(v) => v.is_empty(),
             Self::Streamed(s) => s.rows == 0,
+            Self::Dropped => false,
         }
     }
 
@@ -94,6 +98,7 @@ impl SeriesValues<'_> {
         match self {
             Self::Values(v) => rows.checked_mul(width) == Some(v.len()),
             Self::Streamed(s) => s.rows == rows && s.width == width,
+            Self::Dropped => true,
         }
     }
 
@@ -101,6 +106,7 @@ impl SeriesValues<'_> {
         match self {
             Self::Values(v) => Extremes::of(v),
             Self::Streamed(s) => s.extremes,
+            Self::Dropped => Extremes::default(),
         }
     }
 
@@ -117,6 +123,9 @@ impl SeriesValues<'_> {
         let shape = [rows as u64, width as u64];
         match self {
             Self::Values(v) => tree.datasets.push(f32_dataset(&path, &shape, v, attrs)),
+            Self::Dropped => tree
+                .datasets
+                .push(f32_streamed_dataset(&path, &shape, attrs)),
             Self::Streamed(s) => {
                 tree.datasets
                     .push(f32_streamed_dataset(&path, &shape, attrs));

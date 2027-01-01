@@ -1388,13 +1388,7 @@ impl Model {
                 )?;
             }
             if self.additional.face_eddy_viscosity {
-                fast_unsteady_results::twod::add_eddy_viscosity_zeros(
-                    &mut tree,
-                    area.name,
-                    output.base_times.len(),
-                    values.cell_count,
-                    values.face_count,
-                )?;
+                values.add_eddy(&mut tree, area.name, output.base_times.len())?;
             }
             if self.additional.summary_face_shear {
                 fast_unsteady_results::twod::add_summary_maximum_face_shear_zeros(
@@ -1403,14 +1397,14 @@ impl Model {
                     values.face_count,
                 )?;
             }
-            if !values.cell_velocity_x.is_empty() {
+            if !values.series(BaseSeries::CellVelocityX).is_empty() {
                 fast_unsteady_results::twod::add_cell_velocity(
                     &mut tree,
                     area.name,
                     output.base_times.len(),
                     values.cell_count,
-                    &values.cell_velocity_x,
-                    &values.cell_velocity_y,
+                    values.series(BaseSeries::CellVelocityX),
+                    values.series(BaseSeries::CellVelocityY),
                 )?;
             }
             let cell_water_surface_error = values.series(BaseSeries::CellWaterSurfaceError);

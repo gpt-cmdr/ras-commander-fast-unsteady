@@ -576,6 +576,7 @@ pub(crate) fn run(
         if let Some(rain) = rain.as_ref().filter(|_| !switches.envelope_only) {
             rain.record(&mut output);
         }
+        output.stream_slim(&area.name)?;
         out.base_times.push(output_time);
         out.base_rows.push(row);
         out.base_steps

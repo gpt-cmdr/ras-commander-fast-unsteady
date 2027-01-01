@@ -9,15 +9,23 @@ fast-unsteady solve Project.p01.tmp.hdf --out peaks.hdf --output-profile envelop
 
 | Option | Effect |
 |---|---|
-| `--output-profile full` | The default. Keeps the plan and the full results tree. Required for SI Units and `--in-place`. |
-| `--output-profile fim-slim` | Writes selected mapping series, summaries and minimal geometry. Use `fim-slim-full-geom` to keep the full geometry and event groups. |
+| `--output-profile full` | The default. Keeps the plan and the full results tree. Required for SI Units. |
+| `--output-profile fim-slim` | Streams selected mapping series with summaries and minimal or linked geometry. |
+| `--output-profile fim-slim-full-geom` | Streams the same series with the complete geometry and event groups in a self-contained HDF5 file. |
+| `--extra-series NAME` | Retains an additional 2D dataset produced by the plan. Repeat for multiple names. |
 | `--output-profile envelope-only` | Writes peak summaries without the full time series. |
-| `--slim-deflate-level 0..9` | Chooses the compression level for slim output. |
+| `--slim-deflate-level 0..9` | Sets slim compression. Level 4 is the default. Level 0 writes unfiltered tiles. |
 | `--slim-quantize FT` | Opt-in lossy rounding for compact output. The tolerance is in feet. The combined numerical and storage error has no L2 guarantee. The receipt reports unqualified. |
-| `--shared-geometry FILE` | Links `/Geometry` from an existing HDF in slim or envelope output. Each relative link resolves from the final containing file, including a campaign pack. The engine compares geometry with the plan before solving. Keep the target with the outputs. |
+| `--shared-geometry FILE` | Links `/Geometry` from an existing HDF in `fim-slim` or envelope output. Each relative link resolves from the final containing file, including a campaign pack. The engine compares geometry with the plan before solving. Keep the target with the outputs. |
 | `--mesh-cache DIR` | Caches hydraulic tables as `.fumesh`. Every lookup hashes the complete input. The HTAB checks run on hits too. |
 | `--stage-dir DIR` | Builds output locally, then publishes it at the destination. A failed transfer leaves the finished file at the path printed in the error. |
-| `--in-place` | Replaces the input with a full result. An incompatible profile exits 2 before writing. Keep a separate original when you need one. |
+| `--in-place` | Atomically replaces the working input with `full` or `fim-slim-full-geom` output. Keep a separate original. The other profiles exit 2 before writing. |
+
+Both FIM profiles write directly to a staged file at any mesh size. Each kept mesh series uses
+one 16-row band, split into chunks up to 16,384 columns wide. `Face Velocity` is the fallback
+when a mesh has no `Face Flow`. Check `fim_slim.streaming`, `kept_series`, `dropped_series` and
+`face_velocity_fallback_meshes` in the receipt. See [streaming output](streaming-output.md)
+for the exact dry-cell rules, memory bound and publication checks.
 
 Compact output and packs require standalone 2D plans in US Customary units. An SI compact
 request exits 2. `--correct-si-swe-gravity` opts into corrected gravity for SI SWE runs.
