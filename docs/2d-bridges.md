@@ -6,7 +6,8 @@ bridge inside one 2D flow area, modeled with the preprocessor's 1D rating-curve 
 Under the 6.6 rules, fixed-step diffusion wave needs the explicit opt-in
 `--allow-unqualified-feature geometry.2d_bridges`. This applies even when the plan selects
 6.6 by file version and every bridge is aligned. Under the 7.0 rules diffusion wave runs with
-a warning and SWE-ELM needs the opt-in. The engine reports these runs as unqualified.
+a warning unless the plan also has an [internal inflow](#bridges-with-an-internal-inflow).
+That combination and SWE-ELM require the bridge opt-in. The engine reports these runs as unqualified.
 Under 7.0, **no opt-in allows a cell on both sides**. A refusal names all failing bridges
 and gives the reason for each.
 
@@ -23,6 +24,12 @@ and gives the reason for each.
   overflow). Several areas, Courant stepping and SWE-LIA are refused. The GPU solvers run the
   bridges-only form ([GPU feature parity](gpu-feature-parity.md)); `gpu-amg-vram` refuses a bridge
   beside a same-mesh connection.
+- Under both rule sets, fixed-step diffusion wave can also take internal flow hydrographs.
+  Grant the bridge opt-in. The line (`bc.2d_internal_line`) runs with a warning. With
+  `--qualified-only`, give both `--allow-unqualified-feature geometry.2d_bridges` and
+  `--allow-unqualified-feature bc.2d_internal_line`. A failed read lists each invalid line
+  and its reason. SWE-ELM still refuses internal lines beside structures. An area precipitation
+  hydrograph can accompany admitted same-mesh connections only when there are no bridges.
 - Each bridge reads its footprint faces (`2DBR Faces`), approach samples (`2DBR US Cells`,
   `2DBR DS Cells`), deck cells (`2DBR Cells`), the ordered centerline from the `Conn  32`
   execution record, and the rating family at `Geometry/Structures/Property Tables/<area>,
@@ -55,6 +62,82 @@ Two qualification knobs, unset by default, replace the controller rules for a co
 `FAST_UNSTEADY_BRIDGE_LOOKUP=max|direct|max-direct` (the 7.0 default is `direct`, 6.6 has its own lookup, and `max` takes the
 largest of the free-flow headwater, the tailwater and the in-range submerged headwater) and
 `FAST_UNSTEADY_BRIDGE_PID=kp:ki:kd:smoothing:blend`.
+
+## Bridges with an internal inflow
+
+Both rule sets require `--allow-unqualified-feature geometry.2d_bridges` for this combination.
+The line runs with a warning unless `--qualified-only` is set. To grant both keys explicitly,
+use `--solver faer --threads 1 --follow-ras-exactly --allow-unqualified-feature geometry.2d_bridges
+--allow-unqualified-feature bc.2d_internal_line` with `--ruleset 6.6` or `--ruleset 7.0`.
+
+For this comparison we kept the seven aligned bridges and calibration region of public
+BaldEagleCrkMulti2D p05 (g03, u02), removed the four other connections, gate input and
+breaches, and added an internal line from (2036430, 344565) to (2036540, 344740) in
+NAD83 Pennsylvania North, US survey feet. Its flow rises linearly from 300 cfs at noon
+to 800 cfs at 13:00. The run covers 12:00–12:30 on 1 January 1999 with no area ramp,
+20 warm-up steps and a five-second diffusion-wave step. We ran HEC-RAS through RAS
+Commander on one core and release faer with Rust math on one thread on Windows.
+Each output interval had its own native run and matching engine run.
+
+All four comparisons had **242 datasets on each side** with matching names, shapes and
+types. The four cells received exactly the native inflow at every saved time. The flow
+column below gives the largest absolute flow difference graded by `harness/compare.py`,
+in a calibration-region perimeter series. Bridge Q is checked separately across the flow
+column of all seven Base Output `Structure Variables` tables.
+
+| HEC-RAS | Output | Native / faer (s) | Bitwise | Max ΔWSE (ft) | Max Δflow (cfs) | Max Δbridge Q (cfs) | WSE p99.99 (ft) | Volume gap (% inflow) |
+|---|---|---|---|---|---|---|---|---|
+| 6.6 | 60 s | 9 / 6.380 | 192/242 | 1.128723 | 0.111511 | 0.461914 | 0.00006104 | 3.177e-7 |
+| 7.0.2 | 60 s | 15 / 5.049 | 190/242 | 1.195435 | 0.088654 | 4.415664 | 0.00030518 | 3.152e-6 |
+| 6.6 | 5 s | 10 / 5.505 | 186/242 | 1.269104 | 2.329559 | 0.636230 | 0.00006104 | 3.177e-7 |
+| 7.0.2 | 5 s | 9 / 4.552 | 188/242 | 1.241943 | 2.503540 | 4.444875 | 0.00036621 | 3.152e-6 |
+
+**None meets strict L2.** In each comparison 99.98382% of physical cells stayed within
+0.01 ft (4 of 24,718 exceeded it). The worst cell oscillates in both native runs at
+five-second output. The 31 one-minute rows meet [L2-settled](settled-parity.md).
+The 361 five-second rows also show three wet/dry disagreements beyond tolerance per
+run and maximum relative flow errors of 0.4622% and 2.4085%, above the 0.1% limit.
+The five-second runs therefore fail even the settled comparison.
+
+### When an internal line re-enters a cell
+
+An internal line can cross a cell, pass through its neighbor and return to the first
+cell. Each row of `Internal Cells` contributes its own share of the hydrograph, based on
+the interval length divided by the line length. Diffusion wave and SWE-ELM add the shares
+in the cell balance. Both Base Output and DSS Hydrograph Output keep the original row
+order. Repeated cells have identical stages in `Stage per Face` and separate shares in
+`Flow per Cell`. The line total counts each share once.
+
+**HEC-RAS 6.6 reports a different flow.** It writes the sum received by a cell into
+each of that cell's columns, then adds those columns to form the line total. That
+overstates the reported flow. The native water balance counts the source once.
+Fast-unsteady uses the per-interval convention of HEC-RAS 7.0.2 under both rule sets.
+
+For a separate five-minute check we used the same public p05 derivative and hydrograph
+as above, ending at 12:05. The internal line bends from (2036467, 344680) through
+(2036525, 344630) to (2036520, 344730) in the same US survey foot projection. Both
+native preprocessors produced three intervals in A–B–A order. We saved every five-second
+step with face flows enabled and compared all 61 rows on Windows with one HEC-RAS core
+and one release faer thread.
+
+| HEC-RAS | Native / faer (s) | Bitwise datasets | Max ΔWSE (ft) | Max Δflow (cfs) | Volume gap (% inflow) | Strict L2 |
+|---|---|---|---|---|---|---|
+| 6.6 | 3 / 1.359 | 206/243 | 0 | 221.792145 | 7.363e-8 | Fails on flow reporting |
+| 7.0.2 | 3 / 1.066 | 241/243 | 0 | 0 | 7.363e-8 | Passes |
+
+All dataset names, shapes and types matched. Both mesh water-surface tables were
+bitwise identical to their references (100% within 0.01 ft, 0 of 24,718 over,
+p99.99 0 ft). Discharge matched at all seven bridges in both runs. The largest
+mesh face flow difference was 0.00001526 cfs under 6.6 and zero under 7.0.
+The repeated stages matched in both output blocks. The largest 6.6 difference in
+a single interval was 133.442261 cfs. The larger difference in the table is the
+line total.
+
+The two intervals in A supplied 24,915.748 and 37,632.345 ft³ over 60 steps. As an
+independent check, we interpolated storage from the cell's elevation-volume table
+and integrated its signed outward face flows at the step ends. In each native and
+faer run, storage rose by 389.136 ft³ and net outflow was 62,158.943 ft³. Their sum
+of 62,548.079 ft³ was within 0.015 ft³ of the two shares combined.
 
 ## The HEC-RAS 6.6 rules
 

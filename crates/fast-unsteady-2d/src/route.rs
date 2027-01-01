@@ -3159,11 +3159,8 @@ fn build_with_startup(
             if local_inertia || allow_dw_restart {
                 Err("2D bridges need diffusion wave or SWE-ELM from a computed start".into())
             } else {
-                let connections = Admissions {
-                    same_mesh_above_last_knot: admit.same_mesh_above_last_knot,
-                    ..Admissions::default()
-                };
-                Model::read_bridges_admitting(bundle, equation, true, connections)
+                // Bridge mode changes the structure reader, not the independent input gates.
+                Model::read_bridges_admitting(bundle, equation, true, admit)
             }
         } else {
             Model::read_admitting(

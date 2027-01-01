@@ -89,16 +89,20 @@ def _volatile(name: str) -> bool:
 
 BOUNDARY_GROUP = "/Boundary Conditions/"
 # The datasets HEC-RAS writes for a boundary line are its name plus one of these.
-BOUNDARY_SUFFIXES = {" - Stage per Face": "wse", " - Flow per Face": "face flow"}
+BOUNDARY_SUFFIXES = {" - Stage per Face": "wse", " - Flow per Face": "face flow",
+                     " - Flow per Cell": "flow"}
 BOUNDARY_TABLE = "boundary table"  # the line's own table, graded column by column
 BOUNDARY_COLUMNS = {"Stage": "wse", "Flow": "flow"}
 # The other groups whose datasets carry a name the user chose. They hold tables of mixed quantities.
 USER_NAMED_GROUPS = {"Gate Groups", "Rule Sets"}
 
 
-def category(path: str) -> str:
+def category(path: str, *datasets: h5py.Dataset) -> str:
     # The schema decides first: in these groups the last part of the path is a user's name.
     if BOUNDARY_GROUP in path:
+        # A line name can itself end in a companion suffix such as " - Flow per Cell".
+        if any(set(BOUNDARY_COLUMNS).issubset(_columns(ds)) for ds in datasets):
+            return BOUNDARY_TABLE
         return next((cat for suffix, cat in BOUNDARY_SUFFIXES.items() if path.endswith(suffix)),
                     BOUNDARY_TABLE)
     if path.rpartition("/")[0].rpartition("/")[2] in USER_NAMED_GROUPS:
@@ -230,7 +234,7 @@ def largest_boundary_flow(f: h5py.File) -> tuple[float, str | None]:
     """(largest |flow| through one 2D boundary line at a saved time, the line), or (0, None)."""
     best = (0.0, None)
     for path, ds in walk(f, TS).items():
-        if category(path) != BOUNDARY_TABLE or ds.ndim != 2:
+        if category(path, ds) != BOUNDARY_TABLE or ds.ndim != 2:
             continue
         names = _columns(ds) or list(BOUNDARY_COLUMNS)
         if "Flow" not in names or ds.shape[1] != len(names):
@@ -1029,8 +1033,8 @@ def _settled_area(fa, fb, name: str, wse_tol: float, flow_rel_tol: float,
 
     # The other water-level series and the flow series name the cell or face of each value.
     flow_floor = FLOW_FLOOR_FRACTION * largest_boundary_flow(fa)[0]
-    for path in sorted(walk(fa, base)):
-        cat = category(path)
+    for path, ds in sorted(walk(fa, base).items()):
+        cat = category(path, ds)
         if cat == BOUNDARY_TABLE:
             # One value for the whole line: it is not settled if any of the line's faces isn't.
             by_face = path + " - Stage per Face"
@@ -1121,10 +1125,10 @@ def compare(baseline: Path, candidate: Path, wse_tol: float, flow_rel_tol: float
         for p in sorted(set(DA) | set(DB)):
             if p not in DA or p not in DB:
                 ds.append({"path": p, "status": "only in " + ("baseline" if p in DA else "candidate"),
-                           "cat": category(p), "bitwise": False})
+                           "cat": category(p, DA[p] if p in DA else DB[p]), "bitwise": False})
                 continue
             r = cmp_ds(DA[p], DB[p])
-            r["path"], r["cat"] = p, category(p)
+            r["path"], r["cat"] = p, category(p, DA[p], DB[p])
             ds.append(r)
             if r["cat"] == BOUNDARY_TABLE and p.startswith(TS):
                 columns += boundary_columns(DA[p], DB[p], p)
