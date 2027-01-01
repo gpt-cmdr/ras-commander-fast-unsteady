@@ -288,14 +288,29 @@ impl RainState {
         self.end.adopt(&other.end);
     }
 
-    /// Write both interpolation slots (a slab checkpoint). The scratch column is rebuilt.
-    pub(crate) fn save(&self, out: &mut crate::checkpoint::Writer) {
+    /// Keep the checkpoint format self-contained. After a local trial the
+    /// clock can be ahead of the full stencil's arrays. Rebuild only those
+    /// columns, in a snapshot-only buffer, without changing the live run.
+    pub(crate) fn save(
+        &self,
+        out: &mut crate::checkpoint::Writer,
+        (rain, area): (&GriddedRain, usize),
+    ) {
+        let mut buffer = Vec::new();
         for slot in [&self.begin, &self.end] {
             out.u64(u64::from(slot.started));
             out.f64(slot.t0);
             out.f64(slot.t1);
-            out.f64s(&slot.previous);
-            out.f64s(&slot.next);
+            if slot.pending {
+                buffer.resize(slot.next.len(), 0.0);
+                for column in slot.columns {
+                    rain.slot_column(&rain.areas[area], column, self.two_lanes, &mut buffer);
+                    out.f64s(&buffer);
+                }
+            } else {
+                out.f64s(&slot.previous);
+                out.f64s(&slot.next);
+            }
         }
     }
 
@@ -306,6 +321,10 @@ impl RainState {
             slot.t1 = input.f64()?;
             input.f64s_into(&mut slot.previous)?;
             input.f64s_into(&mut slot.next)?;
+            // The saved columns are already present, even if the state
+            // we just replaced had deferred a different bracket.
+            slot.columns = [None; 2];
+            slot.pending = false;
         }
         Ok(())
     }
@@ -947,6 +966,21 @@ impl GriddedRain {
         }
     }
 
+    /// A missing previous column represents the dry initial bracket.
+    fn slot_column(
+        &self,
+        stencil: &AreaStencil,
+        column: Option<usize>,
+        two_lanes: bool,
+        values: &mut [f64],
+    ) {
+        if let Some(index) = column {
+            self.column(stencil, index, two_lanes, values);
+        } else {
+            values.fill(0.0);
+        }
+    }
+
     /// Spatially interpolate grid column `index` onto the area's cells.
     ///
     /// Native sums a cell's binary64 products `depth × weight` as a four-lane vector
@@ -1137,11 +1171,7 @@ impl GriddedRain {
                         .into_iter()
                         .zip([&mut slot.previous, &mut slot.next])
                     {
-                        if let Some(index) = column {
-                            self.column(stencil, index, two_lanes, values);
-                        } else {
-                            values.fill(0.0);
-                        }
+                        self.slot_column(stencil, column, two_lanes, values);
                     }
                     slot.pending = false;
                 }
@@ -1285,6 +1315,48 @@ mod tests {
             period_rates: None,
             warmup_rate: None,
         }
+    }
+
+    #[test]
+    fn substep_adopted_rain_resumes_from_the_saved_bracket() {
+        use crate::checkpoint::{Reader, Writer};
+        let rain = rain();
+        let mut coarse = rain.state(0);
+        let step = |state: &mut RainState, t: f64, dt: f64| {
+            let mut rates = [0.0];
+            rain.step_rates(0, state, t / 3600.0, (t + dt) / 3600.0, dt, &mut rates)
+                .unwrap();
+            rates[0]
+        };
+        step(&mut coarse, 0.0, 30.0);
+        let mut fine = coarse.clone();
+        step(&mut coarse, 30.0, 75.0);
+        for t in [30.0, 55.0, 80.0] {
+            step(&mut fine, t, 25.0);
+        }
+        coarse.adopt_clock(&fine);
+        assert!(coarse.begin.pending);
+        // The next begin push matches t1, so it will reuse the saved values.
+        assert_eq!(
+            coarse.begin.t1,
+            f64::from(rain.times[rain.index_at((105.0 / 3600.0) as f32)])
+        );
+        let mut saved = Writer::default();
+        coarse.save(&mut saved, (&rain, 0));
+        assert!(coarse.begin.pending);
+        let mut direct = Writer::default();
+        fine.save(&mut direct, (&rain, 0));
+        assert_eq!(saved.0, direct.0);
+        let mut resumed = rain.state(0);
+        let mut input = Reader::new(&saved.0);
+        resumed.load(&mut input).unwrap();
+        input.finish().unwrap();
+        let expected = step(&mut fine, 105.0, 15.0);
+        assert!(expected > 0.0);
+        assert_eq!(
+            step(&mut resumed, 105.0, 15.0).to_bits(),
+            expected.to_bits()
+        );
     }
 
     #[test]

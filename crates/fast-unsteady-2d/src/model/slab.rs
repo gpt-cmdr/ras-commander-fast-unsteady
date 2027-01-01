@@ -174,7 +174,7 @@ impl Snapshot {
                     loss.save(&mut rest);
                 }
                 if let Some(rain) = &run.rain {
-                    rain.state.save(&mut rest);
+                    rain.state.save(&mut rest, rain.source);
                     rest.f64s(&rain.total);
                 }
                 Ok((run.state.stage.clone(), rest.0))

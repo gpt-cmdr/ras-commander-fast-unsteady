@@ -78,14 +78,19 @@ struct PatchFaces {
     lines: Vec<usize>,
 }
 
+/// Quantities used by output after the fine solution replaces one side
+/// of a cut. Both belong to the retained coarse discharge.
+struct RetainedCut {
+    stage: f64,
+    gradient_root: f64,
+}
+
 pub struct FaceForcing<'a> {
     area: &'a FlowArea,
     boundaries: &'a [BoundaryLine],
     /// Empty for native steps. A compact refinement samples only whole selected lines.
     patch: Option<PatchFaces>,
-    /// A retained cut has a coarse section even when one endpoint now
-    /// carries the fine history needed by the other faces of that cell.
-    refinement_cut_stages: BTreeMap<usize, f64>,
+    refinement_cuts: BTreeMap<usize, RetainedCut>,
     mapped_stage: Option<MappedStage<'a>>,
     mapped_flow: Option<MappedFlow<'a>>,
     /// Shared by every model over the same area ([`FlowArea::gradients`]).
@@ -307,7 +312,7 @@ impl<'a> FaceForcing<'a> {
             area,
             boundaries,
             patch: None,
-            refinement_cut_stages: BTreeMap::new(),
+            refinement_cuts: BTreeMap::new(),
             mapped_stage: None,
             mapped_flow: None,
             gradients,
@@ -612,21 +617,25 @@ impl<'a> FaceForcing<'a> {
     /// memory outside the patch, including the two sides of each cut.
     pub(crate) fn commit_refinement(&mut self, fine: &Self, cells: &[usize], inside: &[bool]) {
         let mesh = &self.area.mesh;
+        // A cut's tangential fit can read a neighbor from any earlier row.
+        // Capture every cut before replacing even the first fine normal.
+        for &face in fine.refinement_faces() {
+            self.blocks.touch(face);
+            let [a, b] = mesh.faces[face].cells;
+            if mesh.boundary_cell(face).is_none() && (!inside[a] || !inside[b]) {
+                let cut = RetainedCut {
+                    stage: self.output_face_stage_exact(face),
+                    gradient_root: self.gradients.gradient_root(&self.normal_gradient, face),
+                };
+                self.refinement_cuts.insert(face, cut);
+            }
+        }
         for &cell in cells {
             for entry in mesh.cell_faces(cell) {
                 let f = entry.face;
                 let [a, b] = mesh.faces[f].cells;
-                if mesh.boundary_cell(f).is_none() {
-                    if !inside[a] || !inside[b] {
-                        // The outside endpoint never changes. Read this one
-                        // before installing its history from the final piece.
-                        let stage = self.output_face_stage_exact(f);
-                        self.refinement_cut_stages.insert(f, stage);
-                        continue;
-                    }
-                    if a != cell {
-                        continue;
-                    }
+                if mesh.boundary_cell(f).is_none() && (a != cell || !inside[b]) {
+                    continue;
                 }
                 self.terms[f] = fine.terms[f];
                 self.flow_area[f] = fine.flow_area[f];
@@ -647,9 +656,6 @@ impl<'a> FaceForcing<'a> {
         for &i in fine.refinement_lines() {
             self.next_flow_stages[i] = fine.next_flow_stages[i];
             self.withdrawing[i] = fine.withdrawing[i];
-        }
-        for &face in fine.refinement_faces() {
-            self.blocks.touch(face);
         }
     }
 
@@ -788,7 +794,7 @@ impl<'a> FaceForcing<'a> {
         if !self.cut_faces.is_empty() || self.lowered.is_some() {
             self.blocks.reset();
         }
-        self.refinement_cut_stages.clear();
+        self.refinement_cuts.clear();
         if let Some(patch) = &self.patch {
             for &i in &patch.cells {
                 self.previous_stage[i] = stage[i];
@@ -1596,6 +1602,10 @@ impl<'a> FaceForcing<'a> {
 
     /// Reference lines weight the section elevations before rounding the aggregate.
     pub(crate) fn output_face_stage_exact(&self, face: usize) -> f64 {
+        self.section_stage(face, self.refinement_cuts.get(&face))
+    }
+
+    fn section_stage(&self, face: usize, retained: Option<&RetainedCut>) -> f64 {
         let mesh = &self.area.mesh;
         let geometry = &mesh.faces[face];
         let invert = f64::from(geometry.minimum_elevation);
@@ -1616,8 +1626,8 @@ impl<'a> FaceForcing<'a> {
             }
             (_, Some((cell, _))) => self.previous_stage[cell].max(invert),
             (_, None) => {
-                if let Some(&stage) = self.refinement_cut_stages.get(&face) {
-                    return stage;
+                if let Some(cut) = retained {
+                    return cut.stage;
                 }
                 let invert = self.cut_face(face).map_or(invert, CutFace::invert);
                 self.interior_stage(face, &self.previous_stage, invert)
@@ -1640,11 +1650,12 @@ impl<'a> FaceForcing<'a> {
     ) -> Vec<f32> {
         (0..self.area.mesh.faces.len())
             .map(|face| {
+                let retained = self.refinement_cuts.get(&face);
                 let (h, radius) = starting
                     .and_then(|stage| self.starting_section(face, stage))
                     .map_or_else(
                         || {
-                            let stage = self.output_face_stage_exact(face);
+                            let stage = self.section_stage(face, retained);
                             match self.cut_face(face) {
                                 Some(cut) => cut.section(self.area, stage),
                                 None => table_section(self.area, face, stage),
@@ -1656,11 +1667,11 @@ impl<'a> FaceForcing<'a> {
                     return 0.0;
                 }
                 let conveyance = crate::native_pow::pow(radius, 2.0 / 3.0) / h.manning_n;
-                let speed = conveyance
-                    * self
-                        .gradients
-                        .gradient_root(&self.normal_gradient, face)
-                        .max(GRADIENT_ROOT_FLOOR);
+                let root = retained.map_or_else(
+                    || self.gradients.gradient_root(&self.normal_gradient, face),
+                    |cut| cut.gradient_root,
+                );
+                let speed = conveyance * root.max(GRADIENT_ROOT_FLOOR);
                 crate::additional_outputs::face_shear(
                     gravity,
                     radius,
@@ -2821,6 +2832,38 @@ pub(crate) mod tests {
             face_memo: FaceMemo::new(faces),
         };
         FlowArea::new("slope".into(), mesh, tables)
+    }
+
+    #[test]
+    fn substep_cut_retains_shear_when_a_neighbor_normal_changes() {
+        let mut area = sloping_area(4);
+        // A skew face contributes to the tangential fit of both cuts.
+        area.edit().0.faces[2].unit_normal = [0.8, 0.6];
+        let mut coarse = FaceForcing::new(&area, &[]).unwrap();
+        let inside = [false, true, true, false];
+        coarse
+            .update(&[101.0, 102.0, 101.5, 100.75], 30.0, 1.0)
+            .unwrap();
+        let mut fine = coarse.refinement_trial().unwrap();
+        fine.prepare_refinement(&coarse, &[1, 2], &inside);
+        fine.update(&[101.0, 102.75, 102.5, 100.75], 30.0, 1.0)
+            .unwrap();
+        let velocity = [1.0; 5];
+        let before = coarse.shear_stresses(&velocity, 32.2, None);
+        let cuts = [1, 3];
+        let roots = cuts.map(|f| coarse.gradients.gradient_root(&coarse.normal_gradient, f));
+        assert_ne!(coarse.normal_gradient[2], fine.normal_gradient[2]);
+        coarse.commit_refinement(&fine, &[1, 2], &inside);
+        assert_eq!(coarse.normal_gradient[2], fine.normal_gradient[2]);
+        let after = coarse.shear_stresses(&velocity, 32.2, None);
+        for (f, root) in cuts.into_iter().zip(roots) {
+            assert_ne!(
+                root,
+                coarse.gradients.gradient_root(&coarse.normal_gradient, f)
+            );
+            assert!(before[f] > 0.0);
+            assert_eq!(after[f].to_bits(), before[f].to_bits());
+        }
     }
 
     #[test]

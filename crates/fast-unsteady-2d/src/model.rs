@@ -3207,6 +3207,7 @@ impl Model {
                 })
                 .transpose()?,
             rain: self.rain_for_area(i).map(|(rain, stencil)| RainDepths {
+                source: (rain, stencil),
                 step: vec![0.0; mesh.physical_cell_count],
                 total: vec![0.0; mesh.physical_cell_count],
                 state: rain.state(stencil),
@@ -3803,7 +3804,9 @@ impl CourantControl {
 }
 
 /// Gross rainfall depths per physical cell, ft, and the native interpolation state.
-struct RainDepths {
+struct RainDepths<'a> {
+    /// Product and area stencil used to materialize a deferred checkpoint.
+    source: (&'a GriddedRain, usize),
     step: Vec<f64>,
     total: Vec<f64>,
     state: RainState,
@@ -3857,7 +3860,7 @@ struct AreaRun<'a> {
     loss: Option<LossState<'a>>,
     /// Gross rainfall of the trial step and its accepted running total per physical cell, ft
     /// (`None` without rainfall).
-    rain: Option<RainDepths>,
+    rain: Option<RainDepths<'a>>,
     evapotranspiration: Option<DryingDepths>,
     /// [`Model::precipitation_group`]: selects the normal-depth line stage rule.
     precipitation_flag: bool,
