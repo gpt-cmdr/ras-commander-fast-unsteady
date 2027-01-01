@@ -76,12 +76,47 @@ struct PeriodRates {
     feet_per_second: Vec<f64>,
 }
 
+/// On long records, rounding elapsed days to binary32 can make adjacent differences
+/// look irregular. Recover only a zero-anchored whole-second grid, leaving delayed
+/// records and the stored period boundaries alone.
+fn recovered_fixed_interval(hours: &[f32]) -> Option<f32> {
+    let [first, .., last] = *hours else {
+        return None;
+    };
+    if first != 0.0 || !last.is_finite() || !hours.windows(2).all(|pair| pair[0] < pair[1]) {
+        return None;
+    }
+    let end = f64::from(last) * 3600.0;
+    let seconds = (end / (hours.len() - 1) as f64).round();
+    // Stay within the range where whole seconds are distinguishable after the round trip.
+    if seconds <= 0.0 || end > 2_000_000.0 {
+        return None;
+    }
+    // HDF stores f32 days. Require one encoding for the entire record, whether
+    // the writer rounded to f32 hours first or converted straight to days.
+    let matches = |days: fn(f64) -> f32| {
+        hours
+            .iter()
+            .enumerate()
+            .all(|(i, &hour)| days(i as f64 * seconds) * 24.0 == hour)
+    };
+    (matches(|s| (s / 3600.0) as f32 / 24.0) || matches(|s| (s / 86_400.0) as f32))
+        .then_some((seconds / 3600.0) as f32)
+}
+
 impl PeriodRates {
     fn new(hours: Vec<f32>, depths_inches: &[f32], fixed: bool) -> Result<Self, String> {
         use fast_unsteady_bundle::precipitation_hydrograph::{
             SPACING_TOLERANCE, regular_interval_hours,
         };
         let interval = regular_interval_hours(hours.iter().copied())
+            .or_else(|| {
+                if fixed {
+                    recovered_fixed_interval(&hours)
+                } else {
+                    None
+                }
+            })
             .ok_or("precipitation hydrograph needs a constant record interval")?;
         let feet_per_hour_per_inch = (1.0_f64 / (f64::from(interval) * 12.0)) as f32;
         // Record times are binary32 products, so a whole number of seconds is a last bit off.
@@ -1174,6 +1209,140 @@ mod tests {
         rain.step_rates(0, &mut rain.state(0), 0.0, 0.1, 360.0, &mut rates)
             .unwrap();
         assert!((inches_per_hour(rates[0]) - 3.0).abs() < 1e-5);
+    }
+
+    fn five_minute_rain() -> Vec<[f32; 2]> {
+        let mut rows: Vec<_> = (0..=6 * 24 * 12)
+            .map(|i| [(f64::from(i) / 12.0) as f32 / 24.0, 0.0])
+            .collect();
+        rows[6][1] = 0.125;
+        rows
+    }
+
+    #[test]
+    fn a_dry_suffix_preserves_fixed_step_period_selection() {
+        let (hours, depths): (Vec<_>, Vec<_>) = five_minute_rain()
+            .iter()
+            .map(|&[day, depth]| (day * 24.0, depth))
+            .unzip();
+        let short = PeriodRates::new(hours[..145].to_vec(), &depths[..145], true).unwrap();
+        let long = PeriodRates::new(hours.clone(), &depths, true).unwrap();
+        let mut inches = 0.0;
+        for minute in 1..=720 {
+            let end = f64::from(minute) / 60.0;
+            let rate = long.rate_at(end);
+            assert_eq!(
+                rate.to_bits(),
+                short.rate_at(end).to_bits(),
+                "minute {minute}"
+            );
+            // The stored 25-minute boundary is just below the step end.
+            assert_eq!(rate > 0.0, (25..=30).contains(&minute));
+            inches += rate * 60.0 * 12.0;
+        }
+        assert!((inches - 0.15).abs() < 1e-7);
+        assert!(PeriodRates::new(hours, &depths, false).is_err());
+    }
+
+    #[test]
+    fn a_dry_suffix_preserves_area_hydrograph_step_rates() {
+        let rows = five_minute_rain();
+        let short = GriddedRain::area_hydrograph_fixed_steps(&rows[..145], 1).unwrap();
+        let long = GriddedRain::area_hydrograph_fixed_steps(&rows, 1).unwrap();
+        let (mut a, mut b) = (short.state(0), long.state(0));
+        for minute in 1..=720 {
+            let begin = f64::from(minute - 1) / 60.0;
+            let end = f64::from(minute) / 60.0;
+            let (mut left, mut right) = ([0.0], [0.0]);
+            short
+                .step_rates(0, &mut a, begin, end, 60.0, &mut left)
+                .unwrap();
+            long.step_rates(0, &mut b, begin, end, 60.0, &mut right)
+                .unwrap();
+            assert_eq!(left[0].to_bits(), right[0].to_bits(), "minute {minute}");
+        }
+    }
+
+    #[test]
+    fn fixed_steps_reject_off_grid_or_missing_ordinates() {
+        let (mut hours, mut depths): (Vec<_>, Vec<_>) = five_minute_rain()
+            .iter()
+            .map(|&[day, depth]| (day * 24.0, depth))
+            .unzip();
+        for offset in [-1, 1, 13] {
+            let mut bad = hours.clone();
+            let hour = (f64::from(1500 * 300 + offset) / 3600.0) as f32;
+            bad[1500] = hour / 24.0 * 24.0;
+            assert!(PeriodRates::new(bad, &depths, true).is_err(), "{offset} s");
+        }
+        let mut duplicate = hours.clone();
+        duplicate[1500] = duplicate[1499];
+        assert!(PeriodRates::new(duplicate, &depths, true).is_err());
+        hours.remove(1500);
+        depths.remove(1500);
+        assert!(PeriodRates::new(hours, &depths, true).is_err());
+    }
+
+    #[test]
+    fn fixed_steps_require_one_day_encoding_for_the_whole_record() {
+        let mut rows = five_minute_rain();
+        // A direct conversion to days rounds the 25-minute boundary up instead.
+        rows[5][0] = 5.0 / 288.0;
+        let mixed = GriddedRain::area_hydrograph_fixed_steps(&rows, 1).unwrap();
+        assert!(mixed.period_rates.is_none());
+        for (i, row) in rows.iter_mut().enumerate() {
+            row[0] = i as f32 / 288.0;
+        }
+        let direct = GriddedRain::area_hydrograph_fixed_steps(&rows, 1).unwrap();
+        let rates = direct.period_rates.unwrap();
+        assert_eq!(rates.rate_at(25.0 / 60.0), 0.0);
+        assert!(rates.rate_at(26.0 / 60.0) > 0.0);
+
+        let delayed = GriddedRain::area_hydrograph_fixed_steps(&rows[1..], 1).unwrap();
+        assert!(delayed.period_rates.is_none());
+    }
+
+    #[test]
+    fn a_dry_suffix_preserves_saved_rain_only_depths() {
+        use crate::geometry::FlowArea;
+        use crate::htab::{FaceMemo, HydraulicTables, Tables};
+        use fast_unsteady_linalg::skyline::SkylineSolver;
+
+        // One closed, unit-area cell at elevation zero. Its saved stage is its depth in feet.
+        let mut mesh = crate::dw_partial::tests::strip_of(1);
+        mesh.faces[0].minimum_elevation = 0.0;
+        let section = [[0.0, 0.0, 0.0, 0.04], [1.0, 1.0, 1.0, 0.04]];
+        let tables = HydraulicTables {
+            cell_volume: Arc::new(Tables::from_owned(
+                vec![0..2, 2..2, 2..2],
+                vec![[0.0, 0.0], [1.0, 1.0]],
+            )),
+            face_area: Arc::new(Tables::from_owned(vec![0..2, 2..4], section.repeat(2))),
+            face_memo: FaceMemo::new(2),
+        };
+        let mut model = crate::model::tests::flow_model(0, 0);
+        model.geometry.areas[0] = FlowArea::new("test".into(), mesh, tables);
+        model.boundaries[0].clear();
+        model.base_step = 60.into();
+        model.areas[0].step.seconds = 60.0;
+        model.output_seconds = 60;
+        model.end = model.start + 3600;
+        let mut saved_depths = |rows: &[[f32; 2]]| {
+            model.precipitation = Some(GriddedRain::area_hydrograph_fixed_steps(rows, 1).unwrap());
+            let result = model
+                .run_fixed_step_outputs(|| Box::new(SkylineSolver::new()), 60)
+                .unwrap();
+            let area = &result.areas[0];
+            area.water_surface
+                .chunks_exact(area.cell_count)
+                .map(|row| row[0])
+                .collect::<Vec<_>>()
+        };
+        let rows = five_minute_rain();
+        let short = saved_depths(&rows[..145]);
+        assert_eq!(short.len(), 61);
+        assert!((short[60] * 12.0 - 0.15).abs() < 1e-6);
+        assert_eq!(short, saved_depths(&rows));
     }
 
     /// A wet first ordinate at time zero or one interval after it rains as a dry one: its depth
