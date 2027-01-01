@@ -326,16 +326,11 @@ pub(super) fn unconnected_warmup(model: &Model) -> bool {
         && model.bridges.is_empty()
 }
 
-/// Before the first sweep the whole area is active, with no cell selected for
-/// either maximum (Chippewa_2D p02, unramped area rain on both clocks, 7.0.2).
+/// Chippewa_2D p02, 6.6 and 7.0.2: a fresh, unstepped SWE area has the same
+/// full-domain record as DW. Warm-up steps replace it with their own diagnostics.
 pub(super) fn initial_iteration(model: &Model) -> AreaIteration {
-    if model.unramped_area_flow {
-        AreaIteration {
-            residual: (0.0, -1),
-            correction: (0.0, -1),
-            percent_active: 100.0,
-            ..AreaIteration::default()
-        }
+    if model.prior.is_none() && model.plan_warmup_count == 0 && model.areas[0].warm_seconds == 0 {
+        crate::dw::starting_record()
     } else {
         AreaIteration::default()
     }

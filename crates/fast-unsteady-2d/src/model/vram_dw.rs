@@ -2929,7 +2929,7 @@ impl Model {
         } else {
             forcing.update(&state.stage, 0.0, 1.0)?;
         }
-        if self.unramped_area_flow {
+        if warm_steps == 0 && self.still_dw_start(0) {
             forcing.prepare_unramped_area_flow();
         }
         output.iterations.push(last_diag);
@@ -3993,7 +3993,7 @@ impl Model {
             forcing.limit_withdrawals(&state.discharge, warm_step, &[]);
             forcing.accept_flow_stages();
         }
-        if self.unramped_area_flow {
+        if warm_steps == 0 && self.still_dw_start(0) {
             forcing.prepare_unramped_area_flow();
         }
         output.iterations.push(last_diag);
@@ -5277,7 +5277,7 @@ pub(super) fn record_output_row(
     let flow_row = if initial {
         start_row.first_row()
     } else {
-        FlowRow::Later
+        FlowRow::after_step(output.iterations.last())
     };
     // Without a joint warmup that leaves the full hydrograph value on the faces, the first
     // row splits the unramped start value itself (as on the hybrid path).

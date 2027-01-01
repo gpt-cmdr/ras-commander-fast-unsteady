@@ -108,13 +108,26 @@ impl StartRow {
 /// How an imposed-flow line is written on one output row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FlowRow {
-    /// Every row after the first: the face flow, -0.0 where a face carries none.
+    /// After a solve, a face that carries no flow reports -0.0.
     Later,
+    /// A dry, unfed step skipped the solve. A zero-flow line still reports +0.0.
+    DryStep,
     /// The first row reports 0 (+0.0) on every face.
     Zero,
     /// The first row reports the face flow as a later row does, except that a dry face reports
     /// +0.0 when `dry_face_positive`.
     Start { dry_face_positive: bool },
+}
+
+impl FlowRow {
+    /// The host and device writers both have the accepted step's diagnostics.
+    pub(crate) fn after_step(step: Option<&fast_unsteady_results::twod::AreaIteration>) -> Self {
+        if step.is_some_and(|s| s.outer == 0 && s.status == 0 && s.residual.1 == -1) {
+            Self::DryStep
+        } else {
+            Self::Later
+        }
+    }
 }
 
 #[cfg(test)]
