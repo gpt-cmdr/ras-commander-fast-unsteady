@@ -99,6 +99,46 @@ The 361 five-second rows also show three wet/dry disagreements beyond tolerance 
 run and maximum relative flow errors of 0.4622% and 2.4085%, above the 0.1% limit.
 The five-second runs therefore fail even the settled comparison.
 
+### When an internal line re-enters a cell
+
+An internal line can cross a cell, pass through its neighbor and return to the first
+cell. Each row of `Internal Cells` contributes its own share of the hydrograph, based on
+the interval length divided by the line length. Diffusion wave and SWE-ELM add the shares
+in the cell balance. Both Base Output and DSS Hydrograph Output keep the original row
+order. Repeated cells have identical stages in `Stage per Face` and separate shares in
+`Flow per Cell`. The line total counts each share once.
+
+**HEC-RAS 6.6 reports a different flow.** It writes the sum received by a cell into
+each of that cell's columns, then adds those columns to form the line total. That
+overstates the reported flow. The native water balance counts the source once.
+Fast-unsteady uses the per-interval convention of HEC-RAS 7.0.2 under both rule sets.
+
+For a separate five-minute check we used the same public p05 derivative and hydrograph
+as above, ending at 12:05. The internal line bends from (2036467, 344680) through
+(2036525, 344630) to (2036520, 344730) in the same US survey foot projection. Both
+native preprocessors produced three intervals in A–B–A order. We saved every five-second
+step with face flows enabled and compared all 61 rows on Windows with one HEC-RAS core
+and one release faer thread.
+
+| HEC-RAS | Native / faer (s) | Bitwise datasets | Max ΔWSE (ft) | Max Δflow (cfs) | Volume gap (% inflow) | Strict L2 |
+|---|---|---|---|---|---|---|
+| 6.6 | 3 / 1.359 | 206/243 | 0 | 221.792145 | 7.363e-8 | Fails on flow reporting |
+| 7.0.2 | 3 / 1.066 | 241/243 | 0 | 0 | 7.363e-8 | Passes |
+
+All dataset names, shapes and types matched. Both mesh water-surface tables were
+bitwise identical to their references (100% within 0.01 ft, 0 of 24,718 over,
+p99.99 0 ft). Discharge matched at all seven bridges in both runs. The largest
+mesh face flow difference was 0.00001526 cfs under 6.6 and zero under 7.0.
+The repeated stages matched in both output blocks. The largest 6.6 difference in
+a single interval was 133.442261 cfs. The larger difference in the table is the
+line total.
+
+The two intervals in A supplied 24,915.748 and 37,632.345 ft³ over 60 steps. As an
+independent check, we interpolated storage from the cell's elevation-volume table
+and integrated its signed outward face flows at the step ends. In each native and
+faer run, storage rose by 389.136 ft³ and net outflow was 62,158.943 ft³. Their sum
+of 62,548.079 ft³ was within 0.015 ft³ of the two shares combined.
+
 ## The HEC-RAS 6.6 rules
 
 We measured the controller against native 6.6 drag and `Error HW` at every step

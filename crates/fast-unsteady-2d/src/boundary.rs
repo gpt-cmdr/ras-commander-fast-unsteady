@@ -196,7 +196,8 @@ impl InternalLine {
     }
 
     /// The cells of `line` of `area` from `Internal Cells`, whose `BC Line ID` is the row of the
-    /// line in the attributes table. The parts must cover the line.
+    /// line in the attributes table. A line can leave a cell and re-enter it. Keep each
+    /// interval in file order for the output columns. Both solvers add its share to the cell.
     fn cells(
         bundle: &Bundle,
         mesh: &Mesh,
@@ -223,7 +224,8 @@ impl InternalLine {
         if [indexes.len(), starts.len(), ends.len()] != [ids.len(); 3] {
             return Err(format!("{INTERNAL_CELLS}: mismatched columns"));
         }
-        let mut cells: Vec<InternalCell> = Vec::new();
+        let mut cells = Vec::new();
+        let mut invalid = Vec::new();
         for row in (0..ids.len()).filter(|&row| ids[row] == id as f64) {
             let index = indexes[row];
             let fraction = (ends[row] - starts[row]) / length;
@@ -231,16 +233,20 @@ impl InternalLine {
                 || index.fract() != 0.0
                 || index as usize >= mesh.physical_cell_count
                 || !(fraction > 0.0 && fraction <= 1.0)
-                || cells.iter().any(|cell| cell.cell == index as usize)
             {
-                return Err(format!(
-                    "{INTERNAL_CELLS}: invalid row {row} of line {line:?}"
-                ));
+                invalid.push(format!("invalid row {row}"));
+                continue;
             }
             cells.push(InternalCell {
                 cell: index as usize,
                 fraction,
             });
+        }
+        if !invalid.is_empty() {
+            return Err(format!(
+                "{INTERNAL_CELLS}: {} of line {line:?}",
+                invalid.join(", ")
+            ));
         }
         let covered: f32 = cells.iter().map(|cell| cell.fraction).sum();
         if cells.is_empty() || (covered - 1.0).abs() > 1e-4 {

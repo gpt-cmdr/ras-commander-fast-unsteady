@@ -1060,7 +1060,7 @@
      "tie": "credited_report"
     }
    ],
-   "note": "Fresh one-core HEC-RAS 7.0.2 Linux reference captured 2026-12-21; the retained harness/compare.py report of the release-build candidate names the same baseline sha256. The supplemental 30 min runs with internal inflow at 60 s and 5 s output are uncredited. Those native files were not retained."
+   "note": "Fresh one-core HEC-RAS 7.0.2 Linux reference captured 2026-12-21; the retained harness/compare.py report of the release-build candidate names the same baseline sha256. The supplemental 30 min runs with internal inflow at 60 s and 5 s output are uncredited. Those native files were not retained. The supplemental five-minute re-entry comparison is uncredited. Its native result file was not retained."
   },
   {
    "row": 68,
@@ -5448,7 +5448,7 @@
    "hec_version": "6.6",
    "state": "not_credited",
    "native": [],
-   "note": "One-core HEC-RAS 6.6 reference via RAS Commander, 72 h at 5 s. The result file and its hash were not retained. The supplemental 30 min runs with internal inflow at 60 s and 5 s output are uncredited. Those native files were not retained."
+   "note": "One-core HEC-RAS 6.6 reference via RAS Commander, 72 h at 5 s. The result file and its hash were not retained. The supplemental 30 min runs with internal inflow at 60 s and 5 s output are uncredited. Those native files were not retained. The supplemental five-minute re-entry comparison is uncredited. Its native result file was not retained."
   },
   {
    "row": 307,

@@ -570,6 +570,15 @@ pub fn internal_line(file: &mut File) {
 /// Each line supplies a name, flow in cfs and surveyed length in feet.
 /// Its two cell intervals cover 200 ft, including in malformed test cases.
 pub fn internal_lines(file: &mut File, lines: &[(&str, f32, f32)]) {
+    internal_lines_with_intervals(file, lines, &[(0, 0., 100.), (1, 100., 200.)]);
+}
+
+/// Give each line the same ordered (cell, start, end) intervals in feet.
+pub fn internal_lines_with_intervals(
+    file: &mut File,
+    lines: &[(&str, f32, f32)],
+    intervals: &[(i32, f32, f32)],
+) {
     let float = |v: f32| v.to_le_bytes().to_vec();
     let int = |v: i32| v.to_le_bytes().to_vec();
     let attributes = "Geometry/Boundary Condition Lines/Attributes";
@@ -582,14 +591,8 @@ pub fn internal_lines(file: &mut File, lines: &[(&str, f32, f32)]) {
     for &(name, _, length) in lines {
         let id = rows.len() as i32;
         rows.push(row(name, "Internal", length));
-        for k in [0, 1] {
-            let station = 100.0 * k as f32;
-            cells.push(vec![
-                int(id),
-                int(k),
-                float(station),
-                float(station + 100.0),
-            ]);
+        for &(cell, start, end) in intervals {
+            cells.push(vec![int(id), int(cell), float(start), float(end)]);
         }
     }
     file.datasets.push(records(

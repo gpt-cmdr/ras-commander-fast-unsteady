@@ -197,6 +197,10 @@ fn gate_stance(gate: Gate, plan: &Plan) -> Stance {
         Gate::InternalLine2d if plan.swe_elm => {
             stop("on SWE-ELM the first output rows are up to 0.019 ft off")
         }
+        Gate::InternalLine2d if plan.hecras66 => Run(
+            "when a line re-enters a cell, HEC-RAS 6.6 reports the cell total on each visit. \
+             This run reports each interval's flow and counts it once in the line total",
+        ),
         Gate::InternalLine2d if plan.bridge_with_internal_flow => Run(
             "internal cell inflows matched in the BaldEagle trial, but water levels and bridge flow differed",
         ),

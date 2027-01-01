@@ -608,7 +608,8 @@ fn every_bad_internal_line_survives_direct_and_warning_admission() {
             "Short",
             "cover 0.5",
             "Invalid",
-            "invalid row",
+            "invalid row 4",
+            "invalid row 5",
         ] {
             assert!(detail.contains(part), "{detail}");
         }

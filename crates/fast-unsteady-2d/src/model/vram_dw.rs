@@ -5896,7 +5896,11 @@ mod tests {
                 },
                 InternalCell {
                     cell: 1,
-                    fraction: 0.75,
+                    fraction: 0.35,
+                },
+                InternalCell {
+                    cell: 0,
+                    fraction: 0.40,
                 },
             ],
         }]];
@@ -5932,7 +5936,9 @@ mod tests {
         model.evapotranspiration =
             Some(crate::evapotranspiration::Evapotranspiration::from_inches_per_hour(0.5));
         assert!(model.needs_device_areas());
-        assert!(internal_line_model().needs_device_areas());
+        let reentry = internal_line_model();
+        assert!(reentry.needs_device_areas());
+        assert_eq!(reentry.resident_plan_refusal(), None);
     }
 
     /// The plan form of stock BaldEagle p06: a same-mesh connection on the Courant clock with
@@ -6160,7 +6166,7 @@ mod tests {
         assert!(vram_dw_stats().vram_dw_steps >= before + 4);
         let (a, b) = (&host.areas[0], &gpu.areas[0]);
         assert_eq!(a.boundaries[0].base.flows, b.boundaries[0].base.flows);
-        assert!(b.boundaries[0].base.flows.ends_with(&[1.0, 3.0]));
+        assert!(b.boundaries[0].base.flows.ends_with(&[1.0, 1.4, 1.6]));
         for (left, right) in [
             (&a.water_surface, &b.water_surface),
             (&a.face_flow, &b.face_flow),
