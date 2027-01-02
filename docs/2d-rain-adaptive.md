@@ -155,10 +155,9 @@ rows contain no rain or Courant solve. A solve that uses `event.2d_rainfall` or
 uses neither keeps the route's tier. Before this cap, the default-admitted rain and Courant
 solves reported `L1`, which the L2 evidence above does not support.
 
-**Scope caveat and pending evidence.** One reference project falls inside the form, so the
-evidence is Chippewa_2D only. A large-watershed reference is pending: the candidate regional
-plan is a SWE-ELM plan, so it does not supply a diffusion-wave rain and Courant reference, and a
-diffusion-wave large-watershed reference needs its own native run.
+**Scope caveat.** One reference project falls inside the form, so the
+evidence is Chippewa_2D only. No large-watershed diffusion-wave plan with both rain and Courant
+stepping has been compared with HEC-RAS.
 
 A fixed-step diffusion-wave reference of that size now exists: two rain events with a curve-number
 layer on an 87k-cell watershed mesh, run by HEC-RAS 7.0.2 on Linux. The engine on Linux is not L2
@@ -166,8 +165,8 @@ against them. With oneMKL and with faer, 95 and 102 of 87,096 cells are over 0.0
 and 32 and 28 of 87,097 on the other; flow, volume and every peak water surface are within L2.
 HEC-RAS on two cores leaves the same bound against its own one-core run in 61 cells of the first
 event, and in 121 cells when half of the rain depths move by one unit in the last place
-([Linux qualification](linux-qualification.md#rain-on-grid)). A large-watershed reference with
-Courant stepping is still pending.
+([Linux qualification](linux-qualification.md#rain-on-grid)). There is no such
+comparison with Courant stepping.
 
 ## Area precipitation hydrograph: the first ordinate
 

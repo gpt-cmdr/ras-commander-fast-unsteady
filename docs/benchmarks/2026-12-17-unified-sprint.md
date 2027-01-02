@@ -1,7 +1,12 @@
-# Unified sprint — apples-to-apples qualification (2026-12-17)
+# CPU and GPU solver comparison on large meshes (2026-12-17)
+
+!!! note "Development record"
+    These results come from a development build of December 2026 and do not describe the
+    current release. See [Benchmarks](https://rascommander.info/ras/native-unsteady-engine/#unsteady-benchmarks)
+    for current figures.
 
 One release binary (`--features release,gpu-amg`, dual-arch `sm_61`+`sm_75` CUDA plugin) from
-the unified sprint development line. The final commit's binary reproduced the earlier matrix binary bit for
+one development line. The final commit's binary reproduced the earlier matrix binary bit for
 bit on every configuration checked (174/174 datasets, CPU and GPU), because only an option default
 differs between them.
 
@@ -50,10 +55,10 @@ over the output rows), which the CPU solvers do not show (known gap).
 | 300k cells, 17 connections | 6 h (121 steps) | 68.4 | 1.44 | 4.93 | 0.64 | 4.9e-4 | 102 | 3.69 (over rows) | 0.16 |
 
 The native reference of the 88 h plan records 50 min 13 s of computation (on a different machine).
-The 6 h plan's grades equal the parity-closure branch's final result to every printed digit; its
-remaining gap is the one `docs/known-gaps.md` records for same-mesh connections.
+The 6 h plan's remaining difference is the one [known gaps](../known-gaps.md) records for same-mesh
+connections.
 
-## Defaults decided by this matrix
+## Defaults chosen from these results
 
 - Exact zero pruning (`FAST_UNSTEADY_FAER_ZERO_PRUNE`) stays opt-in. The factor is bitwise the
   unpruned one, but the pruned solve differs from the serial solve in the last bits (up to 3e-13

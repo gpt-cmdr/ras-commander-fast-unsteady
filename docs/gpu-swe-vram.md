@@ -326,7 +326,7 @@ Courant controller is unchanged.
 
 `FAST_UNSTEADY_GPU_SWE_SPARSE=0` disables opening compaction, stationary face filtering and
 zero-row packing. It keeps later partial lists and the fused two-step check. The repository includes batching measurements in
-[the shared geometry design](SHARED_GEOM_BATCH_DESIGN.md).
+[the shared geometry design](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/docs/SHARED_GEOM_BATCH_DESIGN.md).
 
 For Monte Carlo runs, `solve-ensemble --bundles` and `--manifest` accept different
 Manning’s n values, land cover, infiltration inputs (including curve number) and

@@ -1,8 +1,29 @@
-# Known gaps (0.6.0)
+# Known gaps
+
+This page is the full technical list of what `fast-unsteady` refuses, runs with a warning or computes
+differently from HEC-RAS. To check one plan, run `fast-unsteady capabilities <PLAN_HDF>` rather than
+reading the whole page.
+
+## At a glance
+
+| Area | Main limits | Details |
+|---|---|---|
+| 1D | Pipe networks are refused. Some gate, culvert and pump forms, and options such as a 1D theta below 0.6, are refused or need an opt-in. | [Structures and boundaries](#structure-and-boundary-condition-gaps) |
+| 1D with 2D | Lateral weirs into one diffusion-wave area are supported. Direct reach-to-area connections, finite volume with 2D and several coupled areas need an opt-in. Shallow water coupled to 1D is limited. | [Major gaps](#major-gaps) |
+| 2D equations | Diffusion wave has the widest support. Shallow water (SWE-ELM, SWE-LIA) supports fewer structures, boundaries and options. Mixed equation sets are refused. | [Solver coverage](solver-coverage.md) |
+| Rain and infiltration | Gridded rain with curve-number, Green-Ampt or deficit-and-constant losses runs in the tested forms. | [Infiltration](2d-infiltration.md) |
+| Breaches and 2D bridges | Breaches within one 2D area, or from storage into it, run by default in the tested form. 2D bridges run with a warning or need an opt-in. | [Breach](2d-breach.md), [bridges](2d-bridges.md) |
+| GPU | Every GPU solver is experimental and unqualified. | [Solvers and platforms](#solvers-and-platforms) |
+| Platforms | On Linux, qualified results are limited mainly to 2D diffusion wave. | [Linux qualification](linux-qualification.md) |
+| SI units | Limited to tested 2D forms, without DSS output. | [SI units](si-units.md) |
+| Outputs | Some DSS records, restart files and extra variables are not written. The run reports each one and exits with code 4. | [Omitted outputs](#omitted-outputs-reported-not-refused) |
+| Cells that do not settle | Where HEC-RAS itself oscillates or does not converge, the two can differ by several feet in isolated cells. | [Cells that never settle](#cells-that-never-settle-ebfe-spring) |
+
+## How refusals work
 
 The engine refuses any plan feature it cannot reproduce, **before any output is written**. A refused
 plan exits with code 3, and `fast-unsteady capabilities <PLAN_HDF>` lists every refusal with a
-stable key, a short detail and the planned phase. Run that plan with official HEC-RAS. A plan that
+stable key and a short detail. Run that plan with official HEC-RAS. A plan that
 runs but requests outputs the engine does not produce exits with code 4 (see
 [omitted outputs](#omitted-outputs-reported-not-refused)).
 
@@ -175,7 +196,7 @@ duplicate records or an unsupported table returns `bc.precip_hydrograph_out_of_s
 
 
 One-core HEC-RAS 7.0.2 reference runs of four derived Chippewa_2D p02 cases were compared
-against Linux oneMKL. Each meets the 2D campaign bounds of 0.02 ft for water-surface
+against Linux oneMKL. Each meets the 2D comparison limits of 0.02 ft for water-surface
 elevation and 0.1% of inflow for volume. The dry-start case uses two normal-depth perimeter boundaries and starts without any wet cells or imposed inflow.
 
 | Case | Max WSE difference (ft) | Max relative flow difference | Volume difference (% of inflow) | Bitwise datasets |
@@ -638,7 +659,7 @@ recompiled by one-core HEC-RAS 7.0.2 (Wine executor image) and checked with `cap
     iteration limit (`Outer Status` -1). It also needs
     `geometry.same_mesh_crest_above_last_knot`.
 
-### Near misses traced in parity wave 1 (2026-12-22)
+### Near misses traced on 2026-12-22
 
 Each was traced against HEC-RAS 7.0.2 (one core, Linux) and is not closed:
 
@@ -994,7 +1015,7 @@ BaldEagle p01 and ContExp p01, p03 and p04 are bitwise with it. The BaldEagleDam
 reports
 the supported feature `geometry.inline_gate_sluice_broad` in `capabilities`, and that key is in
 `L2_CAPPED_FEATURES`: a Windows solve reports `accuracy_tier` `L2` with `accuracy_tier_cap` naming
-the feature, never `L1`. Lifting the cap needs the Windows CI L1 result (Q-079). With
+the feature, never `L1`. Lifting the cap needs a bitwise (L1) comparison on Windows. With
 `FAST_UNSTEADY_LOW_TAILWATER_LOOKUP=0`, BaldEagle p01 is refused at its initial condition under
 `structure.bridge_family_gap_state` (next paragraph); by default it solves. ContExp p04, whose
 cross sections carry minor losses, solves at 0.0026 ft and 1.9e-4 relative flow.
