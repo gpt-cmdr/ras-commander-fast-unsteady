@@ -374,3 +374,623 @@ fn only_steps_that_do_not_converge_are_redone() {
     let warning = redone.warning().unwrap();
     assert!(warning.contains(&format!("{} of them", redone.unconverged)));
 }
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_no_marks_preserves_rain_bits() {
+    let mut model = rain();
+    model.infiltration[0] = None;
+    let bits = |model: &Model| {
+        let output = fixed(model);
+        let values = written(&output[0])
+            .into_iter()
+            .flat_map(|(_, v)| v)
+            .map(f64::to_bits)
+            .collect::<Vec<_>>();
+        (values, output[0].substep)
+    };
+    let (baseline, off) = bits(&model);
+    assert!(off.is_none());
+    assert!(!baseline.is_empty());
+    for estimator in [
+        dw_substep::Estimator::Stage,
+        dw_substep::Estimator::Hydraulic,
+    ] {
+        model.substep = Some(dw_substep::Config {
+            tol_ft: 1e6,
+            estimator,
+            ..Default::default()
+        });
+        let (repeat, quiet) = bits(&model);
+        assert_eq!(quiet.unwrap().steps, 0);
+        assert_eq!(baseline, repeat);
+    }
+}
+
+#[cfg(feature = "faer")]
+pub(super) fn valley(interval: &str, refine: bool) -> Model {
+    use crate::boundary::{BoundaryFace, Hydrograph};
+    use crate::htab::Tables;
+
+    let mut model = flow_model(0, 0);
+    let (mut area, west, _) = crate::dw::amg_parity_tests::synthetic_flow_area(30, 24, 80.0);
+    let (mesh, sections) = area.edit();
+    // Orient each edge along its cell ring for hydraulic centroids.
+    for face in &mut mesh.faces {
+        if face.unit_normal[1] > 0.0 || face.unit_normal[0] < 0.0 {
+            face.points.swap(0, 1);
+        }
+    }
+    for cell in &mesh.cells[..mesh.physical_cell_count] {
+        mesh.cell_faces[cell.faces.clone()].sort_by_key(|entry| {
+            let [x, y] = mesh.faces[entry.face]
+                .unit_normal
+                .map(|d| d as i32 * entry.orientation);
+            match (x, y) {
+                (1, 0) => 0,
+                (0, 1) => 1,
+                (-1, 0) => 2,
+                _ => 3,
+            }
+        });
+    }
+    let mut values = Vec::new();
+    let mut ranges = Vec::new();
+    for face in &mesh.faces {
+        let start = values.len();
+        let z = face.minimum_elevation;
+        values.push([z, 0.0, face.length, 0.04]);
+        values.push([z + 10.0, 10.0 * face.length, face.length, 0.04]);
+        ranges.push(start..values.len());
+    }
+    *sections = Tables::from_owned(ranges, values);
+    model.geometry.areas[0] = area;
+    let start = "01Jan2000 00:00:00";
+    model.start = parse_datetime(start).unwrap();
+    model.end = model.start + 240;
+    model.base_step = StepInterval::parse(interval).unwrap();
+    model.areas[0].step.seconds = model.base_step.seconds();
+    model.areas[0].step.stage_tolerance = 1e-6;
+    model.areas[0].step.volume_tolerance = 1e-8;
+    model.output_seconds = 30;
+    model.precipitation = Some(
+        GriddedRain::read_area_hydrograph(
+            precipitation_hydrograph::AreaPrecipitation {
+                area: model.geometry.areas[0].name.clone(),
+                start_date: start.into(),
+                ordinates: vec![[0.0, 0.0], [1.0 / 24.0, 2.0]],
+            },
+            &model.geometry,
+            model.start,
+        )
+        .unwrap(),
+    );
+    model.boundaries[0] = vec![BoundaryLine {
+        name: "Release".into(),
+        kind: BoundaryKind::Flow {
+            series: Hydrograph::from_points(
+                [0.0, 30.0, 33.75, 90.0, 93.75, 240.0]
+                    .map(|t| t / 3600.0)
+                    .to_vec(),
+                vec![0.0, 0.0, 120.0, 120.0, 0.0, 0.0],
+            ),
+            energy_slope: 0.001,
+        },
+        faces: vec![BoundaryFace {
+            index: west[12],
+            fraction: 1.0,
+        }],
+    }];
+    model.redo_halvings = REDO_HALVINGS;
+    model.substep = refine.then_some(dw_substep::Config {
+        max_fraction: 0.5,
+        full_closure: true,
+        ..Default::default()
+    });
+    model
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_reference_line_integrates_the_ramp_on_both_clocks() {
+    use crate::boundary::Hydrograph;
+    use fast_unsteady_results::twod::LineColumn;
+
+    for adaptive in [false, true] {
+        let mut model = adaptive_valley(false);
+        if !adaptive {
+            model.native_courant = None;
+        }
+        model.end = model.start + 90;
+        let release = &mut model.boundaries[0][0];
+        let face = release.faces[0].index;
+        let (_, outward) = model.geometry.areas[0].mesh.boundary_cell(face).unwrap();
+        // The first interval is quiet. The next eight pieces end at
+        // 15, 30, ..., 120 cfs. Positive inflow crosses this line backwards.
+        let ticks = (0..=8).map(|i| (30.0 + 3.75 * i as f32) / 3600.0).collect();
+        let flows = (0..=8).map(|i| 15.0 * i as f32).collect();
+        release.kind = BoundaryKind::Flow {
+            series: Hydrograph::from_points(ticks, flows),
+            energy_slope: 0.001,
+        };
+        model.reference_locations = vec![reference_output::Locations::synthetic(
+            "Release section",
+            &[(face, f64::from(outward))],
+            &[],
+        )];
+        for refine in [false, true] {
+            model.substep = refine.then_some(dw_substep::Config {
+                max_fraction: 0.5,
+                full_closure: true,
+                ..Default::default()
+            });
+            let output = if adaptive {
+                on_the_courant_clock(&model)
+            } else {
+                fixed(&model)
+            };
+            let samples = output[0].reference.as_ref().unwrap();
+            let ramp = if refine { -540.0 * 3.75 } else { -120.0 * 30.0 };
+            for rows in [samples.line_base(0), samples.line_hydrograph(0)] {
+                assert_eq!(rows.len(), 4);
+                assert_eq!(rows[2][LineColumn::Flow as usize], -120.0);
+                let volume = |i: usize| rows[i][LineColumn::VolumeCumulative as usize];
+                assert_eq!(volume(1), 0.0);
+                assert_eq!(volume(2), (ramp / 43560.0) as f32);
+                assert_eq!(volume(3), ((ramp - 3600.0) / 43560.0) as f32);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_valley_crest_and_mass() {
+    let run = |dt, refine| fixed(&valley(dt, refine)).remove(0);
+    let coarse = run("30SEC", false);
+    let fine = run("3.75SEC", false);
+    let refined = run("30SEC", true);
+    let stats = refined.substep.unwrap();
+    let [start, end, inflow, outflow] = refined.external_volume;
+    // Compare on the common 30 s output clock, one cell below the release.
+    let crest = |a: &AreaOutput| {
+        a.water_surface
+            .chunks_exact(a.cell_count)
+            .map(|z| f64::from(z[12 * 30 + 1]))
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let error = |a: &AreaOutput| (crest(a) - crest(&fine)).abs();
+    assert_eq!(
+        (stats.coarse_steps, stats.steps, stats.full_fallbacks),
+        (8, 7, 0)
+    );
+    assert!(stats.fraction_mean < 0.3 && stats.fraction_max <= 0.5);
+    assert!(error(&coarse) > 0.1 && error(&refined) < 0.01 * error(&coarse));
+    assert!(stats.coarse_outer_on_unrefined > 0 && stats.coarse_outer_on_refined > 0);
+    assert_eq!(
+        stats.coarse_outer_iterations,
+        stats.coarse_outer_on_unrefined + stats.coarse_outer_on_refined
+    );
+    assert_eq!(
+        stats.coarse_inner_iterations,
+        stats.coarse_inner_on_unrefined + stats.coarse_inner_on_refined
+    );
+    assert!(stats.fine_substep_solves > 0 && stats.max_local_residual_ft <= 1e-8);
+    assert_eq!((inflow, outflow), (7200.0, 0.0));
+    let rate = valley("30SEC", false)
+        .precipitation
+        .unwrap()
+        .warmup_rate()
+        .unwrap();
+    let input = inflow - outflow + 720.0 * 80.0 * 80.0 * rate * 240.0;
+    println!(
+        "crest (coarse, refined, reference) = {:?}, relative mass error = {}, {stats:?}",
+        [crest(&coarse), crest(&refined), crest(&fine)],
+        (end - start - input).abs() / input
+    );
+    assert!((end - start - input).abs() / input < 1e-10);
+    assert!(stats.mass_closure_ft3 / input < 1e-10);
+
+    // At the default 5% cap the developing wave eventually exceeds
+    // the budget. Keep the coarse solution there, without a global redo.
+    for estimator in [
+        dw_substep::Estimator::Stage,
+        dw_substep::Estimator::Hydraulic,
+    ] {
+        let mut model = valley("30SEC", false);
+        model.substep = Some(dw_substep::Config {
+            estimator,
+            ..Default::default()
+        });
+        let limited = fixed(&model).remove(0);
+        let stats = limited.substep.unwrap();
+        let [start, end, inflow, outflow] = limited.external_volume;
+        let input = inflow - outflow + 720.0 * 80.0 * 80.0 * rate * 240.0;
+        let relative = (end - start - input).abs() / input;
+        println!(
+            "{estimator:?} 5% budget, crest {}, relative mass error {relative}, {stats:?}",
+            crest(&limited)
+        );
+        let drops = stats.dropped_clusters_by_reason;
+        assert_eq!(
+            stats.dropped_clusters,
+            drops.budget
+                + drops.unsafe_border
+                + drops.failed_solve
+                + drops.front_at_cut
+                + drops.closure
+        );
+        assert!(drops.budget > 0 && stats.steps > 0);
+        assert_eq!(stats.full_fallbacks, 0);
+        assert!(stats.fraction_max <= 0.05);
+        assert!(error(&limited) < 0.5 * error(&coarse));
+        assert!(relative < 1e-12);
+    }
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_unmarked_unconverged_steps_preserve_both_retry_clocks() {
+    for adaptive in [false, true] {
+        for (solves, halvings) in [(3, REDO_HALVINGS), (1, REDO_HALVINGS), (1, 0)] {
+            let mut model = few_solves(
+                || {
+                    if adaptive {
+                        courant(stepped)
+                    } else {
+                        stepped()
+                    }
+                },
+                solves,
+                halvings,
+            );
+            model.areas[0].step.native_iteration_cap = halvings == 0;
+            model.additional.face_flow = true;
+            let run = if adaptive {
+                on_the_courant_clock
+            } else {
+                fixed
+            };
+            let off = run(&model).remove(0);
+            assert!(off.redone.steps > 0 || off.iterations.iter().any(|row| row.status < 0));
+            model.substep = Some(dw_substep::Config {
+                tol_ft: 1e6,
+                ..Default::default()
+            });
+            let mut on = run(&model).remove(0);
+            let stats = on.substep.take().unwrap();
+            assert_eq!((stats.steps, stats.full_fallbacks), (0, 0));
+            assert_eq!(
+                stats.coarse_outer_on_unrefined,
+                stats.coarse_outer_iterations
+            );
+            assert_eq!(
+                stats.coarse_inner_on_unrefined,
+                stats.coarse_inner_iterations
+            );
+            for ((name, before), (_, after)) in written(&off).into_iter().zip(written(&on)) {
+                assert!(
+                    before
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(after.iter().map(|v| v.to_bits())),
+                    "{name}"
+                );
+            }
+            assert!(
+                off.face_flow
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(on.face_flow.iter().map(|v| v.to_bits()))
+            );
+            assert_eq!(format!("{off:?}"), format!("{on:?}"));
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_marked_unconverged_piece_without_redos_uses_full_mesh() {
+    let mut model = few_solves(stepped, 3, 0);
+    model.areas[0].step.native_iteration_cap = true;
+    model.initial_elevations[0] = Some(100.5);
+    model.boundaries[0][0].faces.truncate(1);
+    let BoundaryKind::Flow { series, .. } = &mut model.boundaries[0][0].kind else {
+        unreachable!()
+    };
+    *series = crate::boundary::Hydrograph::from_points(
+        vec![0.0, 4.0 / 3600.0, 8.0 / 3600.0],
+        vec![0.0, 0.0, 372.0],
+    );
+    let coarse = fixed(&model).remove(0);
+    assert!(
+        coarse.iterations.last().unwrap().status < 0,
+        "{:?}",
+        coarse.iterations
+    );
+    model.substep = Some(dw_substep::Config::default());
+    let area = fixed(&model).remove(0);
+    let stats = area.substep.unwrap();
+    assert_eq!(
+        (stats.coarse_steps, stats.steps, stats.full_fallbacks),
+        (2, 1, 1)
+    );
+    assert!(stats.marked_cell_fraction_max > 0.0);
+    assert_eq!(stats.dropped_clusters, 0);
+    assert!(area.iterations.last().unwrap().status >= 0);
+}
+
+#[test]
+fn substep_refuses_structures_and_internal_lines() {
+    assert!(crest().check_substep().unwrap_err().contains("connection"));
+    let mut model = inflow();
+    model.internal_lines = vec![vec![InternalLine {
+        name: "Internal".into(),
+        series: crate::boundary::Hydrograph::from_points(vec![0.0, 1.0], vec![1.0, 1.0]),
+        cells: vec![crate::boundary::InternalCell {
+            cell: 0,
+            fraction: 1.0,
+        }],
+    }]];
+    assert!(model.check_substep().unwrap_err().contains("internal"));
+    model.internal_lines.clear();
+    model.bridge_trial = true;
+    assert_eq!(
+        model.check_substep().unwrap_err(),
+        "solver.dw_local_substep excludes 2D bridges"
+    );
+    model.bridge_trial = false;
+    model.infiltration[0] = Some(Arc::new(InfiltrationLoss::fully_pervious_deficit_constant(
+        &[[0.1, 0.3, 0.2]; 2],
+    )));
+    let detail = model.check_substep().unwrap_err();
+    assert!(detail.contains("unsupported infiltration method"));
+    assert!(!detail.contains("bridge") && !detail.contains("restart"));
+}
+
+#[cfg(feature = "faer")]
+pub(super) fn adaptive_valley(loss: bool) -> Model {
+    let mut model = valley("30SEC", false);
+    model.additional.face_flow = true;
+    model.native_courant = Some(crate::adaptive::NativeCourantControls {
+        minimum: 0.15,
+        maximum: 0.8,
+        count_to_double: 2,
+        max_doublings: 0,
+        max_halvings: 3,
+    });
+    if loss {
+        model.infiltration[0] = Some(Arc::new(InfiltrationLoss::mixed_curve_numbers(720)));
+    }
+    model
+}
+
+#[cfg(feature = "faer")]
+#[test]
+fn substep_wetting_front_checks_whole_mesh_and_patch_balance() {
+    assert!(dw_substep::Config::default().full_closure);
+    for adaptive in [false, true] {
+        for full_closure in [false, true] {
+            let mut model = adaptive_valley(false);
+            model.initial_elevations[0] = Some(103.9);
+            model.precipitation = None;
+            model.substep = Some(dw_substep::Config {
+                full_closure,
+                max_fraction: 0.5,
+                ..Default::default()
+            });
+            let area = if adaptive {
+                model
+                    .run_native_courant(solver, 30, 30, false)
+                    .unwrap()
+                    .areas
+                    .remove(0)
+            } else {
+                model.native_courant = None;
+                model
+                    .run_fixed_step_outputs(solver, 30)
+                    .unwrap()
+                    .areas
+                    .remove(0)
+            };
+            let stats = area.substep.unwrap();
+            assert!(area.redone.steps > 0);
+            assert_eq!(stats.full_fallbacks, 0);
+            assert!(stats.fine_substep_solves_discarded > 0);
+            let drops = stats.dropped_clusters_by_reason;
+            assert!(drops.front_at_cut > 0);
+            assert_eq!(stats.dropped_clusters, drops.front_at_cut + drops.closure);
+            assert_eq!(drops.closure > 0, full_closure);
+            if adaptive || !full_closure {
+                assert!(stats.steps > 0);
+            }
+            assert!(stats.mass_closure_ft3.is_finite());
+            // A release reaches an initially dry west-boundary cell.
+            let z = area
+                .water_surface
+                .chunks_exact(area.cell_count)
+                .map(|row| row[360])
+                .collect::<Vec<_>>();
+            let bed = model.geometry.areas[0].mesh.cells[360].minimum_elevation;
+            assert!(z[0] <= bed && z.iter().any(|&stage| stage > bed));
+        }
+    }
+}
+
+#[cfg(feature = "faer")]
+thread_local! {
+    static TRACE: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "faer")]
+pub(super) fn trace_step(state: &Step) {
+    TRACE.with_borrow_mut(|bits| {
+        if let Some(bits) = bits {
+            bits.extend(
+                state
+                    .stage
+                    .iter()
+                    .chain(&state.discharge)
+                    .map(|v| v.to_bits()),
+            );
+        }
+    });
+}
+
+#[cfg(feature = "faer")]
+fn adaptive_bits(model: &Model) -> (CourantOutput, Vec<u64>) {
+    TRACE.set(Some(Vec::new()));
+    let out = model.run_native_courant(solver, 30, 30, false).unwrap();
+    let mut bits = TRACE.take().unwrap();
+    assert_eq!(
+        bits.len(),
+        (out.computation_seconds.len() - 1) * (720 + out.areas[0].face_count)
+    );
+    bits.extend(
+        out.computation_seconds
+            .iter()
+            .chain(&out.computation_days)
+            .map(|v| v.to_bits()),
+    );
+    bits.extend(out.courant.iter().map(|v| u64::from(v.0.to_bits())));
+    let area = &out.areas[0];
+    assert!(!area.face_flow.is_empty());
+    bits.extend(area.face_flow.iter().map(|v| u64::from(v.to_bits())));
+    bits.extend(
+        written(area)
+            .into_iter()
+            .flat_map(|(_, v)| v)
+            .map(f64::to_bits),
+    );
+    (out, bits)
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_adaptive_no_marks() {
+    // Compare the two paths in this build. A different host can give
+    // different low bits even with refinement disabled.
+    for loss in [false, true] {
+        let mut model = adaptive_valley(loss);
+        let (off, bits) = adaptive_bits(&model);
+        assert_eq!(off.computation_seconds.len(), 12);
+        assert_eq!(&off.computation_seconds[..4], &[0.0, 30.0, 60.0, 75.0]);
+        assert_eq!(off.computation_seconds[8], 150.0);
+        assert_eq!(off.computation_seconds[9].round(), 180.0);
+        assert!(off.areas[0].substep.is_none());
+        for estimator in [
+            dw_substep::Estimator::Stage,
+            dw_substep::Estimator::Hydraulic,
+        ] {
+            model.substep = Some(dw_substep::Config {
+                tol_ft: 1e6,
+                estimator,
+                ..Default::default()
+            });
+            let (quiet, repeat) = adaptive_bits(&model);
+            assert_eq!(off.computation_seconds, quiet.computation_seconds);
+            assert_eq!(off.courant, quiet.courant);
+            assert_eq!(bits.len(), repeat.len());
+            for (index, (baseline, actual)) in bits.iter().zip(&repeat).enumerate() {
+                assert_eq!(baseline, actual, "loss={loss}, adaptive trace word {index}");
+            }
+            let stats = quiet.areas[0].substep.unwrap();
+            assert_eq!(
+                (stats.steps, stats.widened_steps, stats.full_fallbacks),
+                (0, 0, 0)
+            );
+            assert_eq!(
+                (
+                    stats.substep_seconds,
+                    stats.marked_cell_fraction_mean,
+                    stats.marked_cell_fraction_max
+                ),
+                (0.0, 0.0, 0.0)
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_adaptive_whole_balance_with_curve_numbers_and_calibration() {
+    // Original whole-mesh decisions on the same valley. Contrast a budget
+    // admitting the release with one that drops most of its moving front.
+    for (max_fraction, decisions) in [(0.5, (9, 0)), (0.05, (1, 8))] {
+        let mut model = adaptive_valley(true);
+        model.substep = Some(dw_substep::Config {
+            max_fraction,
+            ..Default::default()
+        });
+        let (reference, bits) = adaptive_bits(&model);
+        super::regions::add_valley_region(&mut model);
+        model.substep.as_mut().unwrap().full_closure = true;
+        let (out, observed) = adaptive_bits(&model);
+        assert!(out.calibration_regions.is_some());
+        for run in [&reference, &out] {
+            let stats = run.areas[0].substep.unwrap();
+            assert_eq!((stats.steps, stats.dropped_clusters), decisions);
+            assert_eq!(run.computation_seconds.len(), 11);
+        }
+        // Region accounting must leave each accepted stage, discharge,
+        // timestamp and saved result unchanged, including transverse flows.
+        let mesh = &model.geometry.areas[0].mesh;
+        let stride = mesh.physical_cell_count + mesh.faces.len();
+        assert!(observed[..10 * stride].chunks_exact(stride).any(|step| {
+            step[mesh.physical_cell_count..]
+                .iter()
+                .zip(&mesh.faces)
+                .any(|(&q, face)| face.unit_normal[1] != 0.0 && f64::from_bits(q) != 0.0)
+        }));
+        assert!(bits == observed);
+    }
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_adaptive_refines_on_the_accepted_clock() {
+    for loss in [false, true] {
+        let mut model = adaptive_valley(loss);
+        let coarse = model.run_native_courant(solver, 30, 30, false).unwrap();
+        model.substep = Some(dw_substep::Config {
+            max_fraction: 0.5,
+            full_closure: true,
+            ..Default::default()
+        });
+        let out = model.run_native_courant(solver, 30, 30, false).unwrap();
+        let area = &out.areas[0];
+        let stats = area.substep.unwrap();
+        let balance = &area.volume_accounting;
+        println!(
+            "loss={loss}, {stats:?}, {:?}, {balance:?}",
+            out.computation_seconds
+        );
+        // The release first triggers refinement at 60 s. The ladder
+        // must use its coarse Courant number and halve to 15 s.
+        assert_eq!(out.courant[..3], coarse.courant[..3]);
+        assert_eq!(&out.computation_seconds[..4], &[0.0, 30.0, 60.0, 75.0]);
+        assert_ne!(area.water_surface, coarse.areas[0].water_surface);
+        assert!(stats.steps > stats.full_fallbacks);
+        assert!(stats.widened_steps <= stats.steps);
+        assert!(stats.substep_seconds > 0.0 && stats.substep_seconds.is_finite());
+        let phases = [
+            stats.substep_forcing_seconds,
+            stats.substep_assembly_seconds,
+            stats.substep_solve_seconds,
+            stats.substep_closure_copy_seconds,
+        ];
+        assert!(phases.iter().all(|&v| v > 0.0));
+        assert!(phases.iter().sum::<f64>() <= stats.substep_seconds);
+        assert!(
+            stats.marked_cell_fraction_mean > 0.0
+                && stats.marked_cell_fraction_mean <= stats.marked_cell_fraction_max
+        );
+        assert!(stats.marked_cell_fraction_max <= stats.fraction_max);
+        assert!(balance.error_percent.abs() < 1e-8);
+        assert!(stats.mass_closure_ft3 < 1e-10 * f64::from(balance.flux_in) * 43560.0);
+        if loss {
+            assert!(area.cumulative_infiltration_inches.iter().any(|&v| v > 0.0));
+            assert!(area.cumulative_excess_inches.iter().any(|&v| v > 0.0));
+        }
+    }
+}

@@ -537,3 +537,294 @@ fn solves_at_once_do_not_share_a_record() {
     assert!(ended.written(), "{}", ended.stderr);
     assert_eq!(rows(&record), of_both);
 }
+
+fn check_substep_balance(engine: &serde_json::Value, output: &Path) {
+    let stats = &engine["dw_local_substep"];
+    let hazards = &stats["cut_hazard_counts"];
+    let kept = stats["cut_hazard_accepted_parts"].as_u64().unwrap();
+    assert!(kept <= stats["cut_hazard_accepted_clusters"].as_u64().unwrap());
+    if stats["cut_action"] == "drop" || stats["cut_guard"] == "off" {
+        assert_eq!(kept, 0);
+        assert_eq!(stats["cut_hazard_accepted_clusters"], 0);
+    }
+    for key in [
+        "cell_wet_dry",
+        "face_open_close",
+        "opposing_start_head",
+        "opposing_end_head",
+    ] {
+        assert!(hazards[key].is_u64(), "{key}");
+    }
+    assert!(
+        stats["part_widened_recovered"].as_u64().unwrap()
+            <= stats["part_widened_retries"].as_u64().unwrap()
+    );
+    let reasons = &stats["dropped_clusters_by_reason"];
+    let dropped: u64 = [
+        "budget",
+        "unsafe_border",
+        "failed_solve",
+        "front_at_cut",
+        "closure",
+    ]
+    .iter()
+    .map(|&key| reasons[key].as_u64().unwrap())
+    .sum();
+    assert_eq!(stats["dropped_clusters"], dropped);
+    assert_eq!(engine["dropped_clusters"], dropped);
+    assert_eq!(
+        stats["mass_closure_ft3"],
+        engine["substep_mass_closure_ft3"]
+    );
+    for kind in ["outer", "inner"] {
+        let count = |suffix| stats[format!("coarse_{kind}_{suffix}")].as_u64().unwrap();
+        assert_eq!(
+            count("iterations"),
+            count("on_unrefined") + count("on_refined")
+        );
+    }
+    assert!(stats["coarse_steps"].as_u64().unwrap() > 0);
+    for key in [
+        "fine_substep_solves",
+        "fine_substep_solves_discarded",
+        "max_local_residual_ft",
+        "unrefined_coarse_balance_error_ft3",
+        "unrefined_coarse_balance_abs_ft3",
+    ] {
+        assert!(stats[key].is_number(), "{key}");
+    }
+    let attrs = H5::open(output)
+        .unwrap()
+        .attrs("Results/Unsteady/Summary/Volume Accounting/Volume Accounting 2D/Mesh")
+        .unwrap();
+    let error = stats["run_volume_error_ft3"].as_f64().unwrap() / 43560.0;
+    // The receipt keeps f64 cubic feet. HDF stores f32 acre-feet.
+    assert_eq!(error as f32, attrs["Error"].as_f64().unwrap() as f32);
+    assert_eq!(
+        stats["run_volume_error_acft"].as_f64().unwrap() as f32,
+        error as f32
+    );
+    assert_eq!(
+        stats["run_volume_error_percent"].as_f64().unwrap() as f32,
+        attrs["Error Percent"].as_f64().unwrap() as f32
+    );
+}
+
+#[test]
+fn dw_local_substep_is_explicit_reported_and_fail_closed() {
+    let scratch = Scratch::new("dw-local");
+    let key = "solver.dw_local_substep";
+    let grant = ["--allow-unqualified-feature", key];
+    let file = plan(&wave(500.0));
+    let input = write_plan(&scratch.path("plan"), &file);
+    let describe = run(&["describe"], &[]).report;
+    assert_eq!(describe["dw_local_substep"]["key"], key);
+    assert_eq!(describe["dw_local_substep"]["default"], false);
+    let caps = run(&["capabilities", text(&input), grant[0], key], &[]);
+    assert_eq!(
+        caps.report["unqualified_features_used"],
+        json!([key]),
+        "{}",
+        caps.stderr
+    );
+    assert!(
+        caps.report["known_differences"][key]
+            .as_str()
+            .unwrap()
+            .contains("NOT HEC-RAS parity")
+    );
+    let plain = scratch.path("plain.hdf");
+    let quiet = scratch.path("quiet.hdf");
+    let refined = scratch.path("refined.hdf");
+    let env = [("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "1000000")];
+    let fraction = "FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION";
+    let estimator = "FAST_UNSTEADY_DW_LOCAL_ESTIMATOR";
+    let full_closure = "FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE";
+    let convergence = "FAST_UNSTEADY_DW_LOCAL_CONVERGENCE";
+    let cut_guard = "FAST_UNSTEADY_DW_LOCAL_CUT_GUARD";
+    let cut_action = "FAST_UNSTEADY_DW_LOCAL_CUT_ACTION";
+    let described = &describe["dw_local_substep"];
+    for name in [cut_guard, cut_action] {
+        assert!(
+            described["settings"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(name))
+        );
+    }
+    assert_eq!(
+        described["cut_guard"],
+        json!({"default":"full","values":["full","wet_dry","off"]})
+    );
+    assert_eq!(
+        described["cut_action"],
+        json!({"default":"drop","values":["drop","keep"]})
+    );
+    let malformed = [
+        ("FAST_UNSTEADY_DW_LOCAL_M", "bad"),
+        ("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "bad"),
+        ("FAST_UNSTEADY_DW_LOCAL_RINGS", "bad"),
+        (fraction, "NaN"),
+        (estimator, "unknown"),
+        (full_closure, "2"),
+        (convergence, "bad"),
+        (cut_guard, "no"),
+        (cut_action, "ignore"),
+    ];
+    let off_caps = run(&["capabilities", text(&input)], &malformed);
+    assert_eq!(off_caps.code, Some(0), "{}", off_caps.stderr);
+    let off = solve(&input, &plain, &[], &malformed);
+    assert_eq!(off.code, Some(0), "{}", off.stderr);
+    assert!(off.report["engine_report"]["substep_steps"].is_null());
+    let on = solve(&input, &quiet, &grant, &env);
+    assert!(on.written(), "{}", on.stderr);
+    let settings = &on.report["engine_report"]["dw_local_substep"];
+    assert_eq!(settings["max_fraction"], 0.05);
+    assert_eq!(settings["estimator"], "stage");
+    assert_eq!(settings["full_closure"], true);
+    assert_eq!(settings["convergence"], "roundoff");
+    assert_eq!(settings["cut_guard"], "full");
+    assert_eq!(settings["cut_action"], "drop");
+    for (guard, action) in [("full", "drop"), ("wet_dry", "keep"), ("off", "keep")] {
+        let path = scratch.path(&format!("diagnostic-{guard}.hdf"));
+        let result = solve(
+            &input,
+            &path,
+            &grant,
+            &[(cut_guard, guard), (cut_action, action), (fraction, "1")],
+        );
+        assert!(result.written(), "{}", result.stderr);
+        let report = &result.report["engine_report"];
+        assert_eq!(report["dw_local_substep"]["cut_guard"], guard);
+        assert_eq!(report["dw_local_substep"]["cut_action"], action);
+        check_substep_balance(report, &path);
+    }
+    assert_eq!(on.report["engine_report"]["substep_steps"], 0);
+    assert_eq!(on.report["engine_report"]["substep_seconds"], 0.0);
+    assert_eq!(final_stages(&plain), final_stages(&quiet));
+    let dropped = scratch.path("dropped.hdf");
+    // A one-cell budget cannot fit a buffered cluster. Keep every
+    // converged coarse step, even though the hydrograph has error marks.
+    let limited = solve(&input, &dropped, &grant, &[(fraction, "0.00001")]);
+    assert!(limited.written(), "{}", limited.stderr);
+    let stats = &limited.report["engine_report"];
+    check_substep_balance(stats, &dropped);
+    assert!(stats["dropped_clusters"].as_u64().unwrap() > 0);
+    assert_eq!(stats["substep_steps"], 0);
+    assert_eq!(stats["full_mesh_fallbacks"], 0);
+    assert_eq!(final_stages(&plain), final_stages(&dropped));
+    let result = solve(
+        &input,
+        &refined,
+        &grant,
+        &[
+            ("FAST_UNSTEADY_DW_LOCAL_M", "4"),
+            (fraction, "1"),
+            (estimator, "hydraulic"),
+            (full_closure, "0"),
+            (convergence, "roundoff"),
+        ],
+    );
+    assert!(result.written(), "{} {}", result.stderr, result.report);
+    assert_eq!(result.report["unqualified_features_used"], json!([key]));
+    assert_eq!(
+        result.report["known_differences"][key],
+        caps.report["known_differences"][key]
+    );
+    let engine = &result.report["engine_report"];
+    assert_eq!(engine["accuracy_tier"], "unqualified");
+    let detail = &engine["dw_local_substep"];
+    assert_eq!(detail["full_closure"], false);
+    check_substep_balance(engine, &refined);
+    let phases = [
+        "substep_forcing_seconds",
+        "substep_assembly_seconds",
+        "substep_solve_seconds",
+        "substep_closure_copy_seconds",
+    ]
+    .map(|field| detail[field].as_f64().unwrap());
+    assert!(phases.iter().all(|&v| v >= 0.0));
+    assert_eq!(detail["substep_seconds"], engine["substep_seconds"]);
+    assert!(phases.iter().sum::<f64>() <= detail["substep_seconds"].as_f64().unwrap());
+    assert_eq!(engine["dw_local_substep"]["M"], 4);
+    assert_eq!(engine["dw_local_substep"]["m"], 4);
+    assert_eq!(engine["dw_local_substep"]["rings"], 2);
+    assert_eq!(engine["dw_local_substep"]["estimator"], "hydraulic");
+    assert_eq!(engine["dw_local_substep"]["max_fraction"], 1.0);
+    assert!(engine["substep_steps"].as_u64().unwrap() > 0);
+    for field in [
+        "substep_full_fallbacks",
+        "substep_marked_cell_fraction_mean",
+        "substep_marked_cell_fraction_max",
+        "substep_mass_closure_ft3",
+        "dropped_clusters",
+        "fraction_mean",
+        "fraction_max",
+    ] {
+        assert!(engine[field].is_number(), "{field}");
+    }
+    let mut adaptive = plan(&wave(500.0));
+    courant(&mut adaptive);
+    let adaptive = write_plan(&scratch.path("adaptive"), &adaptive);
+    let result = solve(
+        &adaptive,
+        &scratch.path("adaptive.hdf"),
+        &grant,
+        &[
+            (fraction, "1"),
+            (full_closure, "1"),
+            (convergence, "volume"),
+        ],
+    );
+    assert!(result.written(), "{} {}", result.stderr, result.report);
+    let engine = &result.report["engine_report"];
+    assert_eq!(engine["dw_local_substep"]["tol_ft"], 0.003);
+    assert_eq!(engine["dw_local_substep"]["convergence"], "volume");
+    assert_eq!(engine["dw_local_substep"]["full_closure"], true);
+    check_substep_balance(engine, &scratch.path("adaptive.hdf"));
+    assert!(engine["substep_steps"].as_u64().unwrap() > 0);
+    assert!(engine["substep_seconds"].as_f64().unwrap() > 0.0);
+    assert!(engine["widened_steps"].is_u64());
+    assert!(engine["full_mesh_fallbacks"].is_u64());
+    assert_eq!(
+        engine["full_mesh_fallbacks"],
+        engine["substep_full_fallbacks"]
+    );
+    let mean = engine["marked_cell_fraction_mean"].as_f64().unwrap();
+    let max = engine["marked_cell_fraction_max"].as_f64().unwrap();
+    assert!(mean > 0.0 && mean <= max && max <= 1.0);
+    let out = scratch.path("refused.hdf");
+    for setting in [
+        ("FAST_UNSTEADY_DW_LOCAL_M", "bad"),
+        ("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "bad"),
+        ("FAST_UNSTEADY_DW_LOCAL_RINGS", "1"),
+        (fraction, "0"),
+        (fraction, "1.1"),
+        (fraction, "NaN"),
+        (estimator, "unknown"),
+        (full_closure, "2"),
+        (convergence, "bad"),
+        (cut_guard, "no"),
+        (cut_action, "ignore"),
+    ] {
+        let caps = run(&["capabilities", text(&input), grant[0], key], &[setting]);
+        let bad = solve(&input, &out, &grant, &[setting]);
+        for result in [caps, bad] {
+            assert_eq!(result.code, Some(2), "{setting:?} {}", result.stderr);
+            assert!(result.stderr.contains(setting.0), "{}", result.stderr);
+        }
+        assert!(!out.exists());
+    }
+    let mut internal = file;
+    channel::internal_line(&mut internal);
+    let input = write_plan(&scratch.path("internal"), &internal);
+    let refused = solve(
+        &input,
+        &out,
+        &[grant[0], key, grant[0], "bc.2d_internal_line"],
+        &[],
+    );
+    assert_eq!(refused.code, Some(3), "{}", refused.stderr);
+    assert!(refused.report.to_string().contains(key));
+    assert!(!out.exists());
+}

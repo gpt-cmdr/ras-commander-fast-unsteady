@@ -15,12 +15,12 @@
 //! taken, and the same for DSS Profile Output on the instantaneous-profile instants. It also lets
 //! the ladder climb to the assumed ladder period and stops before a very short step.
 
+use super::dw_substep::Refiner;
 use super::regions::{FixedRow, RegionRun, add_region_blocks, fixed_rows};
 use super::slab::{Checkpoints, March, Snapshot};
 use super::{AreaOutput, AreaRun, BaseSeries, BeforeStep, Model, RegionOutput, worker_pool};
 use crate::adaptive::NativeStepController;
 use crate::bench_window::Progress;
-use crate::dw::StepControls;
 use crate::pieces::{Pieces, Span};
 use crate::reference_output::{self, Resample};
 use crate::route::UNQUALIFIED_SHORT_STEP;
@@ -119,6 +119,13 @@ impl Model {
             .native_courant
             .ok_or("the plan does not select Courant stepping")?;
         self.courant_connection_refusal()?;
+        if self.substep.is_some() {
+            self.check_substep()?;
+            if checkpoints.alters_results() {
+                return Err("local refinement cannot restore slope history from a slab".into());
+            }
+        }
+        let mut refinement = self.substep.map(Refiner::new);
         let accept_native =
             crate::adaptive::courant_accept_native(!self.same_mesh_links.is_empty())?;
         let courant_scale = courant_scale(self.ruleset);
@@ -167,6 +174,9 @@ impl Model {
                 warm_step,
             )?);
             runs[i].start_balance()?;
+        }
+        if refinement.is_some() {
+            runs[0].output.substep = Some(Default::default());
         }
         // Slot 0 is the Base Output block and slot 1 the DSS Adaptive Hydrograph Output block;
         // one snapshot slot is shared between every block but Base (rule, an assumption).
@@ -377,6 +387,7 @@ impl Model {
                     &mut out.face_courant,
                     &mut area_courant,
                     region_run.as_mut(),
+                    refinement.as_mut(),
                 )?;
                 if same_mesh {
                     out.same_mesh_steps
@@ -524,8 +535,7 @@ impl Model {
             .into_iter()
             .map(|mut a| {
                 a.report_balance();
-                a.output.volume_accounting = a.volume.finish(a.storage());
-                a.output.unbalanced = a.volume.unbalanced(a.storage());
+                a.finish_volume(true);
                 a.output
             })
             .collect();
@@ -539,9 +549,9 @@ impl Model {
     /// A step that does not converge is taken in smaller pieces ([`crate::pieces`]). The ladder
     /// then goes on from the last piece, with its Courant numbers taken over the whole step.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn courant_step(
+    pub(super) fn courant_step<'a>(
         &self,
-        runs: &mut [AreaRun<'_>],
+        runs: &mut [AreaRun<'a>],
         clock: &mut NativeStepController,
         step: &ClockStep,
         hours: f64,
@@ -549,6 +559,7 @@ impl Model {
         face_courant: &mut [(Vec<f32>, Vec<f32>)],
         area_courant: &mut [(f32, i32)],
         mut regions: Option<&mut RegionRun<'_>>,
+        mut refinement: Option<&mut Refiner<'a>>,
     ) -> Result<StepCourant, String> {
         for run in runs.iter_mut() {
             run.redoes = self.redo_halvings > 0;
@@ -567,13 +578,18 @@ impl Model {
                 courant_scale,
                 face_courant,
                 area_courant,
+                refinement.as_deref_mut(),
             )?
             else {
                 continue;
             };
             // The step in hours used for the region tally (rule, an assumption).
             if let Some(regions) = &mut regions {
-                regions.step(runs, step.hours * span.share);
+                regions.step_or_refined(
+                    runs,
+                    step.hours * span.share,
+                    refinement.as_mut().and_then(|r| r.perimeter.take()),
+                );
             }
             if pieces.is_finished() {
                 clock.accept(step.end, f64::from(step_courant.0));
@@ -592,20 +608,25 @@ impl Model {
     /// Take one piece of a Courant step, or give `None` after undoing it when it did not converge
     /// and `start` says that it may be split.
     #[allow(clippy::too_many_arguments)]
-    fn courant_piece(
+    fn courant_piece<'a>(
         &self,
-        runs: &mut [AreaRun<'_>],
+        runs: &mut [AreaRun<'a>],
         pieces: &mut Pieces,
         span: Span,
         start: Option<Vec<BeforeStep>>,
         courant_scale: f64,
         face_courant: &mut [(Vec<f32>, Vec<f32>)],
         area_courant: &mut [(f32, i32)],
+        refinement: Option<&mut Refiner<'a>>,
     ) -> Result<Option<StepCourant>, String> {
         let hours = span.start;
         let next_hours = span.end;
         let step_seconds = span.seconds;
         let t1 = next_hours * 3600.0;
+        let rain_cursor = refinement
+            .as_ref()
+            .and_then(|_| runs[0].rain.as_ref())
+            .map(|rain| rain.state.cursor());
         let mut accepted = Vec::with_capacity(runs.len());
         for (i, area) in runs.iter_mut().enumerate() {
             if let Some(rain) = &self.precipitation {
@@ -620,7 +641,8 @@ impl Model {
             accepted.push(area.advance(t1, step_seconds, None, &[])?);
         }
         let converged = pieces.settles(runs.iter().all(|run| run.diagnostics().status >= 0));
-        if let Some(start) = start.filter(|_| !converged) {
+        // The ordinary retry policy runs before any error marks are evaluated.
+        if !converged && let Some(start) = start {
             pieces.split();
             for (run, start) in runs.iter_mut().zip(start) {
                 run.redo_step(start)?;
@@ -662,22 +684,35 @@ impl Model {
                 step_courant = (value, i as i32 + 1, face as i32);
             }
         }
-        for (run, state) in runs.iter_mut().zip(accepted) {
-            run.volume.accept(
-                &run.forcing,
-                &run.state,
-                &state,
-                &run.sources,
-                t1,
-                StepControls {
-                    seconds: step_seconds,
-                    ..run.controls
+        // Freeze the ladder decision before replacing any state. Only the
+        // next whole-mesh solve sees this step's accepted fine solution.
+        // The Courant span is in hours, the hydraulic span is in seconds.
+        let refined = if let Some(refiner) = refinement {
+            refiner.refine(
+                self,
+                &mut runs[0],
+                &mut accepted[0],
+                Span {
+                    start: hours * 3600.0,
+                    end: t1,
+                    ..span
                 },
-            );
+                [hours, next_hours],
+                rain_cursor.as_ref(),
+            )?
+        } else {
+            false
+        };
+        for (run, state) in runs.iter_mut().zip(accepted) {
+            if !refined {
+                run.accept_coarse_volume(&state, t1, step_seconds);
+            }
             // A same-mesh connection reads the stage its step started from, as on a fixed step.
             if run.same_mesh.iter().any(|link| link.keeps_step_start()) {
                 run.step_start_stage.clone_from(&run.state.stage);
             }
+            #[cfg(all(test, feature = "faer"))]
+            super::redo_tests::trace_step(&state);
             run.replace_state(state);
             run.last_step_seconds = step_seconds;
             if let Some(depths) = &mut run.rain {
@@ -691,10 +726,10 @@ impl Model {
             run.forcing.accept_flow_stages();
             let diagnostics = run.diagnostics();
             pieces.record(&mut run.output, diagnostics);
-            run.record_summary_seconds(t1);
+            run.record_summary_seconds(t1, refined);
             run.balance_step(t1)?;
         }
-        pieces.accept(converged);
+        pieces.accept(converged || refined);
         Ok(Some(step_courant))
     }
 }

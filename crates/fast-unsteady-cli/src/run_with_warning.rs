@@ -223,6 +223,7 @@ fn gate_stance(gate: Gate, plan: &Plan) -> Stance {
 fn feature_stance(key: &str, plan: &Plan) -> Stance {
     use Stance::{Choice, Run};
     match key {
+        fast_unsteady_2d::dw_substep::KEY => stop(fast_unsteady_2d::dw_substep::DIFFERENCE),
         dispatch::RAS2025_INFILTRATION => {
             stop("in-solver infiltration is an extension beyond HEC-RAS 2025 0.1.0.5048-dev")
         }

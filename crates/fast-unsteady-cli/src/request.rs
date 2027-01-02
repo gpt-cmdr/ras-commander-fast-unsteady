@@ -58,6 +58,9 @@ impl RunRequest {
                 );
             }
         }
+        if runs && args.allows(fast_unsteady_2d::dw_substep::KEY) {
+            fast_unsteady_2d::dw_substep::Config::from_env()?;
+        }
         let key = route::UNQUALIFIED_SLAB_CHECKPOINT;
         if let Some(name) = route::slab_setting_from_env()?
             && runs

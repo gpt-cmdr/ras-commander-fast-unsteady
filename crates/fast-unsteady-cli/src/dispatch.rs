@@ -233,6 +233,8 @@ pub struct Options {
     /// `FAST_UNSTEADY_STRICT_VOLUME=1` together with
     /// `--allow-unqualified-feature solver.strict_volume`.
     pub strict_volume: bool,
+    pub dw_local_substep: bool,
+    pub follow_ras_exactly: bool,
     /// Permit the experimental host diffusion-wave stopping criterion.
     pub allow_fenchel: bool,
 }
@@ -320,6 +322,7 @@ pub const UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     FAER_FV_STAGE,
     FENCHEL_KEY,
     route::UNQUALIFIED_STRICT_VOLUME,
+    fast_unsteady_2d::dw_substep::KEY,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
     route::ADVANCED_CONVERGENCE,
     fast_unsteady_2d::wind::WIND_KEY,
@@ -398,6 +401,7 @@ pub const MARKED_UNQUALIFIED_FEATURE_KEYS: &[&str] = &[
     FAER_FV_STAGE,
     FENCHEL_KEY,
     route::UNQUALIFIED_STRICT_VOLUME,
+    fast_unsteady_2d::dw_substep::KEY,
     route::UNQUALIFIED_SLAB_CHECKPOINT,
     route::ADVANCED_CONVERGENCE,
     fast_unsteady_2d::wind::WIND_KEY,
@@ -842,6 +846,22 @@ pub fn assess(b: &Bundle, options: Options) -> Result<Assessment, String> {
             refuse(FENCHEL_KEY, "Fenchel stopping requires standalone host diffusion wave", "experimental")
         } else {
             ok(FENCHEL_KEY, "experimental Fenchel stopping criterion")
+        });
+    }
+    if options.dw_local_substep {
+        use fast_unsteady_2d::dw_substep::{DIFFERENCE, KEY};
+        let admitted = if route != Some(Route::TwoD(route::Engine::DiffusionWave))
+            || options.solver.backend().is_some_and(route::Backend::is_amg)
+            || options.follow_ras_exactly
+            || options.corrections.drying_cell_mass
+        {
+            Err("requires standalone CPU direct diffusion wave without --follow-ras-exactly or the drying correction".to_owned())
+        } else {
+            route::planned_substep(b)
+        };
+        report.features.push(match admitted {
+            Ok(()) => ok(KEY, DIFFERENCE),
+            Err(reason) => refuse(KEY, reason, "experimental"),
         });
     }
     if options.strict_volume
@@ -2279,6 +2299,7 @@ mod tests {
                 "solver.faer_fv_stage",
                 "solver.fenchel_gate",
                 "solver.strict_volume",
+                "solver.dw_local_substep",
                 "run.slab_checkpoint",
                 "plan.2d_advanced_convergence",
                 "event.wind",

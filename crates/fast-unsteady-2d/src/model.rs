@@ -3,6 +3,8 @@
 pub(crate) mod adaptive_run;
 mod connections;
 pub(crate) mod direct;
+#[path = "dw_substep.rs"]
+pub mod dw_substep;
 pub(crate) mod exchange;
 #[cfg_attr(not(any(feature = "faer", feature = "mkl-link")), allow(dead_code))]
 pub(crate) mod fv_lateral;
@@ -170,6 +172,7 @@ pub struct Model {
     pub(crate) unverified_first_row: bool,
     /// Opt-in: dry cells count in the volume test of a step (`crate::dw::STRICT_VOLUME_ENV`).
     pub(crate) strict_volume: bool,
+    pub(crate) substep: Option<dw_substep::Config>,
     /// Threads of the diffusion-wave hydraulic loops in a Courant-stepping run, the calling
     /// thread included (1: serial). Results do not depend on it.
     pub(crate) hydraulic_threads: usize,
@@ -470,6 +473,7 @@ pub struct AreaOutput {
     pub(crate) dropped: [bool; BaseSeries::ALL.len()],
     /// The steps that did not converge at first ([`crate::pieces`]).
     pub redone: crate::pieces::RedoneSteps,
+    pub substep: Option<dw_substep::Stats>,
     /// The state being recorded ends a later piece of its interval than the first.
     pub(crate) later_piece: bool,
 }
@@ -891,6 +895,7 @@ impl AreaOutput {
             streamed: [None; BaseSeries::ALL.len()],
             dropped: [false; BaseSeries::ALL.len()],
             redone: Default::default(),
+            substep: None,
             later_piece: false,
         }
     }
@@ -2452,6 +2457,7 @@ impl Model {
             write_warmup,
             unverified_first_row: false,
             strict_volume: false,
+            substep: None,
             hydraulic_threads: 1,
             native_courant,
             calibration,
@@ -2665,6 +2671,12 @@ impl Model {
         workers: Option<Arc<rayon::ThreadPool>>,
     ) -> Result<Output, String> {
         // The loop counts in ticks of the computation interval's clock, seconds for a whole one.
+        if self.substep.is_some() {
+            self.check_substep()?;
+            if options.courant.is_some() || options.rainfall.is_some() {
+                return Err("local refinement requires the fixed plan clock and plan rain".into());
+            }
+        }
         let clock = self.base_step;
         let hydrograph_due =
             |time| hydrograph_seconds.is_some_and(|interval| time % clock.ticks_in(interval) == 0);
@@ -2729,6 +2741,13 @@ impl Model {
             Some(geometry) => Some(regions::RegionRun::new(geometry, &mut runs)),
             None => None,
         };
+        let mut refinement = self.substep.map(dw_substep::Refiner::new);
+        if refinement.is_some() {
+            runs[0].output.substep = Some(Default::default());
+            if runs[0].output.summary.is_none() {
+                runs[0].volume.initial_storage = runs[0].storage();
+            }
+        }
         let mut time = 0;
         // Native's fixed-step clock in hours (the rain interpolation time).
         let mut rain_hours = 0.0_f64;
@@ -2777,6 +2796,10 @@ impl Model {
                     let start = pieces
                         .may_split()
                         .then(|| runs.iter().map(AreaRun::before_step).collect::<Vec<_>>());
+                    let rain_cursor = refinement
+                        .as_ref()
+                        .and_then(|_| runs[0].rain.as_ref())
+                        .map(|rain| rain.state.cursor());
                     let mut maximum_courant: f64 = 0.0;
                     let connection_flows = connections.trial(&runs, span.end, span.seconds)?;
                     let mut accepted_states = Vec::with_capacity(runs.len());
@@ -2846,6 +2869,20 @@ impl Model {
                         }
                         continue;
                     }
+                    // A rejected coarse attempt must not update slope history,
+                    // book transfers or replace the normal retry decision.
+                    let refined = if let Some(refiner) = &mut refinement {
+                        refiner.refine(
+                            self,
+                            &mut runs[0],
+                            &mut accepted_states[0],
+                            span,
+                            [rain_hours, rain_hours + span.seconds / 3600.0],
+                            rain_cursor.as_ref(),
+                        )?
+                    } else {
+                        false
+                    };
                     connections.accept(
                         &mut runs,
                         &accepted_states,
@@ -2855,18 +2892,12 @@ impl Model {
                     );
                     let p_accept = crate::prof::phase("model.accept");
                     for (run, state) in runs.iter_mut().zip(accepted_states) {
-                        if run.output.summary.is_some() || run.balance.is_some() {
-                            run.volume.accept(
-                                &run.forcing,
-                                &run.state,
-                                &state,
-                                &run.sources,
-                                span.end,
-                                StepControls {
-                                    seconds: span.seconds,
-                                    ..run.controls
-                                },
-                            );
+                        if !refined
+                            && (run.output.summary.is_some()
+                                || run.balance.is_some()
+                                || run.output.substep.is_some())
+                        {
+                            run.accept_coarse_volume(&state, span.end, span.seconds);
                         }
                         if run.restart_loss
                             || run.same_mesh.iter().any(|link| link.keeps_step_start())
@@ -2893,7 +2924,7 @@ impl Model {
                         run.forcing.accept_flow_stages();
                         let diagnostic = run.diagnostics();
                         pieces.record(&mut run.output, diagnostic);
-                        run.record_summary_seconds(span.end);
+                        run.record_summary_seconds(span.end, refined);
                         run.balance_step(span.end)?;
                     }
                     drop(p_accept);
@@ -2903,9 +2934,13 @@ impl Model {
                     }
                     rain_hours += span.seconds / 3600.0;
                     if let Some(regions) = &mut region_run {
-                        regions.step(&runs, span.seconds / 3600.0);
+                        regions.step_or_refined(
+                            &runs,
+                            span.seconds / 3600.0,
+                            refinement.as_mut().and_then(|r| r.perimeter.take()),
+                        );
                     }
-                    if !pieces.accept(settled) {
+                    if !pieces.accept(settled || refined) {
                         continue;
                     }
                     time = next;
@@ -2970,9 +3005,11 @@ impl Model {
                 .into_iter()
                 .map(|mut a| {
                     a.report_balance();
-                    if a.output.summary.is_some() {
-                        a.output.volume_accounting = a.volume.finish(a.storage());
-                        a.output.unbalanced = a.volume.unbalanced(a.storage());
+                    let summaries = a.output.summary.is_some();
+                    if summaries || a.output.substep.is_some() {
+                        a.finish_volume(summaries);
+                    }
+                    if summaries {
                         a.output.split_volume = [
                             a.volume.flux_in,
                             a.volume.flux_out,
@@ -3173,6 +3210,7 @@ impl Model {
                 })
                 .transpose()?,
             rain: self.rain_for_area(i).map(|(rain, stencil)| RainDepths {
+                source: (rain, stencil),
                 step: vec![0.0; mesh.physical_cell_count],
                 total: vec![0.0; mesh.physical_cell_count],
                 state: rain.state(stencil),
@@ -3769,7 +3807,9 @@ impl CourantControl {
 }
 
 /// Gross rainfall depths per physical cell, ft, and the native interpolation state.
-struct RainDepths {
+struct RainDepths<'a> {
+    /// Product and area stencil used to materialize a deferred checkpoint.
+    source: (&'a GriddedRain, usize),
     step: Vec<f64>,
     total: Vec<f64>,
     state: RainState,
@@ -3823,7 +3863,7 @@ struct AreaRun<'a> {
     loss: Option<LossState<'a>>,
     /// Gross rainfall of the trial step and its accepted running total per physical cell, ft
     /// (`None` without rainfall).
-    rain: Option<RainDepths>,
+    rain: Option<RainDepths<'a>>,
     evapotranspiration: Option<DryingDepths>,
     /// [`Model::precipitation_group`]: selects the normal-depth line stage rule.
     precipitation_flag: bool,
@@ -4101,6 +4141,43 @@ impl AreaRun<'_> {
         let (mesh, grid) = (&self.geometry.mesh, self.engine.final_grid());
         if let Some(beds) = self.engine.beds().after_step(mesh, cut, stage, grid) {
             self.engine.set_beds(Arc::new(beds));
+        }
+    }
+
+    fn accept_coarse_volume(&mut self, current: &Step, time: f64, seconds: f64) {
+        let before = self.output.substep.as_ref().map(|_| self.volume.net_in());
+        self.volume.accept(
+            &self.forcing,
+            &self.state,
+            current,
+            &self.sources,
+            time,
+            StepControls {
+                seconds,
+                ..self.controls
+            },
+        );
+        if let (Some(before), Some(stats)) = (before, &mut self.output.substep) {
+            stats.unrefined_balance(
+                self.geometry,
+                &self.state,
+                current,
+                self.volume.net_in() - before,
+            );
+        }
+    }
+
+    fn finish_volume(&mut self, summaries: bool) {
+        let end = self.storage();
+        if summaries {
+            self.output.volume_accounting = self.volume.finish(end);
+            self.output.unbalanced = self.volume.unbalanced(end);
+        }
+        if let Some(stats) = &mut self.output.substep {
+            let (error, percent) = self.volume.reported_error(end);
+            stats.run_volume_error_ft3 = error;
+            stats.run_volume_error_acft = error / VolumeTally::FT3_PER_ACRE_FOOT;
+            stats.run_volume_error_percent = percent;
         }
     }
 
@@ -4489,13 +4566,15 @@ impl AreaRun<'_> {
     }
 
     fn record_summary(&mut self, elapsed_seconds: i64) {
-        self.record_summary_seconds(elapsed_seconds as f64);
+        self.record_summary_seconds(elapsed_seconds as f64, false);
     }
 
-    fn record_summary_seconds(&mut self, elapsed_seconds: f64) {
+    fn record_summary_seconds(&mut self, elapsed_seconds: f64, refined: bool) {
         let _p = crate::prof::phase("model.summary");
         let initial = elapsed_seconds == 0.0;
+        // A refined interval already booked each piece on its own clock.
         if !initial
+            && !refined
             && let Some((locations, samples)) = self.reference.zip(self.output.reference.as_mut())
         {
             samples.advance(locations, &self.state.discharge, self.last_step_seconds);
@@ -5176,7 +5255,6 @@ impl VolumeTally {
     }
 
     /// Book `taken` ft³ of a withdrawing flow line as outflow, or only for the balance.
-    #[cfg(feature = "gpu-amg")]
     fn book_withdrawal(&mut self, taken: f64) {
         if self.book_withdrawals {
             self.flux_out += taken;
@@ -5195,11 +5273,24 @@ impl VolumeTally {
             .then_some([error / Self::FT3_PER_ACRE_FOOT, percent])
     }
 
-    fn finish(&self, end: f64) -> VolumeAccounting {
+    /// The HDF Volume Accounting convention, before unit conversion and rounding.
+    fn reported_error(&self, end: f64) -> (f64, f64) {
         let inflow = self.flux_in + self.internal_inflow;
         let outflow = self.flux_out + self.internal_outflow;
         let error = (end - self.initial_storage) - ((inflow + self.source_volume) - outflow);
         let denominator = self.initial_storage + inflow + self.source_volume;
+        let percent = if denominator > 0.0 {
+            (error / denominator).abs() * 100.0
+        } else {
+            0.0
+        };
+        (error, percent)
+    }
+
+    fn finish(&self, end: f64) -> VolumeAccounting {
+        let inflow = self.flux_in + self.internal_inflow;
+        let outflow = self.flux_out + self.internal_outflow;
+        let (error, percent) = self.reported_error(end);
         // With rainfall, native's Cum Inflow includes the precipitation excess (BaldEagle p06,
         // 7.0.2: Vol Ending - Vol Starting - (Cum Inflow - Cum Outflow) = Error).
         let reported_inflow = match self.rain_area {
@@ -5218,11 +5309,7 @@ impl VolumeTally {
         });
         VolumeAccounting {
             error: (error / Self::FT3_PER_ACRE_FOOT) as f32,
-            error_percent: if denominator > 0.0 {
-                ((error / denominator).abs() * 100.0) as f32
-            } else {
-                0.0
-            },
+            error_percent: percent as f32,
             precipitation_excess,
             flux_in: (reported_inflow / Self::FT3_PER_ACRE_FOOT) as f32,
             flux_out: (outflow / Self::FT3_PER_ACRE_FOOT) as f32,
@@ -5736,6 +5823,7 @@ pub(crate) mod tests {
             write_warmup: false,
             unverified_first_row: false,
             strict_volume: false,
+            substep: None,
             hydraulic_threads: 1,
             native_courant: None,
             calibration: None,
@@ -5842,6 +5930,7 @@ pub(crate) mod tests {
             write_warmup: false,
             unverified_first_row: false,
             strict_volume: false,
+            substep: None,
             hydraulic_threads: 1,
             native_courant: None,
             calibration: None,

@@ -317,10 +317,20 @@ USAGE:
       bc.2d_precipitation_hydrograph, ic.2d_startup_mode, restart.write_time_name,
       plan.weir_submergence_decay_exponent, geometry.same_mesh_crest_above_last_knot,
       solver.gpu_dw_vram, solver.gpu_swe, solver.amg_swe_elm, solver.faer_fv_stage,
-      solver.fenchel_gate, solver.strict_volume, physics.ras2025_explicit.infiltration,
-      run.slab_checkpoint, plan.2d_advanced_convergence, event.wind, physics.swe_hll_tsg,
-      physics.swe_sx, physics.ras2025_explicit,
+      solver.fenchel_gate, solver.strict_volume, solver.dw_local_substep,
+      run.slab_checkpoint, plan.2d_advanced_convergence, event.wind,
+      physics.ras2025_explicit.infiltration, physics.swe_hll_tsg, physics.swe_sx,
+      physics.ras2025_explicit,
       physics.ras2025_explicit.first_step_dry_rain; see docs/known-gaps.md for defaults.
+      solver.dw_local_substep is experimental, NOT HEC-RAS parity. With the explicit key,
+      FAST_UNSTEADY_DW_LOCAL_TOL_FT (0.003), FAST_UNSTEADY_DW_LOCAL_M (8),
+      FAST_UNSTEADY_DW_LOCAL_RINGS (2), FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION (0.05) and
+      FAST_UNSTEADY_DW_LOCAL_ESTIMATOR (stage or hydraulic, default stage) tune standalone DW refinement.
+      FAST_UNSTEADY_DW_LOCAL_CONVERGENCE selects roundoff (default) or volume.
+      FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE defaults to 1 for whole-mesh balance. Set to 0 for patch balance.
+      FAST_UNSTEADY_DW_LOCAL_CUT_GUARD selects full (default), wet_dry or off.
+      FAST_UNSTEADY_DW_LOCAL_CUT_ACTION selects drop (default) or keep after a cut cannot be cleared.
+      Reduced guards and keep are diagnostic only. They can admit physically inconsistent transfers.
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
       native-layout Results tree. --solver picks the sparse linear solver for FV 1D, 2D, and
@@ -809,6 +819,9 @@ impl Args {
             allow_fenchel: has(dispatch::FENCHEL_KEY),
             allow_amg_swe: has(fast_unsteady_2d::route::UNQUALIFIED_AMG_SWE),
             allow_faer_fv_stage: has(dispatch::FAER_FV_STAGE),
+            // A search for plan admissions must never select a different time integrator.
+            dw_local_substep: self.allows(fast_unsteady_2d::dw_substep::KEY),
+            follow_ras_exactly: self.switches.follows_ras_exactly(),
             strict_volume: has(fast_unsteady_2d::route::UNQUALIFIED_STRICT_VOLUME)
                 && fast_unsteady_2d::dw::strict_volume_from_env() == Ok(true),
         }
@@ -829,6 +842,7 @@ impl Args {
             gpu_swe: options.allow_unqualified_gpu_swe,
             amg_swe: options.allow_amg_swe,
             strict_volume: options.strict_volume,
+            dw_local_substep: options.dw_local_substep,
             physics: self.physics,
             ..self.switches
         }
@@ -1647,6 +1661,10 @@ fn warning_records(args: &Args) -> Vec<serde_json::Value> {
 
 /// Adds to a report the features the plan runs with although they are not qualified.
 fn record_run_with_warning(report: &mut serde_json::Value, args: &Args) {
+    if args.allows(fast_unsteady_2d::dw_substep::KEY) {
+        report["known_differences"][fast_unsteady_2d::dw_substep::KEY] =
+            json!(fast_unsteady_2d::dw_substep::DIFFERENCE);
+    }
     if args.run_with_warning.is_empty() {
         return;
     }
@@ -3835,6 +3853,74 @@ fn run_command(
                     });
                     if let Some(hours) = truncated_hours {
                         engine_report["truncated_hours"] = json!(hours);
+                    }
+                    if let Some((config, stats)) = solved.substep {
+                        engine_report["substep_steps"] = json!(stats.steps);
+                        engine_report["marked_cell_fraction_mean"] =
+                            json!(stats.marked_cell_fraction_mean);
+                        engine_report["marked_cell_fraction_max"] =
+                            json!(stats.marked_cell_fraction_max);
+                        engine_report["dropped_clusters"] = json!(stats.dropped_clusters);
+                        engine_report["fraction_mean"] = json!(stats.fraction_mean);
+                        engine_report["fraction_max"] = json!(stats.fraction_max);
+                        engine_report["widened_steps"] = json!(stats.widened_steps);
+                        engine_report["full_mesh_fallbacks"] = json!(stats.full_fallbacks);
+                        engine_report["substep_seconds"] = json!(stats.substep_seconds);
+                        engine_report["substep_largest_count"] = json!(stats.largest_count);
+                        engine_report["substep_full_fallbacks"] = json!(stats.full_fallbacks);
+                        engine_report["substep_marked_cell_fraction_mean"] =
+                            json!(stats.fraction_mean);
+                        engine_report["substep_marked_cell_fraction_max"] =
+                            json!(stats.fraction_max);
+                        engine_report["substep_mass_closure_ft3"] = json!(stats.mass_closure_ft3);
+                        engine_report["dw_local_substep"] = json!({
+                            "tol_ft": config.tol_ft, "M": config.count, "m": config.count, "rings": config.rings,
+                            "max_fraction": config.max_fraction, "estimator": config.estimator.name(),
+                            "full_closure": config.full_closure,
+                            "convergence": config.convergence.name(),
+                            "coarse_steps": stats.coarse_steps,
+                            "coarse_outer_iterations": stats.coarse_outer_iterations,
+                            "coarse_outer_on_unrefined": stats.coarse_outer_on_unrefined,
+                            "coarse_outer_on_refined": stats.coarse_outer_on_refined,
+                            "coarse_inner_iterations": stats.coarse_inner_iterations,
+                            "coarse_inner_on_unrefined": stats.coarse_inner_on_unrefined,
+                            "coarse_inner_on_refined": stats.coarse_inner_on_refined,
+                            "fine_substep_solves": stats.fine_substep_solves,
+                            "fine_substep_solves_discarded": stats.fine_substep_solves_discarded,
+                            "max_local_residual_ft": stats.max_local_residual_ft,
+                            "mass_closure_ft3": stats.mass_closure_ft3,
+                            "run_volume_error_ft3": stats.run_volume_error_ft3,
+                            "run_volume_error_acft": stats.run_volume_error_acft,
+                            "run_volume_error_percent": stats.run_volume_error_percent,
+                            "unrefined_coarse_balance_error_ft3": stats.unrefined_coarse_balance_error_ft3,
+                            "unrefined_coarse_balance_abs_ft3": stats.unrefined_coarse_balance_abs_ft3,
+                            "dropped_clusters": stats.dropped_clusters,
+                            "part_widened_retries": stats.part_widened_retries,
+                            "part_widened_recovered": stats.part_widened_recovered,
+                            "cut_guard": config.cut_guard.name(),
+                            "cut_action": config.cut_action.name(),
+                            "cut_hazard_accepted_parts": stats.cut_hazard_accepted_parts,
+                            "cut_hazard_accepted_clusters": stats.cut_hazard_accepted_clusters,
+                            "cut_hazard_counts": {
+                                "cell_wet_dry": stats.cut_hazard_counts.cell_wet_dry,
+                                "face_open_close": stats.cut_hazard_counts.face_open_close,
+                                "opposing_start_head": stats.cut_hazard_counts.opposing_start_head,
+                                "opposing_end_head": stats.cut_hazard_counts.opposing_end_head,
+                            },
+                            "dropped_clusters_by_reason": {
+                                "budget": stats.dropped_clusters_by_reason.budget,
+                                "unsafe_border": stats.dropped_clusters_by_reason.unsafe_border,
+                                "failed_solve": stats.dropped_clusters_by_reason.failed_solve,
+                                "front_at_cut": stats.dropped_clusters_by_reason.front_at_cut,
+                                "closure": stats.dropped_clusters_by_reason.closure,
+                            },
+                            "substep_seconds": stats.substep_seconds,
+                            "substep_forcing_seconds": stats.substep_forcing_seconds,
+                            "substep_assembly_seconds": stats.substep_assembly_seconds,
+                            "substep_solve_seconds": stats.substep_solve_seconds,
+                            "substep_closure_copy_seconds": stats.substep_closure_copy_seconds,
+                            "description": fast_unsteady_2d::dw_substep::DIFFERENCE,
+                        });
                     }
                     if let Some(redone) = &redone_steps {
                         engine_report["converged_steps"] = json!({

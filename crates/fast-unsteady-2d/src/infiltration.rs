@@ -621,6 +621,22 @@ impl CurveNumberLoss {
 }
 
 impl InfiltrationLoss {
+    #[cfg(all(test, feature = "faer"))]
+    pub(crate) fn mixed_curve_numbers(n: usize) -> Self {
+        Self {
+            method: Method::CurveNumber {
+                cells: (0..n)
+                    .map(|i| Parameters::new(99.8 - (i % 4) as f32 * 0.1, 0.2, 0.05))
+                    .collect(),
+                reset_seconds: 86400.0,
+            },
+            pervious: (0..n)
+                .map(|i| if i % 3 == 0 { 1.0 } else { 0.75 })
+                .collect(),
+            native_rounding: false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn fully_pervious_curve_numbers(curve_numbers: &[f32]) -> Self {
         Self {
@@ -707,6 +723,10 @@ impl InfiltrationLoss {
     /// Whether any cell has an impervious part.
     pub fn has_impervious(&self) -> bool {
         self.pervious.iter().any(|&f| f != 1.0)
+    }
+
+    pub(crate) fn is_curve_number(&self) -> bool {
+        matches!(self.method, Method::CurveNumber { .. })
     }
 
     /// Whether this is a deficit-and-constant layer.
@@ -1152,32 +1172,7 @@ impl InfiltrationLoss {
         let route = |first: usize, rates: &mut [f64], trial: &mut [S]| {
             for (offset, (rain, trial)) in rates.iter_mut().zip(trial).enumerate() {
                 let index = first + offset;
-                let mut state = accepted[index].state();
-                let pervious = self.pervious[index];
-                let infiltration = match &self.method {
-                    _ if pervious <= 0.0 => state.impervious_step(pervious, *rain, seconds),
-                    Method::CurveNumber {
-                        cells,
-                        reset_seconds,
-                    } => state.step(&cells[index], *reset_seconds, pervious, *rain, seconds),
-                    Method::DeficitConstant { cells } => {
-                        let p = &cells[index];
-                        let infiltration = state.deficit_step(p, pervious, *rain, seconds);
-                        if let Some(soil) = soil {
-                            state.deficit = (state.deficit + soil[index] * seconds)
-                                .min(p.maximum.max(state.deficit));
-                        }
-                        infiltration
-                    }
-                    Method::GreenAmpt { cells } => {
-                        state.green_ampt_step(&cells[index], pervious, *rain, seconds)
-                    }
-                };
-                let excess = excess_rate(*rain, pervious, infiltration);
-                state.rate = infiltration;
-                state.excess_rate = excess;
-                *trial = S::of(state);
-                *rain = excess;
+                *trial = self.route_cell(index, seconds, soil, rain, accepted[index]);
             }
         };
         match crate::par::pool_for(workers, rates.len(), crate::par::Cost::Light) {
@@ -1189,6 +1184,86 @@ impl InfiltrationLoss {
                 });
             }
             None => route(0, rates, trial),
+        }
+    }
+}
+
+impl InfiltrationLoss {
+    fn route_cell<S: Stored>(
+        &self,
+        index: usize,
+        seconds: f64,
+        soil: Option<&[f64]>,
+        rain: &mut f64,
+        stored: S,
+    ) -> S {
+        let mut state = stored.state();
+        let pervious = self.pervious[index];
+        let infiltration = match &self.method {
+            _ if pervious <= 0.0 => state.impervious_step(pervious, *rain, seconds),
+            Method::CurveNumber {
+                cells,
+                reset_seconds,
+            } => state.step(&cells[index], *reset_seconds, pervious, *rain, seconds),
+            Method::DeficitConstant { cells } => {
+                let p = &cells[index];
+                let infiltration = state.deficit_step(p, pervious, *rain, seconds);
+                if let Some(soil) = soil {
+                    state.deficit =
+                        (state.deficit + soil[index] * seconds).min(p.maximum.max(state.deficit));
+                }
+                infiltration
+            }
+            Method::GreenAmpt { cells } => {
+                state.green_ampt_step(&cells[index], pervious, *rain, seconds)
+            }
+        };
+        let excess = excess_rate(*rain, pervious, infiltration);
+        state.rate = infiltration;
+        state.excess_rate = excess;
+        *rain = excess;
+        S::of(state)
+    }
+}
+
+/// A detached CN storm, in compact row order. The coarse trial remains
+/// available for every exterior cell and for rejection of the entire patch.
+pub(crate) struct PatchLoss<'a> {
+    loss: &'a InfiltrationLoss,
+    history: Vec<CurveNumberState>,
+}
+
+impl PatchLoss<'_> {
+    pub(crate) fn route(&mut self, cells: &[usize], seconds: f64, rates: &mut [f64]) {
+        for ((&i, rate), stored) in cells.iter().zip(rates).zip(&mut self.history) {
+            *stored = self.loss.route_cell(i, seconds, None, rate, *stored);
+        }
+    }
+
+    #[cfg(all(test, feature = "faer"))]
+    pub(crate) fn cumulative_excess_ft(&self) -> impl Iterator<Item = f64> + '_ {
+        self.history.iter().map(|state| state.excess_total)
+    }
+}
+
+impl<'a> LossState<'a> {
+    pub(crate) fn refinement_trial(&self, cells: &[usize]) -> PatchLoss<'a> {
+        let Cells::CurveNumber(accepted) = &self.accepted else {
+            unreachable!("local refinement requires curve-number losses");
+        };
+        PatchLoss {
+            loss: self.loss,
+            history: cells.iter().map(|&i| accepted[i]).collect(),
+        }
+    }
+
+    /// The caller accepts the merged trial exactly once on the outer clock.
+    pub(crate) fn stage_refinement(&mut self, fine: &PatchLoss<'_>, cells: &[usize]) {
+        let Cells::CurveNumber(coarse) = &mut self.trial else {
+            unreachable!("local refinement requires curve-number losses");
+        };
+        for (&i, &stored) in cells.iter().zip(&fine.history) {
+            coarse[i] = stored;
         }
     }
 }

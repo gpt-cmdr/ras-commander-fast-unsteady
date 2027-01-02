@@ -834,6 +834,37 @@ impl<'a> DiffusionWave<'a> {
         self.diagnostics
     }
 
+    /// A new variable-pattern solver for a time-refinement trial. The coarse
+    /// solver, active grid and partial workspace are never borrowed for it.
+    pub(crate) fn refinement_solver(&self) -> Result<Box<dyn LinearSolver>, String> {
+        crate::dw_partial::variable_pattern_solver(self.solver.name())
+            .ok_or_else(|| "unsupported local refinement backend".to_owned())
+    }
+
+    /// Publish diagnostics only after the complete refined interval succeeds.
+    pub(crate) fn record_refinement(
+        &mut self,
+        state: &Step,
+        reference: &[f64],
+        cells: &[usize],
+        fraction: f64,
+        residual: (f64, i32),
+    ) {
+        let mut correction = (0.0, -1);
+        for &i in cells {
+            update_maximum(&mut correction, (state.stage[i] - reference[i]).abs(), i);
+            self.outer_reference[i] = reference[i];
+        }
+        self.diagnostics = dw_iteration_record(
+            state.iterations,
+            0,
+            residual,
+            correction,
+            true,
+            (fraction * 100.0) as f32,
+        );
+    }
+
     pub(crate) fn outer_reference(&self) -> &[f64] {
         &self.outer_reference
     }
@@ -3361,7 +3392,7 @@ mod interior_flux_tests {
 }
 
 #[cfg(all(test, feature = "faer"))]
-mod amg_parity_tests {
+pub(crate) mod amg_parity_tests {
     use super::*;
     use crate::htab::{FaceMemo, HydraulicTables, Tables};
     use crate::mesh::{Cell, Face, Mesh, OrientedFace};
@@ -3369,7 +3400,11 @@ mod amg_parity_tests {
     /// Build a synthetic `nx x ny` rectangular 2D flow area with sloping terrain, an incised
     /// central channel, nonlinear subgrid cell-volume curves (narrow bottom + wide overbank),
     /// and ghost cells on the west (inflow) and east (outflow) boundaries.
-    fn synthetic_flow_area(nx: usize, ny: usize, dx: f64) -> (FlowArea, Vec<usize>, Vec<usize>) {
+    pub(crate) fn synthetic_flow_area(
+        nx: usize,
+        ny: usize,
+        dx: f64,
+    ) -> (FlowArea, Vec<usize>, Vec<usize>) {
         let phys = nx * ny;
         // Ghost cells: `ny` on the west boundary (indices phys..phys+ny), `ny` on east.
         let total_cells = phys + 2 * ny;
