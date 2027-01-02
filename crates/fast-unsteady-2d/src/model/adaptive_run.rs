@@ -21,7 +21,6 @@ use super::slab::{Checkpoints, March, Snapshot};
 use super::{AreaOutput, AreaRun, BaseSeries, BeforeStep, Model, RegionOutput, worker_pool};
 use crate::adaptive::NativeStepController;
 use crate::bench_window::Progress;
-use crate::dw::StepControls;
 use crate::pieces::{Pieces, Span};
 use crate::reference_output::{self, Resample};
 use crate::route::UNQUALIFIED_SHORT_STEP;
@@ -536,8 +535,7 @@ impl Model {
             .into_iter()
             .map(|mut a| {
                 a.report_balance();
-                a.output.volume_accounting = a.volume.finish(a.storage());
-                a.output.unbalanced = a.volume.unbalanced(a.storage());
+                a.finish_volume(true);
                 a.output
             })
             .collect();
@@ -564,12 +562,13 @@ impl Model {
         mut refinement: Option<&mut Refiner<'a>>,
     ) -> Result<StepCourant, String> {
         for run in runs.iter_mut() {
-            run.redoes = self.redo_halvings > 0 || refinement.is_some();
+            run.redoes = self.redo_halvings > 0;
         }
         let mut pieces = Pieces::new(self.redo_halvings);
         loop {
             let span = pieces.span(hours, step.end_hours, step.seconds);
-            let start = (pieces.may_split() && refinement.is_none())
+            let start = pieces
+                .may_split()
                 .then(|| runs.iter().map(AreaRun::before_step).collect::<Vec<_>>());
             let Some(step_courant) = self.courant_piece(
                 runs,
@@ -642,12 +641,8 @@ impl Model {
             accepted.push(area.advance(t1, step_seconds, None, &[])?);
         }
         let converged = pieces.settles(runs.iter().all(|run| run.diagnostics().status >= 0));
-        // The opt-in refiner handles a failed coarse solve with its own
-        // full-mesh retry. Never use that iterate for a frozen border.
-        if refinement.is_none()
-            && !converged
-            && let Some(start) = start
-        {
+        // The ordinary retry policy runs before any error marks are evaluated.
+        if !converged && let Some(start) = start {
             pieces.split();
             for (run, start) in runs.iter_mut().zip(start) {
                 run.redo_step(start)?;
@@ -710,17 +705,7 @@ impl Model {
         };
         for (run, state) in runs.iter_mut().zip(accepted) {
             if !refined {
-                run.volume.accept(
-                    &run.forcing,
-                    &run.state,
-                    &state,
-                    &run.sources,
-                    t1,
-                    StepControls {
-                        seconds: step_seconds,
-                        ..run.controls
-                    },
-                );
+                run.accept_coarse_volume(&state, t1, step_seconds);
             }
             // A same-mesh connection reads the stage its step started from, as on a fixed step.
             if run.same_mesh.iter().any(|link| link.keeps_step_start()) {

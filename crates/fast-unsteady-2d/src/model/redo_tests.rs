@@ -560,9 +560,22 @@ fn substep_valley_crest_and_mass() {
             .fold(f64::NEG_INFINITY, f64::max)
     };
     let error = |a: &AreaOutput| (crest(a) - crest(&fine)).abs();
-    assert_eq!((stats.steps, stats.full_fallbacks), (7, 0), "{stats:?}");
+    assert_eq!(
+        (stats.coarse_steps, stats.steps, stats.full_fallbacks),
+        (8, 7, 0)
+    );
     assert!(stats.fraction_mean < 0.3 && stats.fraction_max <= 0.5);
-    assert!(error(&coarse) > 0.1 && error(&refined) < 0.5 * error(&coarse));
+    assert!(error(&coarse) > 0.1 && error(&refined) < 0.01 * error(&coarse));
+    assert!(stats.coarse_outer_on_unrefined > 0 && stats.coarse_outer_on_refined > 0);
+    assert_eq!(
+        stats.coarse_outer_iterations,
+        stats.coarse_outer_on_unrefined + stats.coarse_outer_on_refined
+    );
+    assert_eq!(
+        stats.coarse_inner_iterations,
+        stats.coarse_inner_on_unrefined + stats.coarse_inner_on_refined
+    );
+    assert!(stats.fine_substep_solves > 0 && stats.max_local_residual_ft <= 1e-8);
     assert_eq!((inflow, outflow), (7200.0, 0.0));
     let rate = valley("30SEC", false)
         .precipitation
@@ -598,7 +611,16 @@ fn substep_valley_crest_and_mass() {
             "{estimator:?} 5% budget, crest {}, relative mass error {relative}, {stats:?}",
             crest(&limited)
         );
-        assert!(stats.dropped_clusters > 0 && stats.steps > 0);
+        let drops = stats.dropped_clusters_by_reason;
+        assert_eq!(
+            stats.dropped_clusters,
+            drops.budget
+                + drops.unsafe_border
+                + drops.failed_solve
+                + drops.front_at_cut
+                + drops.closure
+        );
+        assert!(drops.budget > 0 && stats.steps > 0);
         assert_eq!(stats.full_fallbacks, 0);
         assert!(stats.fraction_max <= 0.05);
         assert!(error(&limited) < 0.5 * error(&coarse));
@@ -608,16 +630,94 @@ fn substep_valley_crest_and_mass() {
 
 #[test]
 #[cfg(feature = "faer")]
-fn substep_unconverged_coarse_uses_full_mesh() {
-    let mut model = few_solves(stepped, 3, REDO_HALVINGS);
-    model.substep = Some(dw_substep::Config {
-        tol_ft: 1e6,
-        ..Default::default()
-    });
+fn substep_unmarked_unconverged_steps_preserve_both_retry_clocks() {
+    for adaptive in [false, true] {
+        for (solves, halvings) in [(3, REDO_HALVINGS), (1, REDO_HALVINGS), (1, 0)] {
+            let mut model = few_solves(
+                || {
+                    if adaptive {
+                        courant(stepped)
+                    } else {
+                        stepped()
+                    }
+                },
+                solves,
+                halvings,
+            );
+            model.areas[0].step.native_iteration_cap = halvings == 0;
+            model.additional.face_flow = true;
+            let run = if adaptive {
+                on_the_courant_clock
+            } else {
+                fixed
+            };
+            let off = run(&model).remove(0);
+            assert!(off.redone.steps > 0 || off.iterations.iter().any(|row| row.status < 0));
+            model.substep = Some(dw_substep::Config {
+                tol_ft: 1e6,
+                ..Default::default()
+            });
+            let mut on = run(&model).remove(0);
+            let stats = on.substep.take().unwrap();
+            assert_eq!((stats.steps, stats.full_fallbacks), (0, 0));
+            assert_eq!(
+                stats.coarse_outer_on_unrefined,
+                stats.coarse_outer_iterations
+            );
+            assert_eq!(
+                stats.coarse_inner_on_unrefined,
+                stats.coarse_inner_iterations
+            );
+            for ((name, before), (_, after)) in written(&off).into_iter().zip(written(&on)) {
+                assert!(
+                    before
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(after.iter().map(|v| v.to_bits())),
+                    "{name}"
+                );
+            }
+            assert!(
+                off.face_flow
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(on.face_flow.iter().map(|v| v.to_bits()))
+            );
+            assert_eq!(format!("{off:?}"), format!("{on:?}"));
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "faer")]
+fn substep_marked_unconverged_piece_without_redos_uses_full_mesh() {
+    let mut model = few_solves(stepped, 3, 0);
+    model.areas[0].step.native_iteration_cap = true;
+    model.initial_elevations[0] = Some(100.5);
+    model.boundaries[0][0].faces.truncate(1);
+    let BoundaryKind::Flow { series, .. } = &mut model.boundaries[0][0].kind else {
+        unreachable!()
+    };
+    *series = crate::boundary::Hydrograph::from_points(
+        vec![0.0, 4.0 / 3600.0, 8.0 / 3600.0],
+        vec![0.0, 0.0, 372.0],
+    );
+    let coarse = fixed(&model).remove(0);
+    assert!(
+        coarse.iterations.last().unwrap().status < 0,
+        "{:?}",
+        coarse.iterations
+    );
+    model.substep = Some(dw_substep::Config::default());
     let area = fixed(&model).remove(0);
     let stats = area.substep.unwrap();
-    assert!(stats.full_fallbacks > 0 && stats.steps == stats.full_fallbacks);
-    assert!(area.iterations.iter().all(|it| it.status >= 0));
+    assert_eq!(
+        (stats.coarse_steps, stats.steps, stats.full_fallbacks),
+        (2, 1, 1)
+    );
+    assert!(stats.marked_cell_fraction_max > 0.0);
+    assert_eq!(stats.dropped_clusters, 0);
+    assert!(area.iterations.last().unwrap().status >= 0);
 }
 
 #[test]
@@ -694,7 +794,16 @@ fn substep_wetting_front_checks_whole_mesh_and_patch_balance() {
                     .remove(0)
             };
             let stats = area.substep.unwrap();
-            assert!(stats.steps > stats.full_fallbacks && stats.full_fallbacks > 0);
+            assert!(area.redone.steps > 0);
+            assert_eq!(stats.full_fallbacks, 0);
+            assert!(stats.fine_substep_solves_discarded > 0);
+            let drops = stats.dropped_clusters_by_reason;
+            assert!(drops.front_at_cut > 0);
+            assert_eq!(stats.dropped_clusters, drops.front_at_cut + drops.closure);
+            assert_eq!(drops.closure > 0, full_closure);
+            if adaptive || !full_closure {
+                assert!(stats.steps > 0);
+            }
             assert!(stats.mass_closure_ft3.is_finite());
             // A release reaches an initially dry west-boundary cell.
             let z = area

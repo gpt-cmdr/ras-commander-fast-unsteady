@@ -2744,6 +2744,9 @@ impl Model {
         let mut refinement = self.substep.map(dw_substep::Refiner::new);
         if refinement.is_some() {
             runs[0].output.substep = Some(Default::default());
+            if runs[0].output.summary.is_none() {
+                runs[0].volume.initial_storage = runs[0].storage();
+            }
         }
         let mut time = 0;
         // Native's fixed-step clock in hours (the rain interpolation time).
@@ -2758,7 +2761,7 @@ impl Model {
             self.redo_halvings
         };
         for run in &mut runs {
-            run.redoes = redo_halvings > 0 || refinement.is_some();
+            run.redoes = redo_halvings > 0;
         }
         let mut step_seconds = Vec::with_capacity(times.len());
         let mut computation_times = vec![self.start];
@@ -2790,13 +2793,13 @@ impl Model {
                 loop {
                     let next = time + step;
                     let span = pieces.span(clock.at(time), clock.at(next), clock.at(step));
-                    let start = (pieces.may_split() && refinement.is_none())
+                    let start = pieces
+                        .may_split()
                         .then(|| runs.iter().map(AreaRun::before_step).collect::<Vec<_>>());
                     let rain_cursor = refinement
                         .as_ref()
                         .and_then(|_| runs[0].rain.as_ref())
                         .map(|rain| rain.state.cursor());
-                    let mut refined = false;
                     let mut maximum_courant: f64 = 0.0;
                     let connection_flows = connections.trial(&runs, span.end, span.seconds)?;
                     let mut accepted_states = Vec::with_capacity(runs.len());
@@ -2828,17 +2831,7 @@ impl Model {
                             }
                         }
                         let flows = connection_flows.face_flows(i);
-                        let mut state = area.advance(span.end, span.seconds, None, flows)?;
-                        if let Some(refiner) = &mut refinement {
-                            refined = refiner.refine(
-                                self,
-                                area,
-                                &mut state,
-                                span,
-                                [rain_hours, rain_hours + span.seconds / 3600.0],
-                                rain_cursor.as_ref(),
-                            )?;
-                        }
+                        let state = area.advance(span.end, span.seconds, None, flows)?;
                         if options.courant.is_some() {
                             maximum_courant = maximum_courant.max(
                                 area.forcing
@@ -2876,6 +2869,20 @@ impl Model {
                         }
                         continue;
                     }
+                    // A rejected coarse attempt must not update slope history,
+                    // book transfers or replace the normal retry decision.
+                    let refined = if let Some(refiner) = &mut refinement {
+                        refiner.refine(
+                            self,
+                            &mut runs[0],
+                            &mut accepted_states[0],
+                            span,
+                            [rain_hours, rain_hours + span.seconds / 3600.0],
+                            rain_cursor.as_ref(),
+                        )?
+                    } else {
+                        false
+                    };
                     connections.accept(
                         &mut runs,
                         &accepted_states,
@@ -2885,18 +2892,12 @@ impl Model {
                     );
                     let p_accept = crate::prof::phase("model.accept");
                     for (run, state) in runs.iter_mut().zip(accepted_states) {
-                        if !refined && (run.output.summary.is_some() || run.balance.is_some()) {
-                            run.volume.accept(
-                                &run.forcing,
-                                &run.state,
-                                &state,
-                                &run.sources,
-                                span.end,
-                                StepControls {
-                                    seconds: span.seconds,
-                                    ..run.controls
-                                },
-                            );
+                        if !refined
+                            && (run.output.summary.is_some()
+                                || run.balance.is_some()
+                                || run.output.substep.is_some())
+                        {
+                            run.accept_coarse_volume(&state, span.end, span.seconds);
                         }
                         if run.restart_loss
                             || run.same_mesh.iter().any(|link| link.keeps_step_start())
@@ -2939,7 +2940,7 @@ impl Model {
                             refinement.as_mut().and_then(|r| r.perimeter.take()),
                         );
                     }
-                    if !pieces.accept(settled) {
+                    if !pieces.accept(settled || refined) {
                         continue;
                     }
                     time = next;
@@ -3004,9 +3005,11 @@ impl Model {
                 .into_iter()
                 .map(|mut a| {
                     a.report_balance();
-                    if a.output.summary.is_some() {
-                        a.output.volume_accounting = a.volume.finish(a.storage());
-                        a.output.unbalanced = a.volume.unbalanced(a.storage());
+                    let summaries = a.output.summary.is_some();
+                    if summaries || a.output.substep.is_some() {
+                        a.finish_volume(summaries);
+                    }
+                    if summaries {
                         a.output.split_volume = [
                             a.volume.flux_in,
                             a.volume.flux_out,
@@ -4141,6 +4144,43 @@ impl AreaRun<'_> {
         }
     }
 
+    fn accept_coarse_volume(&mut self, current: &Step, time: f64, seconds: f64) {
+        let before = self.output.substep.as_ref().map(|_| self.volume.net_in());
+        self.volume.accept(
+            &self.forcing,
+            &self.state,
+            current,
+            &self.sources,
+            time,
+            StepControls {
+                seconds,
+                ..self.controls
+            },
+        );
+        if let (Some(before), Some(stats)) = (before, &mut self.output.substep) {
+            stats.unrefined_balance(
+                self.geometry,
+                &self.state,
+                current,
+                self.volume.net_in() - before,
+            );
+        }
+    }
+
+    fn finish_volume(&mut self, summaries: bool) {
+        let end = self.storage();
+        if summaries {
+            self.output.volume_accounting = self.volume.finish(end);
+            self.output.unbalanced = self.volume.unbalanced(end);
+        }
+        if let Some(stats) = &mut self.output.substep {
+            let (error, percent) = self.volume.reported_error(end);
+            stats.run_volume_error_ft3 = error;
+            stats.run_volume_error_acft = error / VolumeTally::FT3_PER_ACRE_FOOT;
+            stats.run_volume_error_percent = percent;
+        }
+    }
+
     fn storage(&self) -> f64 {
         let beds = self.engine.beds();
         self.state
@@ -5233,11 +5273,24 @@ impl VolumeTally {
             .then_some([error / Self::FT3_PER_ACRE_FOOT, percent])
     }
 
-    fn finish(&self, end: f64) -> VolumeAccounting {
+    /// The HDF Volume Accounting convention, before unit conversion and rounding.
+    fn reported_error(&self, end: f64) -> (f64, f64) {
         let inflow = self.flux_in + self.internal_inflow;
         let outflow = self.flux_out + self.internal_outflow;
         let error = (end - self.initial_storage) - ((inflow + self.source_volume) - outflow);
         let denominator = self.initial_storage + inflow + self.source_volume;
+        let percent = if denominator > 0.0 {
+            (error / denominator).abs() * 100.0
+        } else {
+            0.0
+        };
+        (error, percent)
+    }
+
+    fn finish(&self, end: f64) -> VolumeAccounting {
+        let inflow = self.flux_in + self.internal_inflow;
+        let outflow = self.flux_out + self.internal_outflow;
+        let (error, percent) = self.reported_error(end);
         // With rainfall, native's Cum Inflow includes the precipitation excess (BaldEagle p06,
         // 7.0.2: Vol Ending - Vol Starting - (Cum Inflow - Cum Outflow) = Error).
         let reported_inflow = match self.rain_area {
@@ -5256,11 +5309,7 @@ impl VolumeTally {
         });
         VolumeAccounting {
             error: (error / Self::FT3_PER_ACRE_FOOT) as f32,
-            error_percent: if denominator > 0.0 {
-                ((error / denominator).abs() * 100.0) as f32
-            } else {
-                0.0
-            },
+            error_percent: percent as f32,
             precipitation_excess,
             flux_in: (reported_inflow / Self::FT3_PER_ACRE_FOOT) as f32,
             flux_out: (outflow / Self::FT3_PER_ACRE_FOOT) as f32,

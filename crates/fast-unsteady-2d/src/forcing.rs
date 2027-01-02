@@ -636,6 +636,30 @@ impl<'a> FaceForcing<'a> {
         for &face in fine.refinement_faces() {
             self.blocks.touch(face);
             let retained = if is_cut(face) {
+                // A drying closed perimeter face on the exterior side reports
+                // the coarse velocity. Save its fit before installing fine normals.
+                let [a, b] = mesh.faces[face].cells;
+                let outside = if inside[a] { b } else { a };
+                for entry in mesh.cell_faces(outside) {
+                    let f = entry.face;
+                    if mesh.boundary_cell(f).is_some()
+                        && matches!(self.terms[f], FaceTerm::Closed)
+                        && self
+                            .gradients
+                            .tangent(f)
+                            .any(|(neighbor, _)| neighbor == face)
+                    {
+                        self.retained_faces.insert(
+                            f,
+                            RetainedFace {
+                                cut_stage: None,
+                                gradient_root: self
+                                    .gradients
+                                    .gradient_root(&self.normal_gradient, f),
+                            },
+                        );
+                    }
+                }
                 RetainedFace {
                     cut_stage: Some(self.output_face_stage_exact(face)),
                     gradient_root: self.gradients.gradient_root(&self.normal_gradient, face),
@@ -1659,6 +1683,13 @@ impl<'a> FaceForcing<'a> {
         }
     }
 
+    fn output_gradient_root(&self, face: usize, retained: Option<&RetainedFace>) -> f64 {
+        retained.map_or_else(
+            || self.gradients.gradient_root(&self.normal_gradient, face),
+            |entry| entry.gradient_root,
+        )
+    }
+
     /// `Face Shear Stress` of every face, lb/ft², from the solver's own friction terms of the
     /// step: the face section at the `Face Water Surface` stage, its conveyance factor
     /// R^(2/3) / n' and the friction speed (that factor times the root of the face's water-surface
@@ -1691,10 +1722,7 @@ impl<'a> FaceForcing<'a> {
                     return 0.0;
                 }
                 let conveyance = crate::native_pow::pow(radius, 2.0 / 3.0) / h.manning_n;
-                let root = retained.map_or_else(
-                    || self.gradients.gradient_root(&self.normal_gradient, face),
-                    |entry| entry.gradient_root,
-                );
+                let root = self.output_gradient_root(face, retained);
                 let speed = conveyance * root.max(GRADIENT_ROOT_FLOOR);
                 crate::additional_outputs::face_shear(
                     gravity,
@@ -2141,8 +2169,7 @@ impl<'a> FaceForcing<'a> {
         };
         let geometry = &self.gradients[face];
         let root = self
-            .gradients
-            .gradient_root(&self.normal_gradient, face)
+            .output_gradient_root(face, self.retained_faces.get(&face))
             .max(GRADIENT_ROOT_FLOOR);
         let flow = -(conveyance / root) * geometry.inverse_distance * difference;
         flow / area
@@ -2856,6 +2883,45 @@ pub(crate) mod tests {
             face_memo: FaceMemo::new(faces),
         };
         FlowArea::new("slope".into(), mesh, tables)
+    }
+
+    #[test]
+    fn substep_drying_perimeter_uses_each_sides_gradient_at_a_cut() {
+        let mut area = sloping_area(2);
+        area.edit().0.faces[1].unit_normal = [0.8, 0.6];
+        let inside = [true, false];
+        let mut coarse = FaceForcing::new(&area, &[]).unwrap();
+        coarse.update(&[101.0, 102.0], 30.0, 1.0).unwrap();
+        let mut fine = coarse.refinement_trial().unwrap();
+        fine.prepare_refinement(&coarse, &[0], &inside);
+        let last = [101.75, 102.0];
+        fine.update(&last, 30.0, 1.0).unwrap();
+        let mut fresh = FaceForcing::new(&area, &[]).unwrap();
+        fresh.update(&last, 30.0, 1.0).unwrap();
+        let ended = [99.9, 99.7];
+        let reported = |forcing: &FaceForcing<'_>, face| {
+            let mut courant = 0.0;
+            forcing.visit_face_courants(30.0, &[0.0; 3], Some(&ended), 1.0, |i, value| {
+                if i == face {
+                    courant = value;
+                }
+            });
+            assert!(courant > 0.0);
+            (
+                forcing.output_velocity(face, 0.0, &ended, false).to_bits(),
+                courant.to_bits(),
+            )
+        };
+        let exterior = reported(&coarse, 2);
+        let interior = reported(&fresh, 0);
+        assert_ne!(reported(&coarse, 0), interior);
+        assert_ne!(reported(&fresh, 2), exterior);
+        coarse.commit_refinement(&fine, &[0], &inside);
+        assert!(coarse.retained_faces.contains_key(&2));
+        assert_eq!(reported(&coarse, 2), exterior);
+        assert_eq!(reported(&coarse, 0), interior);
+        coarse.update(&last, 60.0, 1.0).unwrap();
+        assert_eq!(reported(&coarse, 2), reported(&fresh, 2));
     }
 
     #[test]

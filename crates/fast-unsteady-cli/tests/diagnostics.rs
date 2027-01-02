@@ -538,6 +538,59 @@ fn solves_at_once_do_not_share_a_record() {
     assert_eq!(rows(&record), of_both);
 }
 
+fn check_substep_balance(engine: &serde_json::Value, output: &Path) {
+    let stats = &engine["dw_local_substep"];
+    let reasons = &stats["dropped_clusters_by_reason"];
+    let dropped: u64 = [
+        "budget",
+        "unsafe_border",
+        "failed_solve",
+        "front_at_cut",
+        "closure",
+    ]
+    .iter()
+    .map(|&key| reasons[key].as_u64().unwrap())
+    .sum();
+    assert_eq!(stats["dropped_clusters"], dropped);
+    assert_eq!(engine["dropped_clusters"], dropped);
+    assert_eq!(
+        stats["mass_closure_ft3"],
+        engine["substep_mass_closure_ft3"]
+    );
+    for kind in ["outer", "inner"] {
+        let count = |suffix| stats[format!("coarse_{kind}_{suffix}")].as_u64().unwrap();
+        assert_eq!(
+            count("iterations"),
+            count("on_unrefined") + count("on_refined")
+        );
+    }
+    assert!(stats["coarse_steps"].as_u64().unwrap() > 0);
+    for key in [
+        "fine_substep_solves",
+        "fine_substep_solves_discarded",
+        "max_local_residual_ft",
+        "unrefined_coarse_balance_error_ft3",
+        "unrefined_coarse_balance_abs_ft3",
+    ] {
+        assert!(stats[key].is_number(), "{key}");
+    }
+    let attrs = H5::open(output)
+        .unwrap()
+        .attrs("Results/Unsteady/Summary/Volume Accounting/Volume Accounting 2D/Mesh")
+        .unwrap();
+    let error = stats["run_volume_error_ft3"].as_f64().unwrap() / 43560.0;
+    // The receipt keeps f64 cubic feet. HDF stores f32 acre-feet.
+    assert_eq!(error as f32, attrs["Error"].as_f64().unwrap() as f32);
+    assert_eq!(
+        stats["run_volume_error_acft"].as_f64().unwrap() as f32,
+        error as f32
+    );
+    assert_eq!(
+        stats["run_volume_error_percent"].as_f64().unwrap() as f32,
+        attrs["Error Percent"].as_f64().unwrap() as f32
+    );
+}
+
 #[test]
 fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let scratch = Scratch::new("dw-local");
@@ -599,6 +652,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let limited = solve(&input, &dropped, &grant, &[(fraction, "0.00001")]);
     assert!(limited.written(), "{}", limited.stderr);
     let stats = &limited.report["engine_report"];
+    check_substep_balance(stats, &dropped);
     assert!(stats["dropped_clusters"].as_u64().unwrap() > 0);
     assert_eq!(stats["substep_steps"], 0);
     assert_eq!(stats["full_mesh_fallbacks"], 0);
@@ -625,6 +679,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     assert_eq!(engine["accuracy_tier"], "unqualified");
     let detail = &engine["dw_local_substep"];
     assert_eq!(detail["full_closure"], false);
+    check_substep_balance(engine, &refined);
     let phases = [
         "substep_forcing_seconds",
         "substep_assembly_seconds",
@@ -670,6 +725,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     assert_eq!(engine["dw_local_substep"]["tol_ft"], 0.003);
     assert_eq!(engine["dw_local_substep"]["convergence"], "volume");
     assert_eq!(engine["dw_local_substep"]["full_closure"], true);
+    check_substep_balance(engine, &scratch.path("adaptive.hdf"));
     assert!(engine["substep_steps"].as_u64().unwrap() > 0);
     assert!(engine["substep_seconds"].as_f64().unwrap() > 0.0);
     assert!(engine["widened_steps"].is_u64());
