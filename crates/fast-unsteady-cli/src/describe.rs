@@ -157,7 +157,11 @@ pub fn report() -> Value {
                 fast_unsteady_2d::dw_substep::ESTIMATOR_ENV,
                 fast_unsteady_2d::dw_substep::FULL_CLOSURE_ENV,
                 fast_unsteady_2d::dw_substep::CONVERGENCE_ENV,
-            ]
+                fast_unsteady_2d::dw_substep::CUT_GUARD_ENV,
+                fast_unsteady_2d::dw_substep::CUT_ACTION_ENV,
+            ],
+            "cut_guard": { "default": "full", "values": ["full", "wet_dry", "off"] },
+            "cut_action": { "default": "drop", "values": ["drop", "keep"] }
         },
         // Without it, a plan takes the keys it needs whose feature no comparison contradicts.
         "qualified_only_flag": crate::run_with_warning::QUALIFIED_ONLY_FLAG,

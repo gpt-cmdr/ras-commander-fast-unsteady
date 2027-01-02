@@ -328,6 +328,9 @@ USAGE:
       FAST_UNSTEADY_DW_LOCAL_ESTIMATOR (stage or hydraulic, default stage) tune standalone DW refinement.
       FAST_UNSTEADY_DW_LOCAL_CONVERGENCE selects roundoff (default) or volume.
       FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE defaults to 1 for whole-mesh balance. Set to 0 for patch balance.
+      FAST_UNSTEADY_DW_LOCAL_CUT_GUARD selects full (default), wet_dry or off.
+      FAST_UNSTEADY_DW_LOCAL_CUT_ACTION selects drop (default) or keep after a cut cannot be cleared.
+      Reduced guards and keep are diagnostic only. They can admit physically inconsistent transfers.
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
       native-layout Results tree. --solver picks the sparse linear solver for FV 1D, 2D, and
@@ -3894,6 +3897,10 @@ fn run_command(
                             "dropped_clusters": stats.dropped_clusters,
                             "part_widened_retries": stats.part_widened_retries,
                             "part_widened_recovered": stats.part_widened_recovered,
+                            "cut_guard": config.cut_guard.name(),
+                            "cut_action": config.cut_action.name(),
+                            "cut_hazard_accepted_parts": stats.cut_hazard_accepted_parts,
+                            "cut_hazard_accepted_clusters": stats.cut_hazard_accepted_clusters,
                             "cut_hazard_counts": {
                                 "cell_wet_dry": stats.cut_hazard_counts.cell_wet_dry,
                                 "face_open_close": stats.cut_hazard_counts.face_open_close,

@@ -541,6 +541,12 @@ fn solves_at_once_do_not_share_a_record() {
 fn check_substep_balance(engine: &serde_json::Value, output: &Path) {
     let stats = &engine["dw_local_substep"];
     let hazards = &stats["cut_hazard_counts"];
+    let kept = stats["cut_hazard_accepted_parts"].as_u64().unwrap();
+    assert!(kept <= stats["cut_hazard_accepted_clusters"].as_u64().unwrap());
+    if stats["cut_action"] == "drop" || stats["cut_guard"] == "off" {
+        assert_eq!(kept, 0);
+        assert_eq!(stats["cut_hazard_accepted_clusters"], 0);
+    }
     for key in [
         "cell_wet_dry",
         "face_open_close",
@@ -635,6 +641,25 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let estimator = "FAST_UNSTEADY_DW_LOCAL_ESTIMATOR";
     let full_closure = "FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE";
     let convergence = "FAST_UNSTEADY_DW_LOCAL_CONVERGENCE";
+    let cut_guard = "FAST_UNSTEADY_DW_LOCAL_CUT_GUARD";
+    let cut_action = "FAST_UNSTEADY_DW_LOCAL_CUT_ACTION";
+    let described = &describe["dw_local_substep"];
+    for name in [cut_guard, cut_action] {
+        assert!(
+            described["settings"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(name))
+        );
+    }
+    assert_eq!(
+        described["cut_guard"],
+        json!({"default":"full","values":["full","wet_dry","off"]})
+    );
+    assert_eq!(
+        described["cut_action"],
+        json!({"default":"drop","values":["drop","keep"]})
+    );
     let malformed = [
         ("FAST_UNSTEADY_DW_LOCAL_M", "bad"),
         ("FAST_UNSTEADY_DW_LOCAL_TOL_FT", "bad"),
@@ -643,6 +668,8 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
         (estimator, "unknown"),
         (full_closure, "2"),
         (convergence, "bad"),
+        (cut_guard, "no"),
+        (cut_action, "ignore"),
     ];
     let off_caps = run(&["capabilities", text(&input)], &malformed);
     assert_eq!(off_caps.code, Some(0), "{}", off_caps.stderr);
@@ -656,6 +683,22 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     assert_eq!(settings["estimator"], "stage");
     assert_eq!(settings["full_closure"], true);
     assert_eq!(settings["convergence"], "roundoff");
+    assert_eq!(settings["cut_guard"], "full");
+    assert_eq!(settings["cut_action"], "drop");
+    for (guard, action) in [("full", "drop"), ("wet_dry", "keep"), ("off", "keep")] {
+        let path = scratch.path(&format!("diagnostic-{guard}.hdf"));
+        let result = solve(
+            &input,
+            &path,
+            &grant,
+            &[(cut_guard, guard), (cut_action, action), (fraction, "1")],
+        );
+        assert!(result.written(), "{}", result.stderr);
+        let report = &result.report["engine_report"];
+        assert_eq!(report["dw_local_substep"]["cut_guard"], guard);
+        assert_eq!(report["dw_local_substep"]["cut_action"], action);
+        check_substep_balance(report, &path);
+    }
     assert_eq!(on.report["engine_report"]["substep_steps"], 0);
     assert_eq!(on.report["engine_report"]["substep_seconds"], 0.0);
     assert_eq!(final_stages(&plain), final_stages(&quiet));
@@ -761,6 +804,8 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
         (estimator, "unknown"),
         (full_closure, "2"),
         (convergence, "bad"),
+        (cut_guard, "no"),
+        (cut_action, "ignore"),
     ] {
         let caps = run(&["capabilities", text(&input), grant[0], key], &[setting]);
         let bad = solve(&input, &out, &grant, &[setting]);

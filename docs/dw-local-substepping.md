@@ -28,9 +28,11 @@ reject invalid settings with exit code 2 before opening the plan.
 | `FAST_UNSTEADY_DW_LOCAL_ESTIMATOR` | `stage` | Use `stage` or `hydraulic` for the temporal error test |
 | `FAST_UNSTEADY_DW_LOCAL_CONVERGENCE` | `roundoff` | Choose `roundoff` or `volume` for the fine Newton solve |
 | `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE` | 1 | Use whole-mesh balance by default. Set to 0 for patch-only balance |
+| `FAST_UNSTEADY_DW_LOCAL_CUT_GUARD` | `full` | Check all four cut hazards, only wetness and face openings or closings (`wet_dry`), or none (`off`) |
+| `FAST_UNSTEADY_DW_LOCAL_CUT_ACTION` | `drop` | Leave a part with an unresolved fine cut hazard coarse, or finish the trial with `keep` |
 
 For example, in PowerShell, `$env:FAST_UNSTEADY_DW_LOCAL_M = '4'` selects four pieces.
-The receipt records `tol_ft`, `m` (also `M`), `rings`, `max_fraction`, `estimator`, `convergence` and `full_closure`
+The receipt records `tol_ft`, `m` (also `M`), `rings`, `max_fraction`, `estimator`, `convergence`, `full_closure`, `cut_guard` and `cut_action`
 in `engine_report.dw_local_substep`.
 
 ## Scope
@@ -88,7 +90,7 @@ even when the ordinary solver accepts a piece at its iteration limit.
 
    Grow the configured rings around the marks. A line at a mark or its direct neighbor
    joins in full, as does any line reached later by the buffer. Buffer the whole line.
-   Include shared cells only once. Widen across any cut where a cell wets or
+   Include shared cells only once. By default, widen across any cut where a cell wets or
    dries or the face opens or closes. A face opens when the higher of its two
    stages rises above the face minimum elevation. A raised ridge can therefore
    open or close even when both cells stay wet. Both checks apply even at zero flow.
@@ -104,8 +106,14 @@ even when the ordinary solver accepts a piece at its iteration limit.
    the storage threshold is zero. The volume test prevents a reversed
    numerical trickle between wet cells from rejecting a part.
 
-   Test the starting and coarse ending stages, and also the predicted end with the
-   exterior held at its starting stage. Include the outside neighbors of a cell if
+   Compare both cells at the start, then both at the coarse end. Comparing
+   a rising interior with a stale exterior can reverse the apparent slope.
+   The diagnostic `wet_dry` setting skips both opposing-head tests throughout
+   selection and fine stepping. The `off` setting also skips cell wetness and
+   face opening or closing. These switches can admit an uphill transfer or a
+   moving front at a frozen cut even when the volume ledger closes.
+
+   In every mode, include the outside neighbors of a cell if
    its combined outward cut volume for one piece could exhaust its starting storage,
    its absolute cut exchange exceeds half that storage or its absolute flux divergence
    exceeds a quarter of storage. Repeat until safe. If the union exceeds the budget,
@@ -128,15 +136,25 @@ even when the ordinary solver accepts a piece at its iteration limit.
    no pressure coupling. Its prescribed contribution to the inside cell is
    `-sign * (Q_coarse * dt) / M`. The power-of-two division preserves the coarse transfer
    to floating-point precision. The exterior already includes the opposite transfer.
-   After **every** fine piece, repeat the wetness, ridge and opposing-head checks
-   with the exterior at `z_n`. A temporary crossing can escape the coarse endpoint
-   test. On the first failed piece, collect the outside cells of **all** offending
-   faces. Add just those cells and complete any newly touched external lines.
-   Retry that part once from `z_n` if its new border is safe, if the union of
-   accepted, active and pending cells fits the budget, and if the additions
-   neither overlap another part nor share an interior face with it. A failed
-   retry or an infeasible widening leaves that part coarse. Continue with
-   the other parts.
+   After **every** fine piece `k = 1..M`, repeat the enabled checks. Compare
+   the solved interior stage with the exterior stage at the same time,
+   `z_n + (k / M) * (z_coarse - z_n)`, using the exact coarse endpoint at
+   `k = M`. This interpolation is only for the guard. The exterior forcing
+   stencil stays at `z_n` and the prescribed transfer stays fixed.
+
+   On the first hazard, collect the outside cells of **all** offending faces.
+   Complete newly touched external lines and follow newly exposed unsafe cuts
+   across as many rings as needed. Retry that part once from `z_n` only if the
+   union of accepted, active and pending cells fits the budget. Additions must
+   avoid blocked cells and cannot overlap or share a face with another part.
+   An infeasible expansion leaves the mask and ownership unchanged.
+
+   By default, an unresolved hazard after that retry or an infeasible expansion
+   leaves the part coarse. With diagnostic `keep`, finish the remaining pieces
+   of the current attempt and record each hazard. In both modes a failed solve,
+   invalid stage or failed balance still rejects the trial. Selection and its
+   budget checks are independent of the fine-trial action. Continue with the
+   other parts.
 5. Keep the coarse stage outside and the coarse discharge on cut and exterior faces. Use
    the final fine stage and discharge inside, including the refined external lines. Book
    the actual volumes over all fine pieces alongside coarse exterior fluxes and rainfall excess.
@@ -260,13 +278,13 @@ contributes no drops.
 | `budget` | Initial cluster, complete lines and rings do not fit the remaining budget |
 | `unsafe_border` | Safety widening cannot clear a cut within the budget |
 | `failed_solve` | A fine solve fails, goes invalid or produces a below-bed iterate |
-| `front_at_cut` | A wet/dry transition, face opening or closing, or opposing head reaches a cut during a fine piece |
+| `front_at_cut` | The default `drop` action leaves a part coarse because a fine cut hazard could not be resolved |
 | `closure` | A part fails its own balance check or the combined mesh fails the final check |
 
-The nested `cut_hazard_counts` counts rejected **fine pieces**, including a
-failed first attempt followed by a successful retry. Selection-time widening
-does not increment these counters. Each cause counts at most once per failed
-piece, even if several faces trigger it. One piece can trigger several causes.
+The nested `cut_hazard_counts` records **fine pieces** with a hazard, including
+a first attempt followed by a successful retry and pieces continued with `keep`.
+Selection-time widening is excluded. Each cause counts at most once per piece,
+even if several faces trigger it. One piece can trigger several causes.
 These counts need not sum to `front_at_cut`, which counts dropped clusters.
 
 | Field in `cut_hazard_counts` | Cause |
@@ -279,7 +297,9 @@ These counts need not sum to `front_at_cut`, which counts dropped clusters.
 | Field under `engine_report.dw_local_substep` | Interpretation |
 | --- | --- |
 | `part_widened_retries` | Parts that actually started a second attempt after a cut hazard |
-| `part_widened_recovered` | Retried parts committed after all applicable checks passed |
+| `part_widened_recovered` | Retried parts committed after all applicable checks passed, including any also accepted with `keep` |
+| `cut_hazard_accepted_parts` | Committed parts whose final attempt retained a hazard under `keep`. A clean second attempt contributes zero |
+| `cut_hazard_accepted_clusters` | Number of admitted seed clusters in those committed parts |
 | `coarse_steps` | Accepted computation intervals, including ordinary retry pieces and intervals later refined |
 | `coarse_outer_iterations`, `coarse_inner_iterations` | Coarse diagnostics captured before fine results replace them. Excludes rejected coarse attempts |
 | `coarse_outer_on_refined`, `coarse_outer_on_unrefined` | Split of the coarse outer total by whether refinement committed |
@@ -344,6 +364,15 @@ the retry. In both balance modes the surviving release matches its single-part
 control bit for bit in stage, discharge and volume. A separate test verifies
 that two distant marks on one external line form one part with two seed clusters.
 
+A rising and falling wave test moves both stages by 0.05 ft while preserving
+a 0.02 ft difference. Neither selection nor a fine piece flags an opposing head.
+Holding one cell fixed instead creates a real reversal that trips both tests.
+A separate test follows two newly exposed ridges and checks rollback at the
+budget, a blocked cell and an adjacent part. A two-cluster release checks
+that `keep` completes all eight pieces both with and without a retry. An
+unbalanced exterior rejects that trial and leaves both acceptance counters
+at zero.
+
 The moving-front check starts from a partly wet valley at 103.9 ft with no rain.
 The west boundary release wets a dry cell. Both clocks exercise ordinary retries
 and rejected fine trials. Separate tests cover a marked piece accepted at the
@@ -360,7 +389,7 @@ of fully pervious and partly impervious cells. Numerical results can differ in t
 bits across platforms.
 
 At the default tolerance with the 50% test budget, both adaptive variants refined 9 of 10 intervals locally.
-Relative whole-run mass error was 4.76 × 10⁻¹⁴ without infiltration and 1.71 × 10⁻¹⁴ with
+Relative whole-run mass error was 4.76 × 10⁻¹⁴ without infiltration and 2.92 × 10⁻¹⁴ with
 infiltration. Forced solve and balance failures check that the coarse result and loss history
 survive unchanged. A calibration-region test checks both output blocks
 and the falling limb of the pulse on the two clocks.
