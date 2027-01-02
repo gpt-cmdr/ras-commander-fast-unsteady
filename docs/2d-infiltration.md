@@ -324,7 +324,7 @@ Native execution used RasSlurm and Wine. The engine used oneMKL. Both ran on one
 | below-rate | 0 | 0 | 2.70364e-10 | 73/88 | 8.927 | 0.507 |
 
 Native times come from the execution receipts. Engine times include container startup.
-All six meet the 0.02 ft and 0.1% campaign thresholds. Precipitation, infiltration, excess
+All six meet the 0.02 ft and 0.1% comparison limits. Precipitation, infiltration, excess
 and percolation arrays match bitwise, and all 88 compared HDF datasets are present. The
 whole-file comparator returned L2 for the remaining diagnostics. In the below-rate case,
 multiplying the signed deficit by the negative step reciprocal preserves the positive

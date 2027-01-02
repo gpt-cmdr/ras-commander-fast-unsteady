@@ -1,9 +1,14 @@
-# VRAM-resident GPU engine — per-step water-surface envelope and full-length runs (2026-12-17)
+# GPU diffusion wave: maximum water surface and full-length runs (2026-12-17)
+
+!!! note "Development record"
+    These results come from a development build of December 2026 and do not describe the
+    current release. See [Benchmarks](https://rascommander.info/ras/native-unsteady-engine/#unsteady-benchmarks)
+    for current figures.
 
 One release binary (`--features release,gpu-amg`, dual-arch `sm_61`+`sm_75` CUDA plugin) of
 2026-12-17. GPU runs use `--solver gpu-amg-vram`, its defaults
 and one host thread, unless the row says otherwise. Each run uses the verified pre-solve inputs
-of the unified sprint matrix (`2026-12-17-unified-sprint.md`). The reference is native HEC-RAS
+of the [CPU and GPU solver comparison](2026-12-17-unified-sprint.md). The reference is native HEC-RAS
 7.0.2. "Envelope" is the largest per-cell difference of the Summary Output
 `Maximum Water Surface`.
 
@@ -44,7 +49,7 @@ Notes:
 - The 292k-cell 36 h run grades clean through hour 8 and from hour 26 on (per-row maximum
   0.007 ft or less). Between hours 9 and 25 a handful of cells diverge, up to 6.39 ft at hour
   13: 1,363 of 10.9 M cell-times exceed 0.1 ft, and the 99.9th percentile is 0.00037 ft. No
-  CPU run of the full 36 h window was made here, so this campaign does not show whether the
+  CPU run of the full 36 h window was made here, so these runs do not show whether the
   divergence is specific to the GPU.
 - On the 980k-cell plan a step costs 2.1 s once the domain is wet, against 0.53 s in the first
   3 h. Embedded Krylov iterations per solve have a median of 70, a p95 of 329 and a maximum of
@@ -54,7 +59,7 @@ Notes:
   (`solver.vram_resident_unavailable`: same-mesh connections). The hybrid `gpu-amg` path at
   `FAST_UNSTEADY_GPU_AMG_MAX_ITERS=1000` also refuses it: the solve at t = 0 stalls at a
   relative residual of 2.3e-8 against a tolerance of 2.7e-9. With the cap raised to 5000 it
-  runs the whole 88 h and matches the faer 8c grades of the unified matrix: cell WSE 0.038 ft
+  runs the whole 88 h and matches the faer 8c grades of the solver comparison: cell WSE 0.038 ft
   (1.55 ft at the outflow stage boundary, as on faer), rel flow 0.0032, envelope 0.0003 ft, worst
   structure dQ/peak 6.3e-6. Six native datasets, all structure variables, are not written.
 - C ABI gates on both GPUs: `test_c_abi` (with the `dw_500k` matrix) and `test_dw_vram` all pass,

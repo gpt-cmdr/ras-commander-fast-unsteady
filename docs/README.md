@@ -3,7 +3,7 @@
 <p align="center"><img src="images/logo/ras-commander-fast-unsteady_logo.svg" alt="RAS Commander Fast-Unsteady: Experimental Rust Unsteady-Flow Engine (Opt-In)" width="450"></p>
 
 !!! warning "Experimental · Opt-In Only · Not for Regulatory Use"
-    `ras-commander-fast-unsteady` (`fast-unsteady`, **`0.6.0`**) is an **experimental,
+    `ras-commander-fast-unsteady` (`fast-unsteady`) is an **experimental,
     opt-in** Rust unsteady-flow solver engine for HEC-RAS plans. Native HEC-RAS (`engine="native"`)
     remains the default solver in [RAS Commander](https://rascommander.info/ras/native-unsteady-engine/).
     This engine is independent of HEC/USACE and is **not for regulatory use** (FEMA flood studies,
@@ -12,8 +12,8 @@
     to grade your own model against native HEC-RAS (**L1**, **L2**, **L3**, or **other**) so you
     can decide whether the outputs are useful for your **research and non-regulatory** work.
 
-Developer and qualification documentation for `ras-commander-fast-unsteady` (**`0.6.0`**,
-**Stage 3** of the experimental Rust compute pipeline): it reads a HEC-RAS pre-solve bundle
+Developer and qualification documentation for `ras-commander-fast-unsteady`
+(**Stage 3** of the experimental Rust compute pipeline): it reads a HEC-RAS pre-solve bundle
 (`.pNN.tmp.hdf` + `.bNN` + `.xGG`) and writes a `Results/Unsteady` tree in the HEC-RAS plan HDF
 layout so RAS Commander's `Hdf*` readers open its output like a native run. Unsupported features
 are **refused before any output is written** (exit code 3).
@@ -44,10 +44,11 @@ The GPU solver architecture and scaling behavior are detailed in the FloodProofs
   2D diffusion-wave plans, with exact-arithmetic mathematical model properties formally checked
   by 207 Lean 4 theorems).
 
-## Benchmarks (0.3.0-exp)
+## Earlier benchmarks (0.3.0-exp)
 
-These figures are for the **`0.3.0-exp`** release (2026-12-21); [the changelog](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/CHANGELOG.md)
-has the measured changes of `0.4.0-exp`. `0.3.0-exp` improves both the CPU direct solver (better
+For current figures see the [RAS Commander benchmarks](https://rascommander.info/ras/native-unsteady-engine/#unsteady-benchmarks).
+The tables below are for the **`0.3.0-exp`** release (2026-12-21), and [the changelog](https://github.com/gpt-cmdr/ras-commander-fast-unsteady/blob/main/CHANGELOG.md)
+records the changes since. `0.3.0-exp` improves both the CPU direct solver (better
 nested-dissection ordering in `faer`, path refactorization, and thread-invariant parallel
 non-solver loops) and the opt-in VRAM-resident GPU engines, and adds experimental opt-in
 VRAM-resident GPU SWE-ELM/SWE-LIA plus batched multi-GPU ensembles (`solve-ensemble`).
@@ -73,7 +74,7 @@ envelope (`0.029 ft` envelope vs. CPU `faer` 8c, and `0.590 ft` largest instanta
 at isolated cycling cells — **not at L2 parity**; see [GPU DW VRAM](gpu-dw-vram.md)). For the
 architectural scaling analysis and per-phase solver breakdowns, see the
 [FloodProofs preprint](https://floodproofs.com/papers/gpu-semi-implicit-2d-diffusion-wave) and
-[GPU Wave 5 Certified Stop](benchmarks/2026-12-17-gpu-wave5.md).
+[GPU early stop](benchmarks/2026-12-17-gpu-wave5.md).
 
 ### VRAM-resident GPU SWE-ELM / SWE-LIA (0.3.0-exp, opt-in)
 
@@ -83,7 +84,7 @@ Single-area 2D SWE-ELM and SWE-LIA plans via
 
 | Plan | Cells | 8-core CPU (s) | GPU (s) | GPU speedup | Parity note |
 |---|---:|---:|---:|---:|---|
-| OB-Ref SWE-ELM with rain, first 0.5 h (released build) | 252,000 | 122.30 | **20.86** | **5.86×** | No native run yet (ungraded); 0.0022 ft max WSE envelope vs. 8-core CPU |
+| OB-Ref SWE-ELM with rain, first 0.5 h (released build) | 252,000 | 122.30 | **20.86** | **5.86×** | Not compared with HEC-RAS; 0.0022 ft max WSE envelope vs. 8-core CPU |
 | BaldEagle p19, breach disabled, 72 h | 4,026 | 81.70 | **75.97** | **1.08×** | **L2** vs. HEC-RAS 7.0.2 (0.0066 ft max WSE, 0 wet/dry) |
 | Chippewa SWE-LIA / SWE-ELM (fixed 20 s / Courant) | 433 | 0.41 / 0.62 | 1.22 / 1.68 | 0.34× / 0.37× | **L2** vs. HEC-RAS 7.0.2 (433-cell Chippewa plans stay faster on CPU) |
 
@@ -141,7 +142,6 @@ copies of your project and grades the comparison on a transparent parity ladder:
 | [Argmin-Threshold L2 Rule](argmin-threshold-rule.md) | Membership-based L2 grading for 2D `Min`/`Max Water Surface` dry-threshold tie cells. |
 | [Settled-Cell Parity](settled-parity.md) | Grading 2D plans on the cells that settle in a converged HEC-RAS run. |
 | [Steps That Do Not Converge](converged-steps.md) | What the engine does with a 2D step HEC-RAS accepts over its tolerance, and `--follow-ras-exactly`. |
-| [Q019 L1 Gate](q019-l1-gate.md) | Bitwise L1 qualification gate notes. |
 | [Intel libm Parity](libm.md) | Optional `libmmd.dll` transcendental parity mode. |
 | [Volume Balance](volume-balance.md) | Opt-in step-by-step water balance of every 2D cell, and the strict volume test. |
 | [Native Defects](native-defects.md) | Documented native HEC-RAS behaviors observed during comparison. |
@@ -167,15 +167,15 @@ copies of your project and grades the comparison on a transparent parity ladder:
   [Choosing Hardware, Solver and Packing (`advise`)](advise.md) ·
   [GPU VRAM-Resident DW Solver](gpu-dw-vram.md) ·
   [GPU VRAM-Resident SWE Solver (opt-in)](gpu-swe-vram.md) ·
-  [Jacobi-PCG for the CPU SWE Systems (opt-in)](cpu-swe-jacobi.md)
+  [Jacobi-PCG for the CPU SWE Systems (opt-in)](cpu-swe-jacobi.md) ·
   [GPU Output Transfers](gpu-output-transfers.md)
-- **Benchmarks:** [Uniform Benchmark Primitives](benchmark-primitives.md) ·
+- **Development benchmarks:** [Uniform Benchmark Primitives](benchmark-primitives.md) ·
   [Thread Scaling (2026-12-04)](benchmarks/2026-12-04-thread-scaling.md) ·
-  [Unified Sprint Matrix (2026-12-17)](benchmarks/2026-12-17-unified-sprint.md) ·
-  [GPU Full Equivalence (2026-12-17)](benchmarks/2026-12-17-gpu-full-equiv.md) ·
-  [GPU Wave 5 Certified Stop (2026-12-17)](benchmarks/2026-12-17-gpu-wave5.md) ·
-  [GPU Wave 3 (2026-12-16)](benchmarks/2026-12-16-gpu-wave3.md) ·
-  [GPU Ensemble & Graph (2026-12-18)](benchmarks/2026-12-18-gpu-kron-graph-ensemble.md)
+  [CPU and GPU Solver Comparison (2026-12-17)](benchmarks/2026-12-17-unified-sprint.md) ·
+  [GPU Full-Length Runs (2026-12-17)](benchmarks/2026-12-17-gpu-full-equiv.md) ·
+  [GPU Early Stop (2026-12-17)](benchmarks/2026-12-17-gpu-wave5.md) ·
+  [GPU Solver Settings (2026-12-16)](benchmarks/2026-12-16-gpu-wave3.md) ·
+  [GPU Storm Ensembles (2026-12-18)](benchmarks/2026-12-18-gpu-kron-graph-ensemble.md)
 
 ## Related Experimental Pipeline Engines
 
