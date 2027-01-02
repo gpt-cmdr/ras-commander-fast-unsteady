@@ -27,7 +27,7 @@ reject invalid settings with exit code 2 before opening the plan.
 | `FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION` | 0.05 | Fraction of active cells available for local refinement, greater than 0 and at most 1 |
 | `FAST_UNSTEADY_DW_LOCAL_ESTIMATOR` | `stage` | Use `stage` or `hydraulic` for the temporal error test |
 | `FAST_UNSTEADY_DW_LOCAL_CONVERGENCE` | `roundoff` | Choose `roundoff` or `volume` for the fine Newton solve |
-| `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE` | 0 | Select the balance check with 0 for the patch or 1 for the whole mesh |
+| `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE` | 1 | Use whole-mesh balance by default. Set to 0 for patch-only balance |
 
 For example, in PowerShell, `$env:FAST_UNSTEADY_DW_LOCAL_M = '4'` selects four pieces.
 The receipt records `tol_ft`, `m` (also `M`), `rings`, `max_fraction`, `estimator`, `convergence` and `full_closure`
@@ -95,8 +95,10 @@ the full-mesh safety path, even at a large marking tolerance.
    rain over each piece and selected hydrographs at its end. Refresh the normals on all
    faces incident to the patch, including cut faces with exterior stages at `z_n`.
    At each attempt, seed tangential stencils with the coarse normals, including
-   exterior faces that belonged to earlier patches. By default, analyze the compact
-   sparse pattern once per attempt and reuse it across pieces and Newton iterations.
+   exterior faces that belonged to earlier patches. The default whole-mesh balance
+   mode repeats sparse analysis for local solves so the solver can split components
+   by their current nonzero coefficients. Patch-only balance and full retries reuse
+   one analysis per attempt.
    Each interior face contributes one transfer with opposite signs. A cut face has
    no pressure coupling. Its prescribed contribution to the inside cell is
    `-sign * (Q_coarse * dt) / M`. The power-of-two division preserves the coarse transfer
@@ -104,9 +106,11 @@ the full-mesh safety path, even at a large marking tolerance.
 5. Keep the coarse stage outside and the coarse discharge on cut and exterior faces. Use
    the final fine stage and discharge inside, including the refined external lines. Book
    the actual volumes over all fine pieces alongside coarse exterior fluxes and rainfall excess.
-   On cut faces, water-surface and shear reports use the stage at which the retained coarse
-   section was evaluated. Output times and summary sampling remain on the plan clock.
-   Peaks between saved steps can be missed.
+   On cut faces, water-surface and shear reports retain the coarse section stage and
+   gradient. A solved face whose stencil includes a cut uses the fine gradient and
+   fine cell history for `Face Shear Stress`. These values expire at the next update.
+   Output times and summary sampling remain on the plan clock. Peaks between saved
+   steps can be missed.
 
 ### Fine convergence and conservation
 
@@ -126,18 +130,22 @@ all clusters in the failed trial as dropped. **Only coarse non-convergence trigg
 whole-mesh retry.** This safety solve is exempt from the local budget. It restarts from
 the original state in `M` pieces and doubles that count up to four times if needed.
 A failure at that limit stops the run.
-No negative-volume clamp or unconverged refined interval is accepted. Patch closure compares
-the selected storage change with rainfall excess, signed external line volumes and the
-net prescribed cut volume. Its limit is
+No negative-volume clamp or unconverged refined interval is accepted.
+
+By default, `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE=1` checks the whole mesh. It adds
+exterior rainfall excess to the fine total in cell order, books exterior lines and
+compares net external transfers with storage change across all physical cells.
+Cut fluxes cancel. Set the variable to `0` to check only the patch. This compares
+the selected storage change with rainfall excess, signed external line volumes and
+the net prescribed cut volume. Each trial runs just the selected check, with limit
 `1e-11 * max(1 ft³, initial storage + absolute external transfers + rainfall excess + abs(net cut volume))`.
-With `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE=1`, only the original whole-mesh check runs.
-It adds exterior rainfall excess to the fine total in cell order, books exterior lines
-and compares net external transfers with storage change across all physical cells.
-Cut fluxes cancel. Exterior residuals and the larger storage scale can both change
-which intervals pass. For comparisons with the original implementation, this mode
-also repeats sparse analysis on local solves so the solver can split components by
-their current nonzero coefficients. Full retries still reuse one analysis.
+Exterior residuals and the larger storage scale can change which intervals pass.
 Coarse steps retained without marks keep their original convergence and volume rules.
+
+On refined steps, `record_refinement` in `dw.rs` reports iteration diagnostics for
+the refined cells only, even with whole-mesh balance. This includes `Cell Last Iteration`,
+`Outer Max Water Surface Correction`, `Outer Status` and `2D Iterations`. The scan
+costs `O(N_patch)`. These diagnostics do not affect hydraulic stages, flows or volumes.
 
 ## External withdrawals
 
@@ -211,7 +219,7 @@ four non-overlapping phases. Their sum is at most the total, which includes timi
 Mesh-indexed buffers are allocated on the first trial and reused. The initial coarse
 solve and error estimator still cover the mesh. The piece loop visits patch cells,
 incident faces, selected lines and any requested reference and region faces. Full
-retries and the optional whole-mesh check cost more than a local trial.
+retries and the default whole-mesh balance check also visit the entire mesh.
 
 ## Reproducing the synthetic check
 
@@ -237,7 +245,7 @@ trades some crest accuracy for fewer local solves in this example.
 
 The moving-front check starts from a partly wet valley at 103.9 ft with no rain.
 The west boundary release wets a dry cell. Both clocks exercise local and full
-retries with and without the additional exterior check. A separate one-cell
+retries with both balance modes. A separate one-cell
 case crosses the storage curve's 2 ft break. The default roundoff test takes two
 Newton updates and the volume option takes one. Both meet the interval closure limit.
 

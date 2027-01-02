@@ -588,7 +588,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let settings = &on.report["engine_report"]["dw_local_substep"];
     assert_eq!(settings["max_fraction"], 0.05);
     assert_eq!(settings["estimator"], "stage");
-    assert_eq!(settings["full_closure"], false);
+    assert_eq!(settings["full_closure"], true);
     assert_eq!(settings["convergence"], "roundoff");
     assert_eq!(on.report["engine_report"]["substep_steps"], 0);
     assert_eq!(on.report["engine_report"]["substep_seconds"], 0.0);
@@ -611,7 +611,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
             ("FAST_UNSTEADY_DW_LOCAL_M", "4"),
             (fraction, "1"),
             (estimator, "hydraulic"),
-            (full_closure, "1"),
+            (full_closure, "0"),
             (convergence, "roundoff"),
         ],
     );
@@ -624,7 +624,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let engine = &result.report["engine_report"];
     assert_eq!(engine["accuracy_tier"], "unqualified");
     let detail = &engine["dw_local_substep"];
-    assert_eq!(detail["full_closure"], true);
+    assert_eq!(detail["full_closure"], false);
     let phases = [
         "substep_forcing_seconds",
         "substep_assembly_seconds",
@@ -669,6 +669,7 @@ fn dw_local_substep_is_explicit_reported_and_fail_closed() {
     let engine = &result.report["engine_report"];
     assert_eq!(engine["dw_local_substep"]["tol_ft"], 0.003);
     assert_eq!(engine["dw_local_substep"]["convergence"], "volume");
+    assert_eq!(engine["dw_local_substep"]["full_closure"], true);
     assert!(engine["substep_steps"].as_u64().unwrap() > 0);
     assert!(engine["substep_seconds"].as_f64().unwrap() > 0.0);
     assert!(engine["widened_steps"].is_u64());

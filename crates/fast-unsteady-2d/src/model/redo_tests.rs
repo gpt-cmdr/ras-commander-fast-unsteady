@@ -667,8 +667,8 @@ pub(super) fn adaptive_valley(loss: bool) -> Model {
 
 #[cfg(feature = "faer")]
 #[test]
-fn substep_wetting_front_checks_patch_and_optional_exterior() {
-    assert!(!dw_substep::Config::default().full_closure);
+fn substep_wetting_front_checks_whole_mesh_and_patch_balance() {
+    assert!(dw_substep::Config::default().full_closure);
     for adaptive in [false, true] {
         for full_closure in [false, true] {
             let mut model = adaptive_valley(false);
@@ -811,11 +811,11 @@ fn substep_adaptive_whole_balance_with_curve_numbers_and_calibration() {
         let mut model = adaptive_valley(true);
         model.substep = Some(dw_substep::Config {
             max_fraction,
-            full_closure: true,
             ..Default::default()
         });
         let (reference, bits) = adaptive_bits(&model);
         super::regions::add_valley_region(&mut model);
+        model.substep.as_mut().unwrap().full_closure = true;
         let (out, observed) = adaptive_bits(&model);
         assert!(out.calibration_regions.is_some());
         for run in [&reference, &out] {
