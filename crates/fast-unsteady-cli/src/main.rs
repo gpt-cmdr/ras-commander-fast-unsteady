@@ -3892,6 +3892,14 @@ fn run_command(
                             "unrefined_coarse_balance_error_ft3": stats.unrefined_coarse_balance_error_ft3,
                             "unrefined_coarse_balance_abs_ft3": stats.unrefined_coarse_balance_abs_ft3,
                             "dropped_clusters": stats.dropped_clusters,
+                            "part_widened_retries": stats.part_widened_retries,
+                            "part_widened_recovered": stats.part_widened_recovered,
+                            "cut_hazard_counts": {
+                                "cell_wet_dry": stats.cut_hazard_counts.cell_wet_dry,
+                                "face_open_close": stats.cut_hazard_counts.face_open_close,
+                                "opposing_start_head": stats.cut_hazard_counts.opposing_start_head,
+                                "opposing_end_head": stats.cut_hazard_counts.opposing_end_head,
+                            },
                             "dropped_clusters_by_reason": {
                                 "budget": stats.dropped_clusters_by_reason.budget,
                                 "unsafe_border": stats.dropped_clusters_by_reason.unsafe_border,

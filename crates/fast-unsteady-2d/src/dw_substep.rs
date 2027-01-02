@@ -253,6 +253,9 @@ pub struct Stats {
     pub full_fallbacks: u64,
     pub dropped_clusters: u64,
     pub dropped_clusters_by_reason: DropCounts,
+    pub part_widened_retries: u64,
+    pub part_widened_recovered: u64,
+    pub cut_hazard_counts: CutHazardCounts,
     pub max_local_residual_ft: f64,
     pub coarse_steps: u64,
     pub coarse_outer_iterations: u64,
@@ -404,6 +407,11 @@ struct Region {
     marked: usize,
     widened: bool,
     admitted: u64,
+    // One representative per admitted raw cluster, even if buffers overlap.
+    seeds: Vec<usize>,
+    budget: usize,
+    lines: Vec<Vec<usize>>,
+    at_cell: HashMap<usize, Vec<usize>>,
     dropped: DropCounts,
 }
 
@@ -414,6 +422,114 @@ impl Region {
             cells: (0..n).collect(),
             ..Self::default()
         }
+    }
+}
+
+#[derive(Default)]
+struct Part {
+    cells: Vec<usize>,
+    admitted_clusters: u64,
+}
+
+impl Region {
+    /// Assign owners through interior faces and atomic lines. Keep the
+    /// selection order within each part so another part cannot perturb its
+    /// row order. Reuse the ring-depth buffer and the one mesh-wide mask.
+    fn parts(&self, mesh: &Mesh, owner: &mut [usize]) -> Vec<Part> {
+        let mut parts = Vec::new();
+        let mut lines = HashSet::new();
+        let mut stack = Vec::new();
+        owner.fill(0);
+        for &seed in &self.cells {
+            if owner[seed] != 0 {
+                continue;
+            }
+            parts.push(Part::default());
+            stack.push(seed);
+            while let Some(i) = stack.pop() {
+                if owner[i] != 0 {
+                    continue;
+                }
+                owner[i] = parts.len();
+                for entry in mesh.cell_faces(i) {
+                    let j = other(mesh, entry.face, i);
+                    if j < owner.len() && self.inside[j] && owner[j] == 0 {
+                        stack.push(j);
+                    }
+                }
+                if let Some(ids) = self.at_cell.get(&i) {
+                    for &line in ids {
+                        if lines.insert(line) {
+                            stack.extend_from_slice(&self.lines[line]);
+                        }
+                    }
+                }
+            }
+        }
+        for &i in &self.cells {
+            parts[owner[i] - 1].cells.push(i);
+        }
+        for &seed in &self.seeds {
+            parts[owner[seed] - 1].admitted_clusters += 1;
+        }
+        debug_assert_eq!(
+            parts.iter().map(|p| p.admitted_clusters).sum::<u64>(),
+            self.admitted
+        );
+        parts
+    }
+
+    /// Only the current part is in cells. The mask reserves every accepted
+    /// and pending part. Any failure discards the current part, including
+    /// provisional additions, before another part can use the workspace.
+    fn widen(
+        &mut self,
+        border: &Border<'_>,
+        offending: &[usize],
+        owner: &mut [usize],
+        blocked: &[bool],
+        free: usize,
+    ) -> bool {
+        let id = owner[self.cells[0]];
+        let initial = self.cells.len();
+        let mut queue = offending.to_vec();
+        let mut lines = HashSet::new();
+        let mesh = &border.area.mesh;
+        while let Some(i) = queue.pop() {
+            if owner[i] == id {
+                continue;
+            }
+            if self.cells.len() - initial >= free || blocked[i] || owner[i] != 0 {
+                return false;
+            }
+            // Even adjacency would couple two parts through an interior face.
+            for entry in mesh.cell_faces(i) {
+                let j = other(mesh, entry.face, i);
+                if j < owner.len() && owner[j] != 0 && owner[j] != id {
+                    return false;
+                }
+            }
+            owner[i] = id;
+            self.inside[i] = true;
+            self.cells.push(i);
+            if let Some(ids) = self.at_cell.get(&i) {
+                for &line in ids {
+                    if lines.insert(line) {
+                        queue.extend_from_slice(&self.lines[line]);
+                    }
+                }
+            }
+        }
+        // No further rings on this single retry. A newly exposed cut must
+        // already meet the same safety checks as the original selection.
+        let mut extra = VecDeque::new();
+        for &i in &self.cells[initial..] {
+            border.expand_unsafe_border(&self.inside, i, &mut extra);
+            if !extra.is_empty() {
+                return false;
+            }
+        }
+        self.cells.len() > initial
     }
 }
 
@@ -448,38 +564,92 @@ fn clusters(mesh: &Mesh, errors: &[f64], tol: f64, seen: &mut [bool]) -> Vec<(f6
     groups
 }
 
-/// Positive discharge runs from face cell a to b. Guard both endpoints:
-/// a coarse flow can already oppose the starting head, and a fine piece
-/// can reverse it temporarily even when the coarse endpoints look safe.
+/// A rejected piece may trip multiple guards, including at different faces.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct CutHazardCounts {
+    pub cell_wet_dry: u64,
+    pub face_open_close: u64,
+    pub opposing_start_head: u64,
+    pub opposing_end_head: u64,
+}
+
+#[derive(Default, Clone, Copy)]
+struct CutHazard(u8);
+
+impl CutHazard {
+    const CELL: u8 = 1;
+    const FACE: u8 = 2;
+    const START: u8 = 4;
+    const END: u8 = 8;
+
+    fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    fn record(self, counts: &mut CutHazardCounts) {
+        counts.cell_wet_dry += u64::from(self.0 & Self::CELL != 0);
+        counts.face_open_close += u64::from(self.0 & Self::FACE != 0);
+        counts.opposing_start_head += u64::from(self.0 & Self::START != 0);
+        counts.opposing_end_head += u64::from(self.0 & Self::END != 0);
+    }
+}
+
+/// Positive discharge runs from a to b. Only the two head tests depend
+/// on the transferred volume. An opening ridge matters even at zero Q.
 fn cut_hazard(
-    mesh: &Mesh,
+    area: &FlowArea,
     face: usize,
     start: &[f64],
     end: impl Fn(usize) -> f64,
     q: f64,
+    dt: f64,
     tolerance: f64,
-) -> bool {
+) -> CutHazard {
+    let mesh = &area.mesh;
     let [a, b] = mesh.faces[face].cells;
     let invert = f64::from(mesh.faces[face].minimum_elevation);
     let changes_wetness = |i: usize| {
         let bed = f64::from(mesh.cells[i].minimum_elevation);
         (start[i] > bed) != (end(i) > bed)
     };
+    let mut flags = 0;
+    if changes_wetness(a) || changes_wetness(b) {
+        flags |= CutHazard::CELL;
+    }
+    if (start[a].max(start[b]) > invert) != (end(a).max(end(b)) > invert) {
+        flags |= CutHazard::FACE;
+    }
     let opposing = |head: f64| (q > 0.0 && head < -tolerance) || (q < 0.0 && head > tolerance);
-    changes_wetness(a)
-        || changes_wetness(b)
-        || (start[a].max(start[b]) > invert) != (end(a).max(end(b)) > invert)
-        || opposing(start[a] - start[b])
-        || opposing(end(a) - end(b))
+    let before = opposing(start[a] - start[b]);
+    let after = opposing(end(a) - end(b));
+    if (before || after)
+        && (q * dt).abs()
+            > 0.01
+                * storage(area, a, start[a])
+                    .0
+                    .min(storage(area, b, start[b]).0)
+    {
+        if before {
+            flags |= CutHazard::START;
+        }
+        if after {
+            flags |= CutHazard::END;
+        }
+    }
+    CutHazard(flags)
 }
 
-struct Selection<'a> {
+struct Border<'a> {
     area: &'a FlowArea,
     stage_tolerance: f64,
     start: &'a [f64],
     coarse: &'a Step,
     dt: f64,
     config: Config,
+}
+
+struct Selection<'a> {
+    border: Border<'a>,
     budget: usize,
     errors: &'a [f64],
     lines: Vec<Vec<usize>>,
@@ -490,7 +660,7 @@ struct Selection<'a> {
     dropped: &'a mut [bool],
 }
 
-impl Selection<'_> {
+impl Border<'_> {
     // Sum outward faces before testing coverage. Two individually affordable
     // cuts on one cell can still overdraw that cell together.
     fn expand_unsafe_border(
@@ -512,7 +682,7 @@ impl Selection<'_> {
             }
             let unsafe_at = |exterior| {
                 cut_hazard(
-                    mesh,
+                    self.area,
                     entry.face,
                     self.start,
                     |cell| {
@@ -523,8 +693,10 @@ impl Selection<'_> {
                         }
                     },
                     self.coarse.discharge[entry.face],
+                    self.dt,
                     self.stage_tolerance,
                 )
+                .any()
             };
             // Also anticipate the frozen exterior seen by each fine piece.
             if unsafe_at(self.coarse.stage[j]) || unsafe_at(self.start[j]) {
@@ -549,17 +721,22 @@ impl Selection<'_> {
             }
         }
     }
+}
 
+impl Selection<'_> {
     /// Grow a candidate in place. Shared cells cost nothing. On rejection
     /// roll back exactly the additions and any increased buffer depths.
     fn admit(&mut self, region: &mut Region, seeds: &[usize]) -> Result<(), Rejection> {
-        let mesh = &self.area.mesh;
+        let mesh = &self.border.area.mesh;
         let checkpoint = region.cells.len();
         let mut check = checkpoint;
         let mut widened = false;
         let mut undo = Vec::new();
         let mut included = HashSet::new();
-        let mut queue: VecDeque<_> = seeds.iter().map(|&i| (i, self.config.rings)).collect();
+        let mut queue: VecDeque<_> = seeds
+            .iter()
+            .map(|&i| (i, self.border.config.rings))
+            .collect();
         loop {
             while let Some((i, mut rings)) = queue.pop_front() {
                 if i >= region.inside.len() {
@@ -567,8 +744,8 @@ impl Selection<'_> {
                 }
                 // A buffer that reaches another seed covers that whole
                 // connected component, never a fragment of a dropped one.
-                if self.errors[i] > self.config.tol_ft {
-                    rings = self.config.rings;
+                if self.errors[i] > self.border.config.tol_ft {
+                    rings = self.border.config.rings;
                 }
                 if self.depth[i] > rings {
                     continue;
@@ -598,7 +775,7 @@ impl Selection<'_> {
                                 continue;
                             }
                             for &j in &self.lines[line] {
-                                queue.push_back((j, self.config.rings));
+                                queue.push_back((j, self.border.config.rings));
                             }
                         }
                     }
@@ -616,7 +793,8 @@ impl Selection<'_> {
             while check < region.cells.len() {
                 let i = region.cells[check];
                 check += 1;
-                self.expand_unsafe_border(&region.inside, i, &mut queue);
+                self.border
+                    .expand_unsafe_border(&region.inside, i, &mut queue);
                 widened |= !queue.is_empty();
             }
             if queue.is_empty() {
@@ -680,12 +858,14 @@ impl Refiner<'_> {
         self.inside.resize(n, false);
         self.inside.fill(false);
         let mut selection = Selection {
-            area,
-            stage_tolerance: model.areas[0].step.stage_tolerance,
-            start,
-            coarse,
-            dt,
-            config: self.config,
+            border: Border {
+                area,
+                stage_tolerance: model.areas[0].step.stage_tolerance,
+                start,
+                coarse,
+                dt,
+                config: self.config,
+            },
             budget: (active as f64 * self.config.max_fraction).ceil() as usize,
             errors,
             lines: Vec::new(),
@@ -718,8 +898,12 @@ impl Refiner<'_> {
                 }
             } else {
                 region.admitted += 1;
+                region.seeds.push(seeds[0]);
             }
         }
+        region.budget = selection.budget;
+        region.lines = selection.lines;
+        region.at_cell = selection.at_cell;
         region
     }
 }
@@ -951,6 +1135,27 @@ impl<'a> Grid<'a> {
     }
 }
 
+enum Observer {
+    Line(usize, f64),
+    Perimeter(usize, f64),
+}
+
+/// Integrated changes to the two directions of flow. Netting first would
+/// lose a flow reversal on a calibration perimeter.
+#[derive(Default)]
+struct FaceDelta {
+    face: usize,
+    positive: f64,
+    negative: f64,
+}
+
+impl FaceDelta {
+    fn add(&mut self, fine: f64, coarse: f64, dt: f64) {
+        self.positive += (fine.max(0.0) - coarse.max(0.0)) * dt;
+        self.negative += ((-fine).max(0.0) - (-coarse).max(0.0)) * dt;
+    }
+}
+
 struct Trial<'a> {
     state: Step,
     reference: Vec<f64>,
@@ -966,13 +1171,36 @@ struct Trial<'a> {
     withdrawn: f64,
     max_depth_residual: (f64, i32),
     mass_error: f64,
+    observers: HashMap<usize, Vec<Observer>>,
+    deltas: Vec<FaceDelta>,
+    offending: Vec<usize>,
+    hazards: CutHazard,
     reference_volumes: Vec<f64>,
     perimeter: Option<Vec<[f64; 3]>>,
 }
 
 impl<'a> Trial<'a> {
-    fn new(run: &AreaRun<'a>) -> Result<Self, String> {
+    fn new(run: &AreaRun<'a>, model: &Model) -> Result<Self, String> {
         let n = run.geometry.mesh.physical_cell_count;
+        let mut observers = HashMap::<usize, Vec<Observer>>::new();
+        if let Some(regions) = &model.calibration {
+            for (face, i, sign) in regions.refinement_faces() {
+                observers
+                    .entry(face)
+                    .or_default()
+                    .push(Observer::Perimeter(i, sign));
+            }
+        }
+        if let Some(locations) = run.reference {
+            for (i, line) in locations.lines.iter().enumerate() {
+                for (face, sign) in line.signed_faces() {
+                    observers
+                        .entry(face)
+                        .or_default()
+                        .push(Observer::Line(i, sign));
+                }
+            }
+        }
         Ok(Self {
             state: Step {
                 stage: vec![0.0; n],
@@ -993,9 +1221,47 @@ impl<'a> Trial<'a> {
             withdrawn: 0.0,
             max_depth_residual: (0.0, -1),
             mass_error: 0.0,
+            observers,
+            deltas: Vec::new(),
+            offending: Vec::new(),
+            hazards: CutHazard::default(),
             reference_volumes: vec![0.0; run.reference.map_or(0, |r| r.lines.len())],
             perimeter: None,
         })
+    }
+
+    /// One coarse baseline for the interval plus deltas on accepted faces.
+    fn finish_outputs(&mut self, interval: &Interval<'_, '_>, deltas: &[FaceDelta]) {
+        let coarse = &interval.coarse.discharge;
+        let dt = interval.span.seconds;
+        if let Some(locations) = interval.run.reference {
+            self.reference_volumes.fill(0.0);
+            locations.accumulate_volumes(&mut self.reference_volumes, coarse, dt);
+        }
+        self.perimeter = interval.model.calibration.as_ref().map(|regions| {
+            let mut run = RegionRun::start(regions);
+            run.step_swe(coarse, (&[], &[]), dt);
+            run.totals()
+        });
+        for d in deltas {
+            for observer in &self.observers[&d.face] {
+                match *observer {
+                    Observer::Line(i, sign) => {
+                        self.reference_volumes[i] += sign * (d.positive - d.negative)
+                    }
+                    Observer::Perimeter(i, sign) => {
+                        let row = &mut self.perimeter.as_mut().unwrap()[i];
+                        let (inflow, outflow) = if sign > 0.0 {
+                            (d.negative, d.positive)
+                        } else {
+                            (d.positive, d.negative)
+                        };
+                        row[0] += inflow;
+                        row[1] += outflow;
+                    }
+                }
+            }
+        }
     }
 
     /// Read the fine flows on selected lines or the retained coarse
@@ -1037,7 +1303,6 @@ impl<'a> Trial<'a> {
         &mut self,
         interval: &Interval<'_, '_>,
         region: &Region,
-        cut: f64,
         exterior_rain: f64,
         full_closure: bool,
     ) -> Result<f64, String> {
@@ -1053,9 +1318,8 @@ impl<'a> Trial<'a> {
             self.book_lines(interval.model, Some(interval.coarse), dt);
             self.closure(interval, region, 0.0, true)
         } else {
-            // The patch ledger contains only fine sources and the
-            // prescribed cut transfers. Book the exterior after acceptance.
-            let error = self.closure(interval, region, cut, false)?;
+            // Each accepted part passed its own cut-inclusive check.
+            let error = self.mass_error;
             if region.cells.len() != region.inside.len() {
                 self.rain_volume += exterior_rain.max(0.0);
             }
@@ -1112,23 +1376,21 @@ struct Interval<'a, 'b> {
 impl<'a> Interval<'a, '_> {
     #[cfg(all(test, feature = "faer"))]
     fn trial(&self, region: &Region, m: usize) -> Result<Trial<'a>, Rejection> {
-        let mut trial = Trial::new(self.run)?;
+        let mut trial = Trial::new(self.run, self.model)?;
         let mut local = vec![0; self.run.state.stage.len()];
-        let rain = self.run.sources.iter().map(|q| q * self.span.seconds).sum();
         self.trial_into(
             region,
             m,
             &mut trial,
             &mut local,
             &mut Timer::new(),
-            (
-                rain,
-                Config {
-                    full_closure: true,
-                    ..Config::default()
-                },
-            ),
+            Config::default(),
         )?;
+        trial.mass_error = trial
+            .finish_balance(self, region, 0.0, true)
+            .map_err(Rejection::Closure)?;
+        let deltas = std::mem::take(&mut trial.deltas);
+        trial.finish_outputs(self, &deltas);
         Ok(trial)
     }
 
@@ -1139,7 +1401,7 @@ impl<'a> Interval<'a, '_> {
         trial: &mut Trial<'a>,
         local: &mut [usize],
         timer: &mut Timer,
-        (mut exterior_rain, config): (f64, Config),
+        config: Config,
     ) -> Result<(), Rejection> {
         timer.switch(Phase::Copy);
         let run = self.run;
@@ -1155,7 +1417,9 @@ impl<'a> Interval<'a, '_> {
         trial.outflow = 0.0;
         trial.withdrawn = 0.0;
         trial.rain_volume = 0.0;
-        trial.reference_volumes.fill(0.0);
+        trial.offending.clear();
+        trial.hazards = CutHazard::default();
+        trial.deltas.clear();
         trial
             .forcing
             .prepare_refinement(&run.forcing, &region.cells, &region.inside);
@@ -1164,9 +1428,6 @@ impl<'a> Interval<'a, '_> {
             trial.depths[i] = 0.0;
             trial.excess[i] = 0.0;
             trial.rates[i] = 0.0;
-            if !config.full_closure {
-                exterior_rain -= run.sources[i] * self.span.seconds;
-            }
         }
         // The exterior endpoint of a cut is held at z^n. Cuts also supply
         // previous flow to withdrawal limits. All other incident flows are
@@ -1177,15 +1438,6 @@ impl<'a> Interval<'a, '_> {
                     trial.state.stage[i] = run.state.stage[i];
                     trial.state.discharge[f] = self.coarse.discharge[f];
                 }
-            }
-        }
-        let mut regions = self.model.calibration.as_ref().map(RegionRun::start);
-        if let Some(regions) = &regions {
-            regions.seed_refinement(&self.coarse.discharge, &mut trial.state.discharge);
-        }
-        if let Some(locations) = run.reference {
-            for f in locations.lines.iter().flat_map(|line| line.face_indices()) {
-                trial.state.discharge[f] = self.coarse.discharge[f];
             }
         }
         let precipitation = self.model.rain_for_area(0);
@@ -1211,6 +1463,17 @@ impl<'a> Interval<'a, '_> {
             local,
             timer,
         )?;
+        // The compact edges contain each solved face once and no cut.
+        if !trial.observers.is_empty() {
+            for edge in &grid.edges {
+                if trial.observers.contains_key(&edge.face) {
+                    trial.deltas.push(FaceDelta {
+                        face: edge.face,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         let [start_hours, end_hours] = self.rain_hours;
         let mut begin = start_hours;
         for k in 1..=m {
@@ -1273,39 +1536,250 @@ impl<'a> Interval<'a, '_> {
             for &face in &grid.cut_faces {
                 // Exterior endpoints were seeded at the start stage and
                 // are never updated by the compact solve.
-                if cut_hazard(
-                    &area.mesh,
+                let hazard = cut_hazard(
+                    area,
                     face,
                     &run.state.stage,
                     |i| trial.state.stage[i],
                     self.coarse.discharge[face],
+                    dt,
                     controls.stage_tolerance,
-                ) {
-                    return Err(Rejection::FrontAtCut);
+                );
+                if hazard.any() {
+                    trial.hazards.0 |= hazard.0;
+                    let [a, b] = area.mesh.faces[face].cells;
+                    trial.offending.push(if region.inside[a] { b } else { a });
                 }
             }
+            if trial.hazards.any() {
+                return Err(Rejection::FrontAtCut);
+            }
             trial.book_lines(self.model, None, dt);
-            if let Some(locations) = run.reference {
-                locations.accumulate_volumes(
-                    &mut trial.reference_volumes,
-                    &trial.state.discharge,
+            for delta in &mut trial.deltas {
+                delta.add(
+                    trial.state.discharge[delta.face],
+                    self.coarse.discharge[delta.face],
                     dt,
                 );
-            }
-            if let Some(regions) = &mut regions {
-                // As in the direct flux tally, the solved face flows are
-                // authoritative. Cut and exterior faces keep their coarse Q.
-                regions.step_swe(&trial.state.discharge, (&[], &[]), dt);
             }
             trial.forcing.accept_flow_stages();
         }
         let cut = grid.border.iter().sum::<f64>() * m as f64;
-        trial.mass_error = trial
-            .finish_balance(self, region, cut, exterior_rain, config.full_closure)
-            .map_err(Rejection::Closure)?;
+        // No other part's residual or storage scale can mask this one.
+        // A full-grid safety retry has no cut and is checked once at the end.
+        trial.mass_error = if config.full_closure && region.cells.len() == region.inside.len() {
+            0.0
+        } else {
+            trial
+                .closure(self, region, cut, false)
+                .map_err(Rejection::Closure)?
+        };
         trial.max_depth_residual = grid.max_depth_residual;
-        trial.perimeter = regions.map(|r| r.totals());
         Ok(())
+    }
+}
+
+type PartLoss<'a> = (std::ops::Range<usize>, PatchLoss<'a>);
+
+/// The large cell and face arrays remain in Trial. Only data that a later
+/// solve resets, and the accepted rows, need staging until whole closure.
+#[derive(Default)]
+struct Accepted<'a> {
+    cells: Vec<usize>,
+    admitted_clusters: u64,
+    recovered: u64,
+    losses: Vec<PartLoss<'a>>,
+    forcing: crate::forcing::AcceptedForcing,
+    rain: Option<PatchRain>,
+    deltas: Vec<FaceDelta>,
+    iterations: usize,
+    maximum_volume_residual: f64,
+    max_depth_residual: (f64, i32),
+    inflow: f64,
+    outflow: f64,
+    rain_volume: f64,
+    withdrawn: f64,
+    mass_error: f64,
+}
+
+impl<'a> Accepted<'a> {
+    fn collect(&mut self, trial: &mut Trial<'a>, cells: &[usize], clusters: u64, retried: bool) {
+        let start = self.cells.len();
+        self.cells.extend_from_slice(cells);
+        self.admitted_clusters += clusters;
+        self.recovered += u64::from(retried);
+        if let Some(loss) = trial.loss.take() {
+            self.losses.push((start..self.cells.len(), loss));
+        }
+        if self.rain.is_none() {
+            self.rain = trial.rain.take();
+        }
+        trial.forcing.save_part(&mut self.forcing);
+        self.deltas.append(&mut trial.deltas);
+        self.iterations += trial.state.iterations;
+        self.maximum_volume_residual = self
+            .maximum_volume_residual
+            .max(trial.state.maximum_volume_residual);
+        if start == 0 || trial.max_depth_residual.0 > self.max_depth_residual.0 {
+            self.max_depth_residual = trial.max_depth_residual;
+        }
+        self.inflow += trial.inflow;
+        self.outflow += trial.outflow;
+        self.withdrawn += trial.withdrawn;
+        self.rain_volume += trial.rain_volume;
+        self.mass_error += trial.mass_error;
+    }
+}
+
+struct Attempts<'s, 'a> {
+    trial: &'s mut Trial<'a>,
+    local: &'s mut [usize],
+    timer: &'s mut Timer,
+    stats: &'s mut Stats,
+    config: Config,
+}
+
+impl<'a> Attempts<'_, 'a> {
+    fn local_parts(
+        &mut self,
+        interval: &Interval<'a, '_>,
+        region: &mut Region,
+        owner: &mut [usize],
+        blocked: &mut [bool],
+        mut exterior_rain: f64,
+    ) -> Option<Vec<PartLoss<'a>>> {
+        let border = Border {
+            area: interval.run.geometry,
+            start: &interval.run.state.stage,
+            stage_tolerance: interval.run.controls.stage_tolerance,
+            coarse: interval.coarse,
+            dt: interval.span.seconds,
+            config: self.config,
+        };
+        let mut free = region.budget - region.cells.len();
+        let mut accepted = Accepted::default();
+        for part in region.parts(&border.area.mesh, owner) {
+            region.cells = part.cells;
+            let original = region.cells.len();
+            let mut retried = false;
+            loop {
+                let result = interval.trial_into(
+                    region,
+                    self.config.count,
+                    self.trial,
+                    self.local,
+                    self.timer,
+                    self.config,
+                );
+                let Err(reason) = result else {
+                    free -= region.cells.len() - original;
+                    accepted.collect(self.trial, &region.cells, part.admitted_clusters, retried);
+                    break;
+                };
+                self.stats.fine_substep_solves_discarded += self.trial.state.iterations as u64;
+                if matches!(reason, Rejection::FrontAtCut) {
+                    self.trial.hazards.record(&mut self.stats.cut_hazard_counts);
+                    if !retried
+                        && region.widen(&border, &self.trial.offending, owner, blocked, free)
+                    {
+                        self.stats.part_widened_retries += 1;
+                        retried = true;
+                        continue;
+                    }
+                }
+                self.stats
+                    .dropped_clusters_by_reason
+                    .add(reason, part.admitted_clusters);
+                free += original;
+                for (row, &i) in region.cells.iter().enumerate() {
+                    region.inside[i] = false;
+                    owner[i] = 0;
+                    // Keep the original rejected patch coarse. A provisional
+                    // widening has no claim on its unused neighbors.
+                    if row < original {
+                        blocked[i] = true;
+                    }
+                }
+                break;
+            }
+        }
+        if accepted.cells.is_empty() {
+            return None;
+        }
+        region.cells = accepted.cells;
+        let trial = &mut self.trial;
+        trial.forcing.restore_parts(accepted.forcing);
+        trial.rain = accepted.rain;
+        trial.state.iterations = accepted.iterations;
+        trial.state.maximum_volume_residual = accepted.maximum_volume_residual;
+        trial.max_depth_residual = accepted.max_depth_residual;
+        trial.inflow = accepted.inflow;
+        trial.outflow = accepted.outflow;
+        trial.withdrawn = accepted.withdrawn;
+        trial.rain_volume = accepted.rain_volume;
+        trial.mass_error = accepted.mass_error;
+        if !self.config.full_closure {
+            for &i in &region.cells {
+                exterior_rain -= interval.run.sources[i] * interval.span.seconds;
+            }
+        }
+        match trial.finish_balance(interval, region, exterior_rain, self.config.full_closure) {
+            Ok(error) => trial.mass_error = error,
+            Err(error) => {
+                self.stats.fine_substep_solves_discarded += accepted.iterations as u64;
+                self.stats
+                    .dropped_clusters_by_reason
+                    .add(Rejection::Closure(error), accepted.admitted_clusters);
+                return None;
+            }
+        }
+        trial.finish_outputs(interval, &accepted.deltas);
+        self.stats.part_widened_recovered += accepted.recovered;
+        Some(accepted.losses)
+    }
+
+    /// A marked, unconverged coarse piece cannot supply any frozen cuts.
+    fn full_retry(
+        &mut self,
+        interval: &Interval<'a, '_>,
+        region: &Region,
+    ) -> Result<usize, String> {
+        let mut count = self.config.count;
+        loop {
+            let result = interval
+                .trial_into(
+                    region,
+                    count,
+                    self.trial,
+                    self.local,
+                    self.timer,
+                    self.config,
+                )
+                .and_then(|()| {
+                    self.trial
+                        .finish_balance(interval, region, 0.0, self.config.full_closure)
+                        .map_err(Rejection::Closure)
+                });
+            match result {
+                Ok(error) => {
+                    self.trial.mass_error = error;
+                    let deltas = std::mem::take(&mut self.trial.deltas);
+                    self.trial.finish_outputs(interval, &deltas);
+                    self.trial.deltas = deltas;
+                    return Ok(count);
+                }
+                Err(reason) => {
+                    self.stats.fine_substep_solves_discarded += self.trial.state.iterations as u64;
+                    if count >= self.config.count << crate::pieces::REDO_HALVINGS {
+                        return Err(format!(
+                            "{KEY}: full mesh failed in {count} pieces at {} s: {reason}",
+                            interval.span.end
+                        ));
+                    }
+                    count *= 2;
+                }
+            }
+        }
     }
 }
 
@@ -1386,10 +1860,11 @@ impl<'a> Refiner<'a> {
         stats.dropped_clusters = stats.dropped_clusters_by_reason.total();
         let refined = !region.cells.is_empty();
         if refined {
+            let mut totals = *stats;
             let mut timer = Timer::new();
             self.local.resize(n, 0);
             if self.scratch.is_none() {
-                self.scratch = Some(Trial::new(run)?);
+                self.scratch = Some(Trial::new(run, model)?);
             }
             let trial = self.scratch.as_mut().unwrap();
             let interval = Interval {
@@ -1400,51 +1875,46 @@ impl<'a> Refiner<'a> {
                 rain_hours,
                 rain,
             };
-            let mut count = self.config.count;
-            let mut discarded = 0;
-            // A failed local attempt owns all its scratch. A converged
-            // coarse solve remains valid, so discard that attempt intact.
-            // Only an unconverged coarse solve requires a whole-grid retry.
-            loop {
-                match interval.trial_into(
-                    &region,
-                    count,
-                    trial,
-                    &mut self.local,
-                    &mut timer,
-                    (coarse_rain, self.config),
-                ) {
-                    Ok(()) => break,
-                    Err(reason) => {
-                        discarded += trial.state.iterations as u64;
-                        if converged {
-                            let stats = run.output.substep.get_or_insert_default();
-                            stats.fine_substep_solves_discarded += discarded;
-                            stats
-                                .dropped_clusters_by_reason
-                                .add(reason, region.admitted);
-                            stats.dropped_clusters = stats.dropped_clusters_by_reason.total();
-                            timer.finish(stats);
-                            self.inside = region.inside;
-                            self.rates = std::mem::replace(&mut self.previous_rate, rates);
-                            return Ok(false);
-                        }
-                        if count >= self.config.count << crate::pieces::REDO_HALVINGS {
-                            return Err(format!(
-                                "{KEY}: full mesh failed in {count} pieces at {} s: {reason}",
-                                span.end
-                            ));
-                        }
-                        count *= 2;
-                    }
-                }
-            }
+            let mut attempts = Attempts {
+                trial,
+                local: &mut self.local,
+                timer: &mut timer,
+                stats: &mut totals,
+                config: self.config,
+            };
+            let (count, losses) = if converged {
+                (
+                    self.config.count,
+                    attempts.local_parts(
+                        &interval,
+                        &mut region,
+                        &mut self.depth,
+                        &mut self.dropped,
+                        coarse_rain,
+                    ),
+                )
+            } else {
+                let count = attempts.full_retry(&interval, &region)?;
+                let losses = trial
+                    .loss
+                    .take()
+                    .map(|loss| (0..n, loss))
+                    .into_iter()
+                    .collect();
+                (count, Some(losses))
+            };
+            totals.dropped_clusters = totals.dropped_clusters_by_reason.total();
+            let stats = run.output.substep.insert(totals);
+            let Some(losses) = losses else {
+                timer.finish(stats);
+                self.inside = region.inside;
+                self.rates = std::mem::replace(&mut self.previous_rate, rates);
+                return Ok(false);
+            };
             for &i in &region.cells {
                 rates[i] = rate(i, trial.state.stage[i], trial.excess[i]);
             }
-            let stats = run.output.substep.get_or_insert_default();
             stats.steps += 1;
-            stats.fine_substep_solves_discarded += discarded;
             stats.fine_substep_solves += trial.state.iterations as u64;
             stats.max_local_residual_ft =
                 stats.max_local_residual_ft.max(trial.max_depth_residual.0);
@@ -1464,8 +1934,10 @@ impl<'a> Refiner<'a> {
                     rain.step[i] = trial.depths[i];
                 }
             }
-            if let Some((loss, fine)) = run.loss.as_mut().zip(trial.loss.as_ref()) {
-                loss.stage_refinement(fine, &region.cells);
+            if let Some(loss) = run.loss.as_mut() {
+                for (range, fine) in losses {
+                    loss.stage_refinement(&fine, &region.cells[range]);
+                }
             }
             for &i in &region.cells {
                 coarse.stage[i] = trial.state.stage[i];
@@ -1582,7 +2054,7 @@ mod tests {
     }
 
     #[test]
-    fn substep_whole_balance_uses_one_check_and_mesh_order_rain() {
+    fn substep_whole_balance_uses_mesh_order_rain_after_patch_checks() {
         let model = valley("30SEC", true);
         let mut run = model
             .start_area(0, 1, crate::dw::faer_solver(), true, None, None)
@@ -1613,7 +2085,7 @@ mod tests {
             rain_hours: [0.0; 2],
             rain: None,
         };
-        let mut trial = Trial::new(&run).unwrap();
+        let mut trial = Trial::new(&run, &model).unwrap();
         trial.state.stage[cell] = coarse.stage[cell];
         // Unchanged storage with a small residual passes only at mesh scale.
         trial.rain_volume = 1e-5;
@@ -1626,13 +2098,9 @@ mod tests {
         }
         let exterior = run.sources.iter().map(|q| q * dt).sum::<f64>() - run.sources[cell] * dt;
         assert_ne!(expected, trial.rain_volume + exterior);
-        assert!(
-            trial
-                .finish_balance(&interval, &region, 0.0, exterior, false)
-                .is_err()
-        );
+        assert!(trial.closure(&interval, &region, 0.0, false).is_err());
         let error = trial
-            .finish_balance(&interval, &region, 0.0, exterior, true)
+            .finish_balance(&interval, &region, exterior, true)
             .unwrap();
         assert_eq!(trial.rain_volume.to_bits(), expected.to_bits());
         assert_eq!(error.to_bits(), expected.to_bits());
@@ -1749,28 +2217,10 @@ mod tests {
             refiner.previous_rate[west + 1] += 0.02 / span.seconds;
             refiner.previous_rate[west + 2] += 0.015 / span.seconds;
             let region = refiner.select(&model, &run.state.stage, &coarse, span.seconds, &rates);
-            if seconds == 1.0 {
-                // The west patch no longer fits after the head check. The
-                // east patch fits but hits a cut hazard during a fine piece.
-                assert!(!region.inside[west + 1] && region.inside[east]);
-                assert_eq!(
-                    (region.marked, region.admitted, region.dropped.unsafe_border),
-                    (3, 1, 1)
-                );
-                assert!(
-                    !refiner
-                        .refine(&model, &mut run, &mut coarse, span, [0.0; 2], None)
-                        .unwrap()
-                );
-                let stats = run.output.substep.unwrap();
-                assert_eq!(stats.dropped_clusters_by_reason.unsafe_border, 1);
-                assert_eq!(stats.dropped_clusters_by_reason.front_at_cut, 1);
-                assert_eq!(stats.dropped_clusters, 2);
-                assert_eq!(stats.fine_substep_solves, 0);
-                assert!(stats.fine_substep_solves_discarded > 0);
-                assert_eq!((coarse.stage, coarse.discharge), (stage, discharge));
-                continue;
-            }
+            // A one-second step has small opposing heads below the
+            // volume threshold. It should keep the same priority and
+            // complete line as the shorter step.
+            assert_eq!(region.dropped.budget, 1);
             assert_eq!(
                 (region.marked, region.admitted, region.dropped.total()),
                 (3, 1, 1)
@@ -1916,6 +2366,226 @@ mod tests {
         assert_eq!(stats.unrefined_coarse_balance_abs_ft3, 10.0);
     }
 
+    // A 9-cell patch around the release and a 13-cell inland diamond.
+    // A frozen inlet on the latter raises a wet cell above a low ridge.
+    fn two_patches(
+        ridge_rate: f64,
+        budget: usize,
+        full_closure: bool,
+        ridges: usize,
+    ) -> (Stats, Vec<u64>) {
+        let mut model = valley("30SEC", true);
+        model.precipitation = None;
+        let west = 12 * 30;
+        let seed = west + 20;
+        let mesh = model.geometry.areas[0].edit().0;
+        let n = mesh.physical_cell_count;
+        let mut inlets = Vec::new();
+        for i in seed + 2..seed + 2 + ridges {
+            let edge = mesh
+                .cell_faces(i)
+                .iter()
+                .find(|e| other(mesh, e.face, i) == i + 1)
+                .unwrap();
+            let (face, sign) = (edge.face, f64::from(edge.orientation));
+            mesh.faces[face].minimum_elevation = 108.001;
+            inlets.push((face, sign));
+        }
+        let release = model.boundaries[0][0].faces[0].index;
+        let outward = f64::from(mesh.boundary_cell(release).unwrap().1);
+        // This line spans both parts. The retained inlet contributes 600
+        // cubic feet when dropped, while the clean release supplies 3600.
+        model.reference_locations = vec![crate::reference_output::Locations::synthetic(
+            "Both patches",
+            &[(release, -outward), (inlets[0].0, -inlets[0].1)],
+            &[],
+        )];
+        crate::model::regions::add_valley_region(&mut model);
+        let mut run = model
+            .start_area(0, 2, crate::dw::faer_solver(), true, None, None)
+            .unwrap();
+        run.state.stage.fill(108.0);
+        run.controls.volume_tolerance = 1e-5;
+        let mut coarse = run.advance(30.0, 30.0, None, &[]).unwrap();
+        // Isolate the incident Neumann volume and keep both coarse endpoints
+        // on the same side of the invert. Only the fine piece opens it.
+        coarse.stage.fill(108.0);
+        coarse.discharge.fill(0.0);
+        for (face, sign) in inlets {
+            coarse.discharge[face] = -20.0 * sign;
+        }
+        let mut refiner = Refiner::new(Config {
+            max_fraction: (budget as f64 - 0.5) / n as f64,
+            full_closure,
+            ..Config::default()
+        });
+        refiner.previous_rate = vec![0.0; n];
+        refiner.previous_rate[west] = 0.01;
+        refiner.previous_rate[seed] = ridge_rate;
+        let refined = refiner
+            .refine(&model, &mut run, &mut coarse, span(), [0.0; 2], None)
+            .unwrap();
+        let stats = run.output.substep.unwrap();
+        assert!(
+            refined,
+            "clean release patch discarded: {:?}",
+            stats.dropped_clusters_by_reason
+        );
+        assert!(coarse.stage[west] > 108.0);
+        assert_eq!(run.volume.flux_in, 3600.0);
+        let mut values = coarse.stage;
+        values.extend(coarse.discharge);
+        values.extend([
+            run.volume.flux_in,
+            run.volume.flux_out,
+            run.volume.withdrawn,
+            run.volume.source_volume,
+            stats.mass_closure_ft3,
+        ]);
+        let perimeter = refiner.perimeter.unwrap();
+        assert_eq!(perimeter, [[3600.0, 0.0, 0.0]]);
+        values.extend(perimeter.into_iter().flatten());
+        let reference = &refiner.scratch.unwrap().reference_volumes;
+        if stats.part_widened_recovered == 0 {
+            assert_eq!(reference, &[4200.0]);
+        } else {
+            // Once the ridge is interior the frozen inlet disappears.
+            assert_eq!(reference, &[3600.0]);
+        }
+        values.extend(reference);
+        (stats, values.into_iter().map(f64::to_bits).collect())
+    }
+
+    #[test]
+    fn substep_bad_cut_preserves_an_independent_release_bit_for_bit() {
+        for full in [false, true] {
+            for (budget, ridges, retries) in [(22, 1, 0), (24, 2, 1)] {
+                let (_, solo) = two_patches(0.0, budget, full, ridges);
+                // Try the failing part both before and after the clean one.
+                for rate in [0.02, 0.005] {
+                    let (stats, both) = two_patches(rate, budget, full, ridges);
+                    assert_eq!(stats.dropped_clusters_by_reason.front_at_cut, 1);
+                    assert_eq!(stats.dropped_clusters, 1);
+                    assert_eq!(stats.part_widened_retries, retries);
+                    assert_eq!(stats.cut_hazard_counts.face_open_close, 1 + retries);
+                    assert_eq!(stats.part_widened_recovered, 0);
+                    assert_eq!(solo, both);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn substep_one_widening_recovers_only_the_offending_part() {
+        for full in [false, true] {
+            let (stats, _) = two_patches(0.02, 23, full, 1);
+            assert_eq!(stats.part_widened_retries, 1);
+            assert_eq!(stats.part_widened_recovered, 1);
+            assert_eq!(stats.dropped_clusters, 0);
+            assert_eq!(stats.cut_hazard_counts.face_open_close, 1);
+            assert_eq!(stats.fraction_max, 23.0 / 720.0);
+            assert!(stats.fine_substep_solves_discarded > 0);
+        }
+    }
+
+    #[test]
+    fn substep_distant_marks_on_one_boundary_line_form_one_atomic_part() {
+        let mut model = valley("30SEC", true);
+        let mesh = &model.geometry.areas[0].mesh;
+        let n = mesh.physical_cell_count;
+        let first = 12 * 30;
+        let second = 20 * 30;
+        let face = mesh
+            .cell_faces(second)
+            .iter()
+            .find(|e| mesh.boundary_cell(e.face).is_some())
+            .unwrap()
+            .face;
+        model.boundaries[0][0]
+            .faces
+            .push(crate::boundary::BoundaryFace {
+                index: face,
+                fraction: 1.0,
+            });
+        let coarse = Step {
+            stage: vec![108.0; n],
+            discharge: vec![0.0; mesh.faces.len()],
+            iterations: 1,
+            maximum_volume_residual: 0.0,
+        };
+        let mut rates = vec![0.0; n];
+        rates[first] = 0.01;
+        rates[second] = 0.02;
+        let mut refiner = Refiner::new(Config::default());
+        refiner.previous_rate = vec![0.0; n];
+        let region = refiner.select(&model, &coarse.stage, &coarse, 30.0, &rates);
+        let parts = region.parts(mesh, &mut refiner.depth);
+        assert_eq!((region.admitted, parts.len()), (2, 1));
+        assert_eq!(parts[0].admitted_clusters, 2);
+        assert!(parts[0].cells.contains(&first) && parts[0].cells.contains(&second));
+        assert!(!region.inside[16 * 30]);
+    }
+
+    #[test]
+    fn substep_widening_requires_clear_neighbors_and_complete_new_lines() {
+        let mut model = valley("30SEC", true);
+        let mesh = &model.geometry.areas[0].mesh;
+        let n = mesh.physical_cell_count;
+        let near = 12 * 30;
+        let far = 20 * 30;
+        let face = mesh
+            .cell_faces(far)
+            .iter()
+            .find(|e| mesh.boundary_cell(e.face).is_some())
+            .unwrap()
+            .face;
+        model.boundaries[0][0]
+            .faces
+            .push(crate::boundary::BoundaryFace {
+                index: face,
+                fraction: 1.0,
+            });
+        let coarse = Step {
+            stage: vec![108.0; n],
+            discharge: vec![0.0; mesh.faces.len()],
+            iterations: 1,
+            maximum_volume_residual: 0.0,
+        };
+        let config = Config {
+            max_fraction: 0.5,
+            ..Default::default()
+        };
+        let border = Border {
+            area: &model.geometry.areas[0],
+            start: &coarse.stage,
+            stage_tolerance: model.areas[0].step.stage_tolerance,
+            coarse: &coarse,
+            dt: 30.0,
+            config,
+        };
+        let mut rates = vec![0.0; n];
+        rates[near + 3] = 0.02;
+        rates[near + 9] = 0.01;
+        let mut refiner = Refiner::new(config);
+        refiner.previous_rate = vec![0.0; n];
+        let mut region = refiner.select(&model, &coarse.stage, &coarse, 30.0, &rates);
+        let parts = region.parts(mesh, &mut refiner.depth);
+        assert_eq!(parts.len(), 2);
+        region.cells = parts[0].cells.clone();
+        // The one unused column would make the two parts share a face.
+        assert!(!region.widen(
+            &border,
+            &[near + 6],
+            &mut refiner.depth,
+            &refiner.dropped,
+            10
+        ));
+        assert!(!region.inside[near + 6]);
+        assert!(region.widen(&border, &[near], &mut refiner.depth, &refiner.dropped, 2));
+        assert!(region.inside[near] && region.inside[far]);
+        assert_eq!(region.cells.len(), parts[0].cells.len() + 2);
+    }
+
     #[test]
     fn substep_wet_cut_widens_for_crest_crossings_and_opposing_heads() {
         let mut model = valley("30SEC", true);
@@ -1968,32 +2638,51 @@ mod tests {
         }
         // Use an open face for the reversal checks, in both orientations.
         model.geometry.areas[0].edit().0.faces[f].minimum_elevation = 107.0;
-        let mesh = &model.geometry.areas[0].mesh;
-        for q in [-1.0, 1.0] {
+        let area = &model.geometry.areas[0];
+        for sign in [-1.0, 1.0] {
             let mut start = vec![108.0; n];
-            start[a] += q * tol * 2.0;
-            let hazard = |opposite: f64| {
+            start[a] += sign * tol * 2.0;
+            let q = sign
+                * 0.02
+                * storage(area, a, start[a])
+                    .0
+                    .min(storage(area, b, start[b]).0)
+                / 30.0;
+            let hazard = |opposite: f64, discharge| {
                 cut_hazard(
-                    mesh,
+                    area,
                     f,
                     &start,
                     |cell| {
                         if cell == a {
-                            108.0 - q * opposite
+                            108.0 - sign * opposite
                         } else {
                             108.0
                         }
                     },
-                    q,
+                    discharge,
+                    30.0,
                     tol,
                 )
             };
-            assert!(!hazard(0.5 * tol));
-            assert!(hazard(2.0 * tol));
-            let patch = select(&model, start[a], 108.0 - q * 2.0 * tol, q, 0.5);
+            assert!(!hazard(0.5 * tol, q).any());
+            assert!(!hazard(2.0 * tol, sign * 1e-12).any());
+            assert!(!hazard(2.0 * tol, 0.49 * q).any());
+            let mut counts = CutHazardCounts::default();
+            hazard(2.0 * tol, q).record(&mut counts);
+            assert_eq!(
+                (counts.opposing_start_head, counts.opposing_end_head),
+                (0, 1)
+            );
+            hazard(-2.0 * tol, -q).record(&mut counts);
+            assert_eq!(
+                (counts.opposing_start_head, counts.opposing_end_head),
+                (1, 2)
+            );
+            let patch = select(&model, start[a], 108.0 - sign * 2.0 * tol, q, 0.5);
             assert!(patch.widened && patch.inside[j]);
             assert_eq!(
-                select(&model, start[a], 108.0 - q * 2.0 * tol, q, cap)
+                select(&model, start[a], 108.0 - sign * 2.0 * tol, q, cap)
                     .dropped
                     .unsafe_border,
                 1
@@ -2035,7 +2724,7 @@ mod tests {
             if !overtopping {
                 run.state.stage[i] += 0.001;
                 coarse.stage[i] = run.state.stage[i];
-                coarse.discharge[f] = 10.0 * sign;
+                coarse.discharge[f] = 200.0 * sign;
             }
             let mut region = Region {
                 cells: vec![i],
@@ -2185,8 +2874,19 @@ mod tests {
                 .zip(&run.state.stage)
                 .map(|(b, a)| (b - a) / span.seconds)
                 .collect();
+            if !fail_solve {
+                // Exercise a second independent storm history and undo both
+                // provisional commits when the combined ledger is invalid.
+                refiner.previous_rate[12 * 30 + 25] += 0.02;
+            }
             let region = refiner.select(&model, &run.state.stage, &coarse, span.seconds, &rates);
             assert!(!region.cells.is_empty() && region.cells.len() < n);
+            if !fail_solve {
+                assert_eq!(
+                    region.parts(&run.geometry.mesh, &mut refiner.depth).len(),
+                    2
+                );
+            }
             let exterior = region.inside.iter().position(|&inside| !inside).unwrap();
             if fail_closure {
                 // The local trial routes every piece and then fails its final
@@ -2280,6 +2980,7 @@ mod tests {
                 assert_eq!(stats.max_local_residual_ft, 0.0);
                 assert!(stats.dropped_clusters > 0);
                 let drops = stats.dropped_clusters_by_reason;
+                assert_eq!(stats.dropped_clusters, region.admitted);
                 assert_eq!(drops.closure > 0, fail_closure);
                 assert_eq!(drops.failed_solve > 0, fail_solve);
                 assert!(refiner.perimeter.is_none());

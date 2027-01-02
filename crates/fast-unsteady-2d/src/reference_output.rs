@@ -422,6 +422,10 @@ fn read_lines(
 }
 
 impl Line {
+    pub(crate) fn signed_faces(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.faces.iter().map(|f| (f.index, f.direction))
+    }
+
     pub fn face_indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.faces.iter().map(|face| face.index)
     }

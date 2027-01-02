@@ -540,6 +540,19 @@ fn solves_at_once_do_not_share_a_record() {
 
 fn check_substep_balance(engine: &serde_json::Value, output: &Path) {
     let stats = &engine["dw_local_substep"];
+    let hazards = &stats["cut_hazard_counts"];
+    for key in [
+        "cell_wet_dry",
+        "face_open_close",
+        "opposing_start_head",
+        "opposing_end_head",
+    ] {
+        assert!(hazards[key].is_u64(), "{key}");
+    }
+    assert!(
+        stats["part_widened_recovered"].as_u64().unwrap()
+            <= stats["part_widened_retries"].as_u64().unwrap()
+    );
     let reasons = &stats["dropped_clusters_by_reason"];
     let dropped: u64 = [
         "budget",

@@ -78,6 +78,16 @@ impl Region {
 }
 
 impl CalibrationRegions {
+    /// Perimeter membership and signed outward orientation for local flux deltas.
+    pub(super) fn refinement_faces(&self) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
+        self.regions.iter().enumerate().flat_map(|(i, region)| {
+            region
+                .faces
+                .iter()
+                .map(move |&(face, sign)| (face, i, sign))
+        })
+    }
+
     /// Read the regions of the land-cover group; `None` when the plan has none.
     ///
     /// A region with a blank area name and no cells or faces is left out: HEC-RAS 7.0.2 writes no
@@ -340,14 +350,6 @@ pub(crate) struct RegionRun<'a> {
 }
 
 impl<'a> RegionRun<'a> {
-    pub(super) fn seed_refinement(&self, coarse: &[f64], scratch: &mut [f64]) {
-        for region in &self.geometry.regions {
-            for &(face, _) in &region.faces {
-                scratch[face] = coarse[face];
-            }
-        }
-    }
-
     /// Start the tally, and the engines' tracking of the stage of their last cell-volume
     /// evaluation, at the initial state of the runs.
     ///

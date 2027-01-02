@@ -33,7 +33,7 @@ impl InitialFaces {
 use crate::structure_velocity::connection_velocity;
 use blocks::FaceBlocks;
 use rayon::ThreadPool;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 // Convert each roughness table knot from SI to the engine's English hydraulic units.
@@ -76,6 +76,19 @@ struct PatchFaces {
     faces: Vec<usize>,
     boundary: Vec<u32>,
     lines: Vec<usize>,
+    // Every selected line is atomic, so one representative cell suffices.
+    lines_at: HashMap<usize, Vec<usize>>,
+}
+
+/// Parts have disjoint solved cells and faces. The next trial can still
+/// reseed a neighboring cut normal and will clear the variable-length lists.
+/// Save only that transient state until the interval balance passes.
+#[derive(Default)]
+pub(crate) struct AcceptedForcing {
+    normals: Vec<(usize, f64)>,
+    lines: Vec<usize>,
+    withdrawals: Vec<Withdrawal>,
+    normal_depth: Vec<(usize, f64)>,
 }
 
 /// Output at a refinement interface uses the gradient from the solve
@@ -565,7 +578,14 @@ impl<'a> FaceForcing<'a> {
 
     pub(crate) fn refinement_trial(&self) -> Result<Self, String> {
         let mut trial = Self::new(self.area, self.boundaries)?;
-        trial.patch = Some(PatchFaces::default());
+        let mut patch = PatchFaces::default();
+        for (i, line) in self.boundaries.iter().enumerate() {
+            if let Some(face) = line.faces.first() {
+                let (cell, _) = self.area.mesh.boundary_cell(face.index).unwrap();
+                patch.lines_at.entry(cell).or_default().push(i);
+            }
+        }
+        trial.patch = Some(patch);
         trial.set_theta(1.0);
         trial.set_workers(self.workers.clone());
         Ok(trial)
@@ -580,6 +600,9 @@ impl<'a> FaceForcing<'a> {
         patch.lines.clear();
         let mesh = &self.area.mesh;
         for &i in cells {
+            if let Some(lines) = patch.lines_at.get(&i) {
+                patch.lines.extend_from_slice(lines);
+            }
             for entry in mesh.cell_faces(i) {
                 let f = entry.face;
                 let [a, b] = mesh.faces[f].cells;
@@ -603,15 +626,42 @@ impl<'a> FaceForcing<'a> {
                 patch.faces.push(f);
             }
         }
-        for (i, line) in self.boundaries.iter().enumerate() {
-            if line
-                .faces
-                .first()
-                .is_some_and(|f| inside[mesh.boundary_cell(f.index).unwrap().0])
-            {
-                patch.lines.push(i);
-                self.flow_stages[i] = coarse.flow_stages[i];
-            }
+        patch.lines.sort_unstable();
+        for &i in &patch.lines {
+            self.flow_stages[i] = coarse.flow_stages[i];
+        }
+    }
+
+    pub(crate) fn save_part(&self, accepted: &mut AcceptedForcing) {
+        accepted.normals.extend(
+            self.refinement_faces()
+                .iter()
+                .map(|&f| (f, self.normal_gradient[f])),
+        );
+        accepted.lines.extend_from_slice(self.refinement_lines());
+        accepted.withdrawals.extend_from_slice(&self.withdrawals);
+        accepted
+            .normal_depth
+            .extend_from_slice(&self.normal_depth_flows);
+    }
+
+    /// Restore the union for commit only. The next solve prepares fresh lists.
+    pub(crate) fn restore_parts(&mut self, accepted: AcceptedForcing) {
+        let patch = self.patch.as_mut().unwrap();
+        patch.faces.clear();
+        for (f, normal) in accepted.normals {
+            patch.faces.push(f);
+            self.normal_gradient[f] = normal;
+        }
+        patch.lines = accepted.lines;
+        patch.lines.sort_unstable();
+        self.withdrawals = accepted.withdrawals;
+        for &(face, _) in &self.normal_depth_flows {
+            self.normal_depth_slot[face] = NO_SLOT;
+        }
+        self.normal_depth_flows = accepted.normal_depth;
+        for (slot, &(face, _)) in self.normal_depth_flows.iter().enumerate() {
+            self.normal_depth_slot[face] = slot as u32;
         }
     }
 
