@@ -582,13 +582,23 @@ impl<'a> FaceForcing<'a> {
         for &i in cells {
             for entry in mesh.cell_faces(i) {
                 let f = entry.face;
-                let [a, _] = mesh.faces[f].cells;
+                let [a, b] = mesh.faces[f].cells;
                 if mesh.boundary_cell(f).is_some() {
                     patch.boundary.push(f as u32);
                     self.flow_face_stages[f] = coarse.flow_face_stages[f];
                     self.still_inflow_faces[f] = false;
                 } else if i != a && inside[a] {
                     continue;
+                } else if !inside[a] || !inside[b] {
+                    // The exterior end of a cut stays at the coarse input stage.
+                    let outside = if inside[a] { b } else { a };
+                    self.previous_stage[outside] = coarse.previous_stage[outside];
+                }
+                // A cut's tangential fit can reach beyond the incident faces.
+                // Seed the complete stencil once per attempt. Each piece
+                // recomputes the patch normals before evaluating any fit.
+                for (nf, _) in self.gradients.tangent(f) {
+                    self.normal_gradient[nf] = coarse.normal_gradient[nf];
                 }
                 patch.faces.push(f);
             }

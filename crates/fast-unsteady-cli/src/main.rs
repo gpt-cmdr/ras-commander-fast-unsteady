@@ -327,7 +327,7 @@ USAGE:
       FAST_UNSTEADY_DW_LOCAL_RINGS (2), FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION (0.05) and
       FAST_UNSTEADY_DW_LOCAL_ESTIMATOR (stage or hydraulic, default stage) tune standalone DW refinement.
       FAST_UNSTEADY_DW_LOCAL_CONVERGENCE selects roundoff (default) or volume.
-      FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE=1 also checks whole-mesh balance (default 0).
+      FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE=1 selects whole-mesh balance (default 0 checks the patch).
       Refuse unsupported features before writing anything; otherwise run the engine the
       plan content selects (FD 1D, FV 1D, 2D DW, 2D SWE-ELM, or FD 1D + 2D DW) and write a
       native-layout Results tree. --solver picks the sparse linear solver for FV 1D, 2D, and

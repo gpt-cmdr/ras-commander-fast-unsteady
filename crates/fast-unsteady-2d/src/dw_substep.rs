@@ -592,6 +592,7 @@ struct Grid<'a> {
     cut_cells: Vec<usize>,
     max_depth_residual: (f64, i32),
     solver: Box<dyn LinearSolver>,
+    one_shot: bool,
 }
 
 impl<'a> Grid<'a> {
@@ -599,8 +600,8 @@ impl<'a> Grid<'a> {
         run: &AreaRun<'_>,
         region: &'a Region,
         coarse: &Step,
-        dt: f64,
-        m: usize,
+        (dt, m): (f64, usize),
+        full_closure: bool,
         local: &'a mut [usize],
         timer: &'a mut Timer,
     ) -> Result<Self, String> {
@@ -661,7 +662,13 @@ impl<'a> Grid<'a> {
         }
         timer.switch(Phase::Solve);
         let mut solver = run.engine.refinement_solver()?;
-        solver.analyze(&pattern).map_err(|e| e.to_string())?;
+        // Reproduce the original local solve order in whole-mesh diagnostics.
+        // A one-shot solve may split components using the current nonzero
+        // values. Full retries have always reused the symbolic analysis.
+        let one_shot = full_closure && n != mesh.physical_cell_count;
+        if !one_shot {
+            solver.analyze(&pattern).map_err(|e| e.to_string())?;
+        }
         timer.switch(Phase::Assembly);
         let matrix = CsrMatrix {
             values: vec![0.0; pattern.nnz()],
@@ -680,6 +687,7 @@ impl<'a> Grid<'a> {
             cut_cells,
             max_depth_residual: (0.0, -1),
             solver,
+            one_shot,
         })
     }
 
@@ -771,9 +779,13 @@ impl<'a> Grid<'a> {
                 break;
             }
             self.timer.switch(Phase::Solve);
-            self.solver
-                .factor_solve_analyzed(&self.matrix, rhs, delta)
-                .map_err(|e| e.to_string())?;
+            if self.one_shot {
+                self.solver
+                    .analyze_and_factor_solve(&self.matrix, rhs, delta)
+            } else {
+                self.solver.factor_solve_analyzed(&self.matrix, rhs, delta)
+            }
+            .map_err(|e| e.to_string())?;
             self.timer.switch(Phase::Assembly);
             correction = 0.0;
             for (row, &i) in cells.iter().enumerate() {
@@ -865,6 +877,37 @@ impl<'a> Trial<'a> {
                     self.outflow += v;
                 }
             }
+        }
+    }
+
+    fn finish_balance(
+        &mut self,
+        interval: &Interval<'_, '_>,
+        region: &Region,
+        cut: f64,
+        exterior_rain: f64,
+        full_closure: bool,
+    ) -> Result<f64, String> {
+        let dt = interval.span.seconds;
+        if full_closure {
+            // Match the original whole-mesh ledger bit for bit. Start with
+            // the fine rain and add each exterior cell in mesh order.
+            for (i, &inside) in region.inside.iter().enumerate() {
+                if !inside {
+                    self.rain_volume += interval.run.sources[i] * dt;
+                }
+            }
+            self.book_lines(interval.model, Some(interval.coarse), dt);
+            self.closure(interval, region, 0.0, true)
+        } else {
+            // The patch ledger contains only fine sources and the
+            // prescribed cut transfers. Book the exterior after acceptance.
+            let error = self.closure(interval, region, cut, false)?;
+            if region.cells.len() != region.inside.len() {
+                self.rain_volume += exterior_rain.max(0.0);
+            }
+            self.book_lines(interval.model, Some(interval.coarse), dt);
+            Ok(error)
         }
     }
 
@@ -968,7 +1011,9 @@ impl<'a> Interval<'a, '_> {
             trial.depths[i] = 0.0;
             trial.excess[i] = 0.0;
             trial.rates[i] = 0.0;
-            exterior_rain -= run.sources[i] * self.span.seconds;
+            if !config.full_closure {
+                exterior_rain -= run.sources[i] * self.span.seconds;
+            }
         }
         // The exterior endpoint of a cut is held at z^n. Cuts also supply
         // previous flow to withdrawal limits. All other incident flows are
@@ -1004,7 +1049,15 @@ impl<'a> Interval<'a, '_> {
             .loss
             .as_ref()
             .map(|loss| loss.refinement_trial(&region.cells));
-        let mut grid = Grid::new(run, region, self.coarse, self.span.seconds, m, local, timer)?;
+        let mut grid = Grid::new(
+            run,
+            region,
+            self.coarse,
+            (self.span.seconds, m),
+            config.full_closure,
+            local,
+            timer,
+        )?;
         let [start_hours, end_hours] = self.rain_hours;
         let mut begin = start_hours;
         for k in 1..=m {
@@ -1085,19 +1138,10 @@ impl<'a> Interval<'a, '_> {
             }
             trial.forcing.accept_flow_stages();
         }
-        // Check the patch before adding any exterior sources. Each signed
-        // cut contribution is the prescribed per-piece Neumann volume.
         let cut = grid.border.iter().sum::<f64>() * m as f64;
-        let mut error = trial.closure(self, region, cut, false)?;
-        if region.cells.len() != region.inside.len() {
-            trial.rain_volume += exterior_rain.max(0.0);
-        }
-        trial.book_lines(self.model, Some(self.coarse), self.span.seconds);
-        if config.full_closure {
-            error = trial.closure(self, region, 0.0, true)?;
-        }
+        trial.mass_error =
+            trial.finish_balance(self, region, cut, exterior_rain, config.full_closure)?;
         trial.max_depth_residual = grid.max_depth_residual;
-        trial.mass_error = error;
         trial.perimeter = regions.map(|r| r.totals());
         Ok(())
     }
@@ -1266,6 +1310,134 @@ mod tests {
             seconds: 30.0,
             share: 1.0,
         }
+    }
+
+    #[test]
+    fn substep_moving_patch_matches_fresh_cross_slope_forcing() {
+        let model = valley("30SEC", true);
+        let area = &model.geometry.areas[0];
+        let mut coarse = FaceForcing::new(area, &[]).unwrap();
+        let mut patch = coarse.refinement_trial().unwrap();
+        let mut mismatches = [0; 2];
+        // Move two columns east. On the second step the west cut reads
+        // tangential normals that belonged to the first patch.
+        for (step, left) in [7, 9].into_iter().enumerate() {
+            let start: Vec<_> = (0..720)
+                .map(|i| {
+                    let (x, y) = ((i % 30) as f64, (i / 30) as f64);
+                    109.0 - 0.02 * x + (0.03 + step as f64 * 0.04) * y
+                })
+                .collect();
+            coarse.update(&start, 30.0, 1.0).unwrap();
+            let cells: Vec<_> = (10..13)
+                .flat_map(|y| (left..left + 3).map(move |x| y * 30 + x))
+                .collect();
+            let mut inside = vec![false; start.len()];
+            for &i in &cells {
+                inside[i] = true;
+            }
+            patch.prepare_refinement(&coarse, &cells, &inside);
+            let mut full = FaceForcing::new(area, &[]).unwrap();
+            let mut stages = start;
+            for k in 1..=4 {
+                let end = k as f64 * 7.5;
+                patch
+                    .update_with_ramp(&stages, end, 1.0, None, 7.5, &[])
+                    .unwrap();
+                full.update_with_ramp(&stages, end, 1.0, None, 7.5, &[])
+                    .unwrap();
+                let (terms, weights) = patch.prepared_terms();
+                let (expected, reference) = full.prepared_terms();
+                for &f in patch.refinement_faces() {
+                    let (
+                        FaceTerm::Interior { conductance: q },
+                        FaceTerm::Interior { conductance: r },
+                    ) = (terms[f], expected[f])
+                    else {
+                        panic!("expected wet interior face {f}")
+                    };
+                    assert_eq!(
+                        patch.output_face_stage_exact(f).to_bits(),
+                        full.output_face_stage_exact(f).to_bits()
+                    );
+                    assert_eq!(
+                        patch.output_face_area(f).to_bits(),
+                        full.output_face_area(f).to_bits()
+                    );
+                    if q.to_bits() != r.to_bits()
+                        || weights.weights[f].to_bits() != reference.weights[f].to_bits()
+                        || weights.pressure[f].factor.to_bits()
+                            != reference.pressure[f].factor.to_bits()
+                    {
+                        mismatches[step] += 1;
+                    }
+                }
+                patch.accept_flow_stages();
+                full.accept_flow_stages();
+                for &i in &cells {
+                    stages[i] += 0.001 * (i % 7) as f64;
+                }
+            }
+            coarse.commit_refinement(&patch, &cells, &inside);
+        }
+        assert_eq!(mismatches, [0, 0], "face term mismatches by patch");
+    }
+
+    #[test]
+    fn substep_whole_balance_uses_one_check_and_mesh_order_rain() {
+        let model = valley("30SEC", true);
+        let mut run = model
+            .start_area(0, 1, crate::dw::faer_solver(), true, None, None)
+            .unwrap();
+        let n = run.state.stage.len();
+        let cell = n / 2;
+        let mut region = Region {
+            inside: vec![false; n],
+            cells: vec![cell],
+            ..Region::default()
+        };
+        region.inside[cell] = true;
+        run.state.stage.fill(109.0);
+        run.sources.fill(1e-12);
+        // Excluding this cell by subtraction would lose the small sources.
+        run.sources[cell] = 1e6;
+        let coarse = Step {
+            stage: run.state.stage.clone(),
+            discharge: vec![0.0; run.state.discharge.len()],
+            iterations: 0,
+            maximum_volume_residual: 0.0,
+        };
+        let interval = Interval {
+            model: &model,
+            run: &run,
+            coarse: &coarse,
+            span: span(),
+            rain_hours: [0.0; 2],
+            rain: None,
+        };
+        let mut trial = Trial::new(&run).unwrap();
+        trial.state.stage[cell] = coarse.stage[cell];
+        // Unchanged storage with a small residual passes only at mesh scale.
+        trial.rain_volume = 1e-5;
+        let dt = interval.span.seconds;
+        let mut expected = trial.rain_volume;
+        for (i, &rate) in run.sources.iter().enumerate() {
+            if i != cell {
+                expected += rate * dt;
+            }
+        }
+        let exterior = run.sources.iter().map(|q| q * dt).sum::<f64>() - run.sources[cell] * dt;
+        assert_ne!(expected, trial.rain_volume + exterior);
+        assert!(
+            trial
+                .finish_balance(&interval, &region, 0.0, exterior, false)
+                .is_err()
+        );
+        let error = trial
+            .finish_balance(&interval, &region, 0.0, exterior, true)
+            .unwrap();
+        assert_eq!(trial.rain_volume.to_bits(), expected.to_bits());
+        assert_eq!(error.to_bits(), expected.to_bits());
     }
 
     #[test]
@@ -1738,8 +1910,16 @@ mod tests {
             let mut reference = state.stage.clone();
             let mut timer = Timer::new();
             let mut local = vec![0; mesh.physical_cell_count];
-            let mut grid =
-                Grid::new(&run, &region, &state, 30.0, 8, &mut local, &mut timer).unwrap();
+            let mut grid = Grid::new(
+                &run,
+                &region,
+                &state,
+                (30.0, 8),
+                false,
+                &mut local,
+                &mut timer,
+            )
+            .unwrap();
             grid.solve(
                 run.geometry,
                 &mut state,
@@ -1794,7 +1974,16 @@ mod tests {
         coarse.discharge[face.face] = f64::from(face.orientation);
         let mut timer = Timer::new();
         let mut local = vec![0; mesh.physical_cell_count];
-        let mut grid = Grid::new(&run, &region, &coarse, 30.0, 8, &mut local, &mut timer).unwrap();
+        let mut grid = Grid::new(
+            &run,
+            &region,
+            &coarse,
+            (30.0, 8),
+            false,
+            &mut local,
+            &mut timer,
+        )
+        .unwrap();
         assert_eq!(grid.matrix.pattern.n, 1);
         assert_eq!(grid.border, [-3.75]);
         assert!(
@@ -1816,7 +2005,16 @@ mod tests {
         coarse.discharge[face.face] *= -1.0;
         let mut timer = Timer::new();
         let mut local = vec![0; mesh.physical_cell_count];
-        let mut grid = Grid::new(&run, &region, &coarse, 30.0, 8, &mut local, &mut timer).unwrap();
+        let mut grid = Grid::new(
+            &run,
+            &region,
+            &coarse,
+            (30.0, 8),
+            false,
+            &mut local,
+            &mut timer,
+        )
+        .unwrap();
         for _ in 0..8 {
             grid.solve(
                 run.geometry,

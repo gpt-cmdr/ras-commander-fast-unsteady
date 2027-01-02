@@ -27,7 +27,7 @@ reject invalid settings with exit code 2 before opening the plan.
 | `FAST_UNSTEADY_DW_LOCAL_MAX_FRACTION` | 0.05 | Fraction of active cells available for local refinement, greater than 0 and at most 1 |
 | `FAST_UNSTEADY_DW_LOCAL_ESTIMATOR` | `stage` | Use `stage` or `hydraulic` for the temporal error test |
 | `FAST_UNSTEADY_DW_LOCAL_CONVERGENCE` | `roundoff` | Choose `roundoff` or `volume` for the fine Newton solve |
-| `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE` | 0 | Set to 1 for an additional whole-mesh closure check or 0 for patch closure alone |
+| `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE` | 0 | Select the balance check with 0 for the patch or 1 for the whole mesh |
 
 For example, in PowerShell, `$env:FAST_UNSTEADY_DW_LOCAL_M = '4'` selects four pieces.
 The receipt records `tol_ft`, `m` (also `M`), `rings`, `max_fraction`, `estimator`, `convergence` and `full_closure`
@@ -94,8 +94,10 @@ the full-mesh safety path, even at a large marking tolerance.
 4. Start a trial at `z_n` with its own rain cursor and boundary stage memory. Re-evaluate
    rain over each piece and selected hydrographs at its end. Refresh the normals on all
    faces incident to the patch, including cut faces with exterior stages at `z_n`.
-   This preserves the gradient stencils on solved faces. Analyze the compact sparse
-   pattern once per attempt and reuse it across pieces and Newton iterations. Each interior face contributes one transfer with opposite signs. A cut face has
+   At each attempt, seed tangential stencils with the coarse normals, including
+   exterior faces that belonged to earlier patches. By default, analyze the compact
+   sparse pattern once per attempt and reuse it across pieces and Newton iterations.
+   Each interior face contributes one transfer with opposite signs. A cut face has
    no pressure coupling. Its prescribed contribution to the inside cell is
    `-sign * (Q_coarse * dt) / M`. The power-of-two division preserves the coarse transfer
    to floating-point precision. The exterior already includes the opposite transfer.
@@ -128,12 +130,14 @@ No negative-volume clamp or unconverged refined interval is accepted. Patch clos
 the selected storage change with rainfall excess, signed external line volumes and the
 net prescribed cut volume. Its limit is
 `1e-11 * max(1 ft³, initial storage + absolute external transfers + rainfall excess + abs(net cut volume))`.
-With `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE=1`, a second check uses all physical cells and
-all external transfers. Cut fluxes then cancel. A failure of either check discards the trial.
-The second check can reject a locally balanced patch because of residuals in the unchanged
-coarse exterior. This can change which intervals are accepted near a moving front.
-Use the additional check to reproduce the earlier whole-mesh rejection rule and to
-diagnose a suspected leak across the cut. Coarse steps retained without marks keep their original convergence and volume rules.
+With `FAST_UNSTEADY_DW_LOCAL_FULL_CLOSURE=1`, only the original whole-mesh check runs.
+It adds exterior rainfall excess to the fine total in cell order, books exterior lines
+and compares net external transfers with storage change across all physical cells.
+Cut fluxes cancel. Exterior residuals and the larger storage scale can both change
+which intervals pass. For comparisons with the original implementation, this mode
+also repeats sparse analysis on local solves so the solver can split components by
+their current nonzero coefficients. Full retries still reuse one analysis.
+Coarse steps retained without marks keep their original convergence and volume rules.
 
 ## External withdrawals
 
@@ -250,6 +254,22 @@ Relative whole-run mass error was 4.76 × 10⁻¹⁴ without infiltration and 2.
 infiltration. A forced balance failure checks that the coarse result and loss history
 survive unchanged. A calibration-region test checks both output blocks
 and the falling limb of the pulse on the two clocks.
+
+A moving 3 by 3 patch on a wet cross-slope checks every incident face against
+fresh whole-mesh forcing over four pieces at each of two positions. Both
+positions previously had 48 mismatched face evaluations. The regression
+requires exact agreement for conductance, implicit weight, pressure factor,
+area and stage.
+
+On one Windows faer build, four adaptive runs with whole-mesh closure matched
+`02bca557` bit for bit on every accepted stage, face discharge and timestamp,
+as well as closure, curve-number and calibration outputs. The runs combined
+two initial conditions with two patch budgets. Starting dry, the 50% and 5%
+budgets gave 9 and 1 refined intervals and 0 and 8 dropped clusters. Starting
+at 103.9 ft gave 7 and 2 refined intervals and 6 and 12 dropped clusters.
+A separate 4,992-cell mesh with two disconnected patches matched on all
+2,392 selected stages, 4,634 interior discharges and the whole-mesh residual.
+These are synthetic comparisons between solver revisions.
 
 A separate one-second interval starts from a wet, gently sloping water surface.
 Two raw clusters compete for 29 cells. The higher-error cluster takes 27 cells,

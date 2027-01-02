@@ -804,6 +804,41 @@ fn substep_adaptive_no_marks() {
 
 #[test]
 #[cfg(feature = "faer")]
+fn substep_adaptive_whole_balance_with_curve_numbers_and_calibration() {
+    // Original whole-mesh decisions on the same valley. Contrast a budget
+    // admitting the release with one that drops most of its moving front.
+    for (max_fraction, decisions) in [(0.5, (9, 0)), (0.05, (1, 8))] {
+        let mut model = adaptive_valley(true);
+        model.substep = Some(dw_substep::Config {
+            max_fraction,
+            full_closure: true,
+            ..Default::default()
+        });
+        let (reference, bits) = adaptive_bits(&model);
+        super::regions::add_valley_region(&mut model);
+        let (out, observed) = adaptive_bits(&model);
+        assert!(out.calibration_regions.is_some());
+        for run in [&reference, &out] {
+            let stats = run.areas[0].substep.unwrap();
+            assert_eq!((stats.steps, stats.dropped_clusters), decisions);
+            assert_eq!(run.computation_seconds.len(), 11);
+        }
+        // Region accounting must leave each accepted stage, discharge,
+        // timestamp and saved result unchanged, including transverse flows.
+        let mesh = &model.geometry.areas[0].mesh;
+        let stride = mesh.physical_cell_count + mesh.faces.len();
+        assert!(observed[..10 * stride].chunks_exact(stride).any(|step| {
+            step[mesh.physical_cell_count..]
+                .iter()
+                .zip(&mesh.faces)
+                .any(|(&q, face)| face.unit_normal[1] != 0.0 && f64::from_bits(q) != 0.0)
+        }));
+        assert!(bits == observed);
+    }
+}
+
+#[test]
+#[cfg(feature = "faer")]
 fn substep_adaptive_refines_on_the_accepted_clock() {
     for loss in [false, true] {
         let mut model = adaptive_valley(loss);
